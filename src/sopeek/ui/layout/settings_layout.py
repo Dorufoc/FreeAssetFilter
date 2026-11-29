@@ -721,6 +721,12 @@ class AppearanceSettingsPage(QWidget):
         "powersave": 2,
     }
 
+    # 音频播放背景效果与分段索引的双向映射（顺序与 _build_ui 添加顺序一致）。
+    # fluid = 现有流体动态背景；cover = 封面高斯模糊 + 主色半透明遮罩。
+    AUDIO_EFFECT_MODES: tuple[str, ...] = ("fluid", "cover")
+    AUDIO_EFFECT_LABELS: tuple[str, ...] = ("流体", "模糊封面")
+    AUDIO_EFFECT_INDEX: dict[str, int] = {"fluid": 0, "cover": 1}
+
     #: 外观类设置（深色模式 / 主题色 / 窗口背景模式与弥散开关）发生用户改动时发出。
     #: 宿主 ``SettingsLayout`` 据此做实时预览：立即下发 ``tm`` 与主窗口（带过渡），
     #: 设置窗口保持打开并以平滑过渡遮罩换肤。
@@ -765,6 +771,11 @@ class AppearanceSettingsPage(QWidget):
         self._bg_transparency: int = IMAGE_BG_TRANSPARENCY_DEFAULT  # 透明度 %（0-100）
         self._bg_params_updating: bool = False  # 编程式设置滑动条的守卫标志
         self._bg_params_row: QWidget | None = None  # 参数区容器（仅图像模式可见）
+        # 音频播放背景效果（初值在 _build_ui 中从暂存缓存覆盖）
+        self._audio_effect: str = "fluid"  # "fluid"（流体） / "cover"（模糊封面）
+        self._audio_effect_updating: bool = False  # 编程式切换分段控件的守卫标志
+        self._audio_row: SettingsRow | None = None
+        self._audio_segmented: StyledSegmented | None = None
         self._blur_slider: StyledSlider | None = None
         self._transparency_slider: StyledSlider | None = None
         self._blur_name_label: QLabel | None = None
@@ -882,6 +893,12 @@ class AppearanceSettingsPage(QWidget):
         self._bg_transparency = _normalize_bg_transparency(
             saved_bg.get("transparency", IMAGE_BG_TRANSPARENCY_DEFAULT)
         )
+        _raw_audio_effect = saved_bg.get("audio_effect", "fluid")
+        self._audio_effect = (
+            _raw_audio_effect
+            if _raw_audio_effect in self.AUDIO_EFFECT_MODES
+            else "fluid"
+        )
 
         # ── 分组 2：窗口背景（简约 / 云母 / 图像） ──
         bg_group = QVBoxLayout()
@@ -980,6 +997,27 @@ class AppearanceSettingsPage(QWidget):
         self._ambient_toggle.toggled.connect(self._on_ambient_toggled)
         self._ambient_row.set_control(self._ambient_toggle)
         bg_group.addWidget(self._ambient_row)
+
+        # 音频播放背景效果（流体 / 模糊封面）：始终可见，属外观即时项
+        self._audio_row = SettingsRow(
+            title="音频播放背景",
+            description="流体为动态渐变；模糊封面取自音频封面并叠加主色遮罩",
+        )
+        self._audio_segmented = StyledSegmented(variant="pill", size="sm")
+        for label in self.AUDIO_EFFECT_LABELS:
+            self._audio_segmented.add_segment(label)
+        self._audio_segmented.current_changed.connect(
+            self._on_audio_effect_changed
+        )
+        self._audio_effect_updating = True
+        try:
+            self._audio_segmented.set_current_index(
+                self.AUDIO_EFFECT_INDEX.get(self._audio_effect, 0), animate=False
+            )
+        finally:
+            self._audio_effect_updating = False
+        self._audio_row.set_control(self._audio_segmented)
+        bg_group.addWidget(self._audio_row)
 
         layout.addLayout(bg_group)
 
@@ -1107,8 +1145,28 @@ class AppearanceSettingsPage(QWidget):
             "ambient": self._bg_ambient,
             "blur": self._bg_blur,
             "transparency": self._bg_transparency,
+            "audio_effect": self._audio_effect,
         })
         self._update_bg_ui_state()
+        self.appearance_changed.emit()
+
+    def _on_audio_effect_changed(self, index: int) -> None:
+        """音频播放背景效果切换处理（仅写入暂存并触发实时预览）。
+
+        Args:
+            index: 新选中的分段索引（0 = 流体，1 = 模糊封面）。
+        """
+        if self._audio_effect_updating:
+            return
+        effect = (
+            self.AUDIO_EFFECT_MODES[index]
+            if 0 <= index < len(self.AUDIO_EFFECT_MODES)
+            else "fluid"
+        )
+        if effect == self._audio_effect:
+            return
+        self._audio_effect = effect
+        self._stage_background_settings(self._bg_mode)
         self.appearance_changed.emit()
 
     def _on_blur_changed(self, value: float) -> None:
@@ -1249,6 +1307,7 @@ class AppearanceSettingsPage(QWidget):
             "ambient": self._bg_ambient,
             "blur": self._bg_blur,
             "transparency": self._bg_transparency,
+            "audio_effect": self._audio_effect,
         })
         self._update_bg_ui_state()
 
@@ -1273,6 +1332,7 @@ class AppearanceSettingsPage(QWidget):
                 "ambient": self._bg_ambient,
                 "blur": self._bg_blur,
                 "transparency": self._bg_transparency,
+                "audio_effect": self._audio_effect,
             })
             v2.save()
         except Exception as exc:
@@ -1739,6 +1799,12 @@ class AppearanceSettingsPage(QWidget):
         self._bg_transparency = _normalize_bg_transparency(
             saved_bg.get("transparency", IMAGE_BG_TRANSPARENCY_DEFAULT)
         )
+        _raw_audio_effect = saved_bg.get("audio_effect", "fluid")
+        self._audio_effect = (
+            _raw_audio_effect
+            if _raw_audio_effect in self.AUDIO_EFFECT_MODES
+            else "fluid"
+        )
         if self._ambient_toggle is not None:
             try:
                 self._ambient_toggle.toggled.disconnect(self._on_ambient_toggled)
@@ -1748,6 +1814,7 @@ class AppearanceSettingsPage(QWidget):
             self._ambient_toggle.toggled.connect(self._on_ambient_toggled)
         self._sync_bg_segment()
         self._sync_bg_param_sliders()
+        self._sync_audio_effect_segment()
         self._update_bg_ui_state()
 
         # 性能档位：从暂存恢复展示（取消/关闭未提交时恢复原始值）。
@@ -1775,6 +1842,17 @@ class AppearanceSettingsPage(QWidget):
             self._bg_segmented.set_current_index(target, animate=False)
         finally:
             self._bg_updating = False
+
+    def _sync_audio_effect_segment(self) -> None:
+        """按暂存的音频背景效果同步分段控件（守卫内切换，不触发处理器）。"""
+        if self._audio_segmented is None:
+            return
+        target = self.AUDIO_EFFECT_INDEX.get(self._audio_effect, 0)
+        self._audio_effect_updating = True
+        try:
+            self._audio_segmented.set_current_index(target, animate=False)
+        finally:
+            self._audio_effect_updating = False
 
     def get_staging_cache(self) -> SettingsStagingCache:
         """返回本页绑定的暂存缓存（调试与提交链路使用）。
@@ -1817,6 +1895,7 @@ class AppearanceSettingsPage(QWidget):
                         "mode": self._bg_mode,
                         "image": self._bg_image_name,
                         "ambient": self._bg_ambient,
+                        "audio_effect": self._audio_effect,
                     },
                 ),
             },
@@ -4574,6 +4653,9 @@ class SettingsLayout(QWidget):
         bg_transparency = _normalize_bg_transparency(
             bg.get("transparency", IMAGE_BG_TRANSPARENCY_DEFAULT)
         )
+        audio_effect = bg.get("audio_effect", "fluid")
+        if audio_effect not in ("fluid", "cover"):
+            audio_effect = "fluid"
         colors_dict = tm.snapshot_colors()
         try:
             colors_dict["accent"]["primary"] = saved_accent
@@ -4591,6 +4673,7 @@ class SettingsLayout(QWidget):
             "ambient": bool(bg.get("ambient", True)),
             "blur": bg_blur,
             "transparency": bg_transparency,
+            "audio_effect": audio_effect,
         })
         v2.save()
 
@@ -4647,6 +4730,9 @@ class SettingsLayout(QWidget):
         bg_transparency = _normalize_bg_transparency(
             staged_bg.get("transparency", IMAGE_BG_TRANSPARENCY_DEFAULT)
         )
+        audio_effect = staged_bg.get("audio_effect", "fluid")
+        if audio_effect not in ("fluid", "cover"):
+            audio_effect = "fluid"
 
         # 通用页：主界面布局（classic 经典三栏 / workspace 新布局）。
         staged_general = staged.get("general", {}) if isinstance(staged, dict) else {}
@@ -4835,6 +4921,7 @@ class SettingsLayout(QWidget):
                 "ambient": bool(staged_bg.get("ambient", True)),
                 "blur": bg_blur,
                 "transparency": bg_transparency,
+                "audio_effect": audio_effect,
             })
             v2.set("general.layout_mode", layout_mode)
             v2.set("general.enable_ai_entry", ai_entry)
@@ -4934,6 +5021,9 @@ class SettingsLayout(QWidget):
         bg_transparency = _normalize_bg_transparency(
             staged_bg.get("transparency", IMAGE_BG_TRANSPARENCY_DEFAULT)
         )
+        audio_effect = staged_bg.get("audio_effect", "fluid")
+        if audio_effect not in ("fluid", "cover"):
+            audio_effect = "fluid"
         # 背景图片身份 = (文件名, 导入修订号)。单槽位同名覆盖时文件名恒定，
         # 必须并入修订号才能识别"再次选图内容已更换"（否则整段被跳过）。
         try:
@@ -4948,6 +5038,7 @@ class SettingsLayout(QWidget):
             ambient,
             bg_blur,
             bg_transparency,
+            audio_effect,
         )
         if state == self._last_applied_bg_state:
             return
@@ -4955,6 +5046,8 @@ class SettingsLayout(QWidget):
             mw = self._appearance_page.find_main_window()
             if mw is None:
                 return
+            if hasattr(mw, "set_audio_background_effect"):
+                mw.set_audio_background_effect(audio_effect)
             if mode == "image" and image_name:
                 image_path = str(backgrounds_dir() / image_name)
                 # 图片只在切换/更换时下发一次；滑块拖动预览（同一图片）仅更新

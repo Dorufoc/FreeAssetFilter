@@ -105,6 +105,8 @@ class UnifiedPreviewerLayout(QWidget):
         # 显示隐藏/系统文件开关（由主窗口下发；文件夹预览器消费，默认关闭）
         self._show_hidden_files: bool = False
         self._show_system_files: bool = False
+        # 音频播放背景效果（由主窗口下发；媒体预览器消费，默认流体背景）
+        self._audio_background_effect: str = "fluid"
         self._placeholder_label: Optional[QLabel] = None
         self._content_layout: Optional[QVBoxLayout] = None
 
@@ -695,11 +697,35 @@ class UnifiedPreviewerLayout(QWidget):
         if self._current_preview_widget is not None:
             self._apply_hidden_system_flags(self._current_preview_widget)
 
+    def set_audio_background_effect(self, effect: str) -> None:
+        """运行时切换音频播放背景效果（幂等；主窗口启动/设置提交路径调用）。
+
+        仅媒体预览器（视频/音频共用布局）消费；未创建预览器时记录开关，
+        创建时再下发。
+
+        Args:
+            effect: "fluid"（流体动态背景）或 "cover"（封面高斯模糊）。
+        """
+        effect = "cover" if effect == "cover" else "fluid"
+        self._audio_background_effect = effect
+        if self._current_preview_widget is not None:
+            self._apply_audio_background_effect(self._current_preview_widget)
+
     def current_file_info(self) -> Optional[dict]:
         """返回当前预览文件信息（无预览时为 None；信息面板联动用）。"""
         return self._current_file_info
 
     # ── 内部方法 ──
+
+    def _apply_audio_background_effect(self, widget: QWidget) -> None:
+        """将音频背景效果下发给支持的预览器（不支持则静默跳过）。"""
+        setter = getattr(widget, "set_audio_background_effect", None)
+        if not callable(setter):
+            return
+        try:
+            setter(self._audio_background_effect)
+        except Exception as exc:  # noqa: BLE001 - 开关下发失败不影响预览
+            warning(f"音频背景效果下发失败: {exc}")
 
     def _apply_ai_entry_flag(self, widget: QWidget) -> None:
         """将 AI 入口开关下发给支持的预览器（不支持则静默跳过）。"""
@@ -874,6 +900,8 @@ class UnifiedPreviewerLayout(QWidget):
                 self._current_preview_type = previewer_class
                 # AI 入口开关下发（仅支持的预览器；关闭时不创建相关控件）
                 self._apply_ai_entry_flag(self._current_preview_widget)
+                # 音频背景效果下发（媒体预览器消费；默认流体背景）
+                self._apply_audio_background_effect(self._current_preview_widget)
                 # 显示隐藏/系统文件开关下发（仅支持的预览器；文件夹预览器消费）
                 self._apply_hidden_system_flags(self._current_preview_widget)
                 # 运行中操作宿主变化通知（Office 转换完成后 PDF 顶栏接管时迁移按钮）

@@ -923,6 +923,8 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         self._background_ambient = bool(background_saved.get("ambient", True))
         self._background_blur = background_saved.get("blur", 0.0)
         self._background_transparency = background_saved.get("transparency", 80)
+        # 音频播放背景效果（appearance.background.audio_effect；"fluid" | "cover"）
+        self._audio_background_effect = background_saved.get("audio_effect", "fluid")
         self._blur_radius = blur_radius if blur_radius is not None else mica_saved["blur_radius"]
         # 背景色仅作回退默认值；实际绘制由 mixin 按主题决定（深色纯黑/浅色纯白）
         self._surface_color = surface_color if surface_color is not None else cfg["surface_color"]
@@ -1012,11 +1014,12 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         ambient 缺失时默认 True（经 bool() 归一），blur 钳制到 0~200px
         整数（默认 0），transparency 归一到 0~100（默认 80，很透明）。
         中间版本的 opacity（不透明度 %）键按 transparency = 100 - opacity
-        迁移（V2 合并层已处理，此处仅作读取兜底）。
+        迁移（V2 合并层已处理，此处仅作读取兜底）。audio_effect 仅接受
+        "fluid" / "cover"（非法值回退 "fluid"）。
 
         Returns:
             dict: {"mode": str, "image": str, "ambient": bool,
-                "blur": int, "transparency": int}
+                "blur": int, "transparency": int, "audio_effect": str}
         """
         defaults = {
             "mode": "mica",
@@ -1024,6 +1027,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             "ambient": True,
             "blur": 0,
             "transparency": 80,
+            "audio_effect": "fluid",
         }
         try:
             # 优先复用应用引导层提前加载的设置管理器（app/main.py 在
@@ -1059,12 +1063,16 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                 except (TypeError, ValueError):
                     transparency = 80
                 transparency = max(0, min(100, transparency))
+                audio_effect = saved.get("audio_effect", "fluid")
+                if audio_effect not in ("fluid", "cover"):
+                    audio_effect = "fluid"
                 return {
                     "mode": mode,
                     "image": str(saved.get("image", "")),
                     "ambient": bool(saved.get("ambient", True)),
                     "blur": blur,
                     "transparency": transparency,
+                    "audio_effect": audio_effect,
                 }
         except Exception as exc:
             debug(f"读取背景设置失败（回退默认值）：{exc}")
@@ -1773,6 +1781,13 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                     self._previewer.set_ai_entry_enabled(self._ai_entry_enabled)
                 except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻塞构建
                     warning(f"AI 入口开关下发失败: {exc}")
+                # 音频播放背景效果随启动读取结果下发（默认流体背景）
+                try:
+                    self._previewer.set_audio_background_effect(
+                        self._audio_background_effect
+                    )
+                except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻塞构建
+                    warning(f"音频背景效果下发失败: {exc}")
                 # 显示隐藏/系统文件开关随启动读取结果下发（文件夹预览器消费；默认关闭）
                 try:
                     self._previewer.set_show_hidden_files(self._show_hidden_files)
@@ -5744,6 +5759,24 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                 self._previewer.set_ai_entry_enabled(self._ai_entry_enabled)
             except Exception as exc:  # noqa: BLE001 - 开关应用失败不抛给调用方
                 warning(f"AI 入口开关应用失败: {exc}")
+
+    def set_audio_background_effect(self, effect: str) -> None:
+        """运行时切换音频播放背景效果（设置提交/实时预览路径调用；幂等）。
+
+        取值 "fluid"（流体动态背景，默认）或 "cover"（封面高斯模糊 +
+        主色半透明遮罩）。已构建的预览器由宿主逐级下发，尚未构建的预览器
+        在创建时读取本开关。
+
+        Args:
+            effect: 目标效果；非法值按 "fluid" 处理。
+        """
+        effect = "cover" if effect == "cover" else "fluid"
+        self._audio_background_effect = effect
+        if self._previewer is not None:
+            try:
+                self._previewer.set_audio_background_effect(effect)
+            except Exception as exc:  # noqa: BLE001 - 开关应用失败不抛给调用方
+                warning(f"音频背景效果应用失败: {exc}")
 
     def set_include_remote_drives(self, enabled: bool) -> None:
         """运行时切换网络/映射盘与光驱加载（设置提交路径调用；幂等）。

@@ -333,9 +333,17 @@ class StyledFluidBackground(QWidget):
         self._static_pixmap = None
         self.update()
 
-    def resume(self) -> None:
-        """从 :meth:`suspend` 恢复（P7.4）：重选渲染器并重建首帧。"""
+    def resume(self, force: bool = False) -> None:
+        """从 :meth:`suspend` 恢复（P7.4）：重选渲染器并重建首帧。
+
+        Args:
+            force: 为 True 时跳过可见性检查（供 ``showEvent`` 在控件即将
+                显示时调用）；默认 False 时隐藏控件不恢复渲染，避免音频
+                背景已切换为封面模式后仍被全局恢复链路重新启动动画。
+        """
         if not self._loaded or not getattr(self, "_suspended", False):
+            return
+        if not force and not self.isVisible():
             return
         self._suspended = False
         self._renderer = self._choose_renderer()
@@ -971,6 +979,10 @@ class StyledFluidBackground(QWidget):
         窗口的 RHI 上重新初始化。
         """
         super().showEvent(event)
+        # 被挂起（最小化/失焦/切到封面背景）后重新显示：先强制恢复，
+        # 否则 _ensure_gpu_renderer_after_show 会因 _suspended 直接返回。
+        if self._suspended and self._loaded:
+            self.resume(force=True)
         self._ensure_gpu_renderer_after_show()
 
     def _ensure_gpu_renderer_after_show(self) -> None:

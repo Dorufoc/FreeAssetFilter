@@ -552,6 +552,9 @@ DEFAULT_SETTINGS_V2: Dict[str, Any] = {
             "ambient": True,  # 弥散氛围开关（简约模式下将主题色作为背景氛围层，默认开启）
             "blur": 0,        # 图像模式模糊半径（整数 px，0-200，默认不模糊）
             "transparency": 80,  # 图像模式透明度（%，0-100，默认 80% 很透明）
+            # 音频播放背景效果（设置页「外观」页）：
+            # "fluid"（流体动态背景，默认） | "cover"（封面高斯模糊 + 主色遮罩）
+            "audio_effect": "fluid",
         },
     },
     "performance": {

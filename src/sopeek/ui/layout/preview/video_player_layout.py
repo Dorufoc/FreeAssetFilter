@@ -43,6 +43,7 @@ from components.styled_fluid_background import (
     StyledFluidBackground,
     prewarm_top_level_rhi,
 )
+from components.styled_cover_background import StyledCoverBackground
 from components.styled_loading import StyledLoading
 from components.styled_music_info_panel import StyledMusicInfoPanel
 from layout.preview.fullscreen_host import PreviewFullscreenHost
@@ -486,6 +487,9 @@ class VideoPlayerLayout(QWidget):
         # P7.3：切文件立即释放上一段的视频帧组（帧组只在当前预览期间有意义）。
         if previous_file and previous_file != file_path:
             self._release_frame_caches(keep_path=file_path)
+            # 清掉上一首的封面与主色，避免新音频元数据到达前闪出旧封面
+            if self._cover_background is not None:
+                self._cover_background.clear()
 
         # 切换文件时使仍在途的音频元数据任务失效
         self._audio_meta_token += 1
@@ -543,6 +547,52 @@ class VideoPlayerLayout(QWidget):
     def is_audio_mode(self) -> bool:
         """当前是否处于音频预览模式"""
         return self._stack.currentIndex() == self._audio_surface_index
+
+    def set_audio_background_effect(self, effect: str) -> None:
+        """切换音频播放背景效果（幂等；主窗口/预览器宿主下发）。
+
+        "fluid" 显示现有流体动态背景；"cover" 显示封面高斯模糊 + 主色
+        半透明遮罩；无封面时该层退化为主题色静态渐变（不启用流体动画）。
+
+        Args:
+            effect: 目标效果，"cover" 或 "fluid"；其余值按 "fluid" 处理。
+        """
+        effect = "cover" if effect == "cover" else "fluid"
+        if effect == self._audio_background_effect:
+            return
+        self._audio_background_effect = effect
+        self._apply_audio_background_layer()
+
+    def _apply_audio_background_layer(self) -> None:
+        """按当前设置切换两层背景的可见性并管理流体渲染生命周期。
+
+        - 封面模式：隐藏流体层；已加载的流体层挂起以释放动画/GPU 资源，
+          未加载则不加载（封面层无封面时自带主题色兜底）。
+        - 流体模式：显示流体层；音频表面可见时按需惰性加载或恢复渲染。
+        """
+        use_cover = self._audio_background_effect == "cover"
+        if self._cover_background is not None:
+            self._cover_background.setVisible(use_cover)
+        if self._fluid_background is None:
+            return
+        self._fluid_background.setVisible(not use_cover)
+        if use_cover:
+            if self._fluid_background_loaded:
+                try:
+                    self._fluid_background.suspend()
+                except RuntimeError:
+                    pass
+            return
+        if not self._current_media_is_audio:
+            return
+        if self._fluid_background_loaded:
+            try:
+                self._fluid_background.resume()
+            except RuntimeError:
+                pass
+        elif self.is_audio_mode:
+            self._fluid_background.load()
+            self._fluid_background_loaded = True
 
     def _current_preview_widget(self) -> QWidget:
         """返回当前可见的预览控件。
@@ -629,6 +679,9 @@ class VideoPlayerLayout(QWidget):
             self._fluid_background.set_custom_colors(palette)
         else:
             self._fluid_background.use_accent_theme()
+        # 封面模糊背景：使用同一份主色调生成半透明遮罩
+        if self._cover_background is not None:
+            self._cover_background.set_palette(palette)
 
         # 音乐信息面板
         self._music_info_panel.set_title(title)
@@ -637,8 +690,13 @@ class VideoPlayerLayout(QWidget):
         pixmap = QPixmap()
         if cover_data and pixmap.loadFromData(cover_data):
             self._music_info_panel.set_cover_pixmap(pixmap)
+            if self._cover_background is not None:
+                self._cover_background.set_cover_pixmap(pixmap)
         else:
             self._music_info_panel.set_placeholder()
+            # 无内嵌封面：封面背景层退化为主题色静态渐变（不启用流体动画）
+            if self._cover_background is not None:
+                self._cover_background.set_cover_pixmap(None)
 
     @staticmethod
     def _extract_palette_from_cover(cover_data: bytes) -> list[QColor]:
@@ -774,6 +832,12 @@ class VideoPlayerLayout(QWidget):
                 # 允许重复 cleanup 或已释放时忽略
                 pass
         self._fluid_background_loaded = False
+        # 释放封面模糊背景持有的原图与缓存
+        if self._cover_background is not None:
+            try:
+                self._cover_background.clear()
+            except RuntimeError:
+                pass
 
         # 隐藏音乐信息面板，避免随上层 surface 一起被 dispose 时产生闪烁
         if self._music_info_panel is not None:
@@ -1021,8 +1085,8 @@ class VideoPlayerLayout(QWidget):
 
         # ── 音频渲染表面（index 2，音频模式时代替视频窗口）──
         self._audio_surface = QWidget()
-        # 音频表面只承载流体层，不再提供独立的纯色底板，避免流体边缘
-        # 未覆盖时露出与流体不一致的白色/黑色线条。
+        # 音频表面承载流体层或封面模糊层（二选一，按设置切换），不再提供
+        # 独立的纯色底板，避免背景层边缘未覆盖时露出不一致的白色/黑色线条。
         self._audio_surface.setAttribute(Qt.WA_TranslucentBackground, True)
         self._audio_surface.setAttribute(Qt.WA_NoSystemBackground, True)
         self._audio_surface.setAutoFillBackground(False)
@@ -1032,11 +1096,15 @@ class VideoPlayerLayout(QWidget):
         audio_layout.setSpacing(0)
 
         self._fluid_background = StyledFluidBackground(self._audio_surface)
+        self._cover_background = StyledCoverBackground(self._audio_surface)
         self._music_info_panel = StyledMusicInfoPanel(self._audio_surface)
 
-        # 背景与信息面板共享同一单元格，信息面板居中浮于背景之上
+        # 背景与信息面板共享同一单元格，信息面板居中浮于背景之上。
+        # 两层背景（流体 / 封面模糊）同格叠放，按设置项切换可见性。
+        audio_layout.addWidget(self._cover_background, 0, 0)
         audio_layout.addWidget(self._fluid_background, 0, 0)
         audio_layout.addWidget(self._music_info_panel, 0, 0, alignment=Qt.AlignCenter)
+        self._cover_background.setVisible(False)
 
         self._audio_surface_index = self._stack.addWidget(self._audio_surface)
 
@@ -1072,6 +1140,8 @@ class VideoPlayerLayout(QWidget):
         self._media_ready: bool = False
         self._current_media_is_audio = False
         self._fluid_background_loaded: bool = False
+        # 音频播放背景效果："fluid"（流体动态背景） | "cover"（封面高斯模糊）
+        self._audio_background_effect: str = "fluid"
         self._duration = 0.0
         self._current_position = 0.0
         self._current_speed = 1.0
@@ -1910,10 +1980,9 @@ class VideoPlayerLayout(QWidget):
         # 这里在 FILE_LOADED 时主动纠正，确保视频/音频表面可见。
         if self._current_media_is_audio:
             self._stack.setCurrentIndex(self._audio_surface_index)
-            # 音频表面可见后再初始化流体背景（隐藏时无有效 GL context）
-            if not self._fluid_background_loaded:
-                self._fluid_background.load()
-                self._fluid_background_loaded = True
+            # 音频表面可见后按设置启用对应背景层（流体首次在此惰性加载；
+            # 封面模式不启动流体，无封面时由封面层绘制主题色兜底）。
+            self._apply_audio_background_layer()
         else:
             self._stack.setCurrentIndex(0)  # 视频表面
         # OSD 定位目标跟随当前渲染表面（音频模式 → 音频表面，视频模式 → 视频表面）
