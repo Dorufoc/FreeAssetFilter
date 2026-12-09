@@ -12,9 +12,8 @@
 //! 存在时跑一次（`real_probe_when_binary_present`），缺失时跳过。
 //! SIZE_OK：计划强制内联单测（6 组解析形态 + 超时/缺命令 + 实跑探针）。
 use crate::infra::errorlog::push_error;
-use crate::{ffmpeg_path, ffprobe_path, run_command_with_timeout};
+use crate::{ffmpeg_path, ffprobe_path, hidden_command, run_command_with_timeout};
 use std::path::Path;
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -226,7 +225,7 @@ fn parse_codecs_output(output: &str) -> Vec<String> {
 /// 解析已解析的二进制路径运行命令并捕获 stdout+stderr 合并文本。
 /// 命令缺失（spawn 失败）、非零退出或超时强杀均返回 `None`（不挂起）。
 fn run_tool_capture(path: &Path, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(path);
+    let mut command = hidden_command(path);
     command.args(args);
     let output =
         run_command_with_timeout(command, Duration::from_secs(CAPABILITY_TIMEOUT_SECS)).ok()?;
@@ -308,7 +307,6 @@ fn probe_capability() -> FfmpegCapability {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::process::Command;
     use std::time::{Duration, Instant};
 
     // ---- 伪造 `-formats` 文本：3 种形态 --------------------------------------
@@ -490,7 +488,7 @@ Codecs: legacy header
 
     #[test]
     fn timeout_kills_long_running_command() {
-        let mut command = Command::new("powershell");
+        let mut command = hidden_command("powershell");
         command.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 5"]);
         let start = Instant::now();
         let output = run_command_with_timeout(command, Duration::from_millis(300));
@@ -498,6 +496,27 @@ Codecs: legacy header
         let output = output.expect("超时返回应仍为 Ok(Output)");
         assert!(!output.status.success(), "超时强杀后状态不应为成功");
         assert!(elapsed < Duration::from_secs(3), "超时应在 3s 内返回，实际 {elapsed:?}");
+    }
+
+    // ---- 隐藏窗口不应影响管道 I/O ---------------------------------------------------
+    #[test]
+    fn hidden_command_keeps_piped_stdout() {
+        #[cfg(windows)]
+        let mut command = hidden_command("cmd");
+        #[cfg(not(windows))]
+        let mut command = hidden_command("sh");
+        #[cfg(windows)]
+        command.args(["/c", "echo", "spk-hidden"]);
+        #[cfg(not(windows))]
+        command.args(["-c", "echo spk-hidden"]);
+
+        let output = run_command_with_timeout(command, Duration::from_secs(10))
+            .expect("隐藏窗口命令应能正常启动");
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("spk-hidden"),
+            "CREATE_NO_WINDOW 不应吞掉子进程 stdout"
+        );
     }
 
     // ---- 真实探测（二进制存在才跑，缺失时跳过，不阻塞 cargo test）--------------------

@@ -28,10 +28,11 @@
 use crate::decoders::jpeg::decode_jpeg;
 use crate::legacy_image_decode::decode_image_bytes_to_rgba;
 use crate::t2::ffmpeg_capability::ffmpeg_capability;
-use crate::{ffmpeg_path, ffprobe_path, run_command_with_timeout, STATUS_DECODE_FAILED};
+use crate::{
+    ffmpeg_path, ffprobe_path, hidden_command, run_command_with_timeout, STATUS_DECODE_FAILED,
+};
 use once_cell::sync::Lazy;
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -243,7 +244,7 @@ pub(crate) fn available_hwaccels_from_ffmpeg() -> Vec<String> {
         Err(_) => return Vec::new(),
     };
 
-    let mut command = Command::new(ffmpeg);
+    let mut command = hidden_command(ffmpeg);
     command
         .arg("-hide_banner")
         .arg("-loglevel")
@@ -284,7 +285,7 @@ fn run_ffprobe_basic_info(path: &str) -> VideoProbeInfo {
         Err(_) => return VideoProbeInfo::default(),
     };
 
-    let mut command = Command::new(ffprobe);
+    let mut command = hidden_command(ffprobe);
     command
         .arg("-v")
         .arg("error")
@@ -420,7 +421,7 @@ fn try_extract_frame_with_ffmpeg(
         None
     };
 
-    let mut command = Command::new(ffmpeg);
+    let mut command = hidden_command(ffmpeg);
     command.arg("-hide_banner");
     if hwaccel.is_some() {
         command.arg("-loglevel").arg("info");

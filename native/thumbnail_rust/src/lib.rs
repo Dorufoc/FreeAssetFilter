@@ -289,12 +289,46 @@ pub(crate) fn ffmpeg_path() -> Result<PathBuf, i32> {
     resolve_tool_path("ffmpeg.exe").ok_or(STATUS_INTERNAL)
 }
 
+/// Windows「不分配控制台窗口」创建标志（winbase.h `CREATE_NO_WINDOW`）。
+#[cfg(windows)]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 统一构造「窗口隐藏」的子进程命令。
+///
+/// 打包为 PyInstaller GUI 子系统（`console=False`）后，父进程没有控制台；
+/// 此时以默认 flags 启动控制台子程序（ffmpeg/ffprobe）会让系统为每个子进程
+/// 新建一个可见控制台窗口——批量生成视频缩略图时就是用户看到的满屏黑窗。
+/// 开发态父进程 `python.exe` 自带控制台、子进程继承控制台，故不弹窗。
+///
+/// 所有拉起 ffmpeg/ffprobe 的位置都必须经本函数构造 `Command`。
+pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 // `pub(crate)`：供 todo 23 `t2::ffmpeg_capability` 能力探测复用（子进程超时保护）。
 pub(crate) fn run_command_with_timeout(
     mut command: Command,
     timeout: Duration,
 ) -> std::io::Result<Output> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    // 防御：即使调用方漏用 `hidden_command`，Windows 下也不为子进程分配控制台
+    // 窗口（重复设置同值 flags 无副作用）。
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut child = command.spawn()?;
     let start = Instant::now();
