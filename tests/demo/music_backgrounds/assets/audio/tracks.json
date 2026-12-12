@@ -1,0 +1,17 @@
+{
+  "01-neon-drive.mp3": {
+    "id": "neon-drive",
+    "title": "霓虹夜驰",
+    "artist": "Sopeek Demo Synth · 120 BPM"
+  },
+  "02-aurora-drift.mp3": {
+    "id": "aurora-drift",
+    "title": "极光漫游",
+    "artist": "Sopeek Demo Synth · 72 BPM"
+  },
+  "03-pixel-rush.mp3": {
+    "id": "pixel-rush",
+    "title": "像素冲刺",
+    "artist": "Sopeek Demo Synth · 150 BPM"
+  }
+}

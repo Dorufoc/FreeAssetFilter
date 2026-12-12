@@ -286,6 +286,11 @@ def lut_previews_dir() -> Path:
     return _ensure_dir(cache_dir() / "lut_previews")
 
 
+def spectrum_cache_dir() -> Path:
+    """返回音乐频谱缓存目录 ``<root>/cache/spectrum``。"""
+    return _ensure_dir(cache_dir() / "spectrum")
+
+
 def updates_download_dir() -> Path:
     """返回安装包下载目录 ``<root>/updates/download``。"""
     return _ensure_dir(updates_dir() / "download")
@@ -452,6 +457,7 @@ __all__ = [
     "thumbnails_dir",
     "office_cache_dir",
     "lut_previews_dir",
+    "spectrum_cache_dir",
     "updates_download_dir",
     "performance_dir",
     "probes_dir",

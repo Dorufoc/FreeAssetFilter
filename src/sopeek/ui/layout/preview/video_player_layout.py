@@ -229,6 +229,64 @@ class _MediaLoadTask(QRunnable):
             self._signals.done.emit(self._token, ok, message)
 
 
+class _SpectrumPrepareSignals(QObject):
+    """频谱预生成完成信号中转（task 持有，跨线程队列投递到 UI 线程）。"""
+
+    done = Signal(int, object)  # (token, SpectrumResult)
+
+
+class _SpectrumPrepareTask(QRunnable):
+    """音乐频谱预生成/缓存读取后台池任务。
+
+    ``run()`` 在 ``thread_pools.pool("interactive")`` 的池线程执行：首次播放
+    时解码并生成全曲频谱并落盘，后续播放直接命中缓存（``mmap``）。结果经
+    ``done`` 信号回主线程，由布局令牌守卫决定是否采纳。
+    """
+
+    def __init__(self, file_path: str, token: int) -> None:
+        super().__init__()
+        self.setAutoDelete(True)
+        self._file_path = file_path
+        self._token = token
+        self._cancel_event = threading.Event()
+        self._signals = _SpectrumPrepareSignals()
+
+    @property
+    def done(self):
+        """完成信号 ``(token, result)``（经中转对象）。"""
+        return self._signals.done
+
+    def request_cancel(self) -> None:
+        """请求取消：生成循环会在下一个检查点中止。"""
+        self._cancel_event.set()
+
+    def start(self) -> None:
+        """投递到全局线程池执行。"""
+        thread_pools.pool("interactive").start(self)
+
+    def run(self) -> None:
+        """生成或读取频谱；任何异常都降级为 ``ok=False`` 结果。"""
+        from sopeek.services.music_spectrum_service import MusicSpectrumService
+
+        service = MusicSpectrumService()
+        service.initialize()
+        try:
+            result = service.prepare(self._file_path, cancel_event=self._cancel_event)
+        except Exception as exc:  # noqa: BLE001 — 频谱失败绝不影响播放
+            from sopeek.services.music_spectrum_service import SpectrumResult
+
+            warning(f"[spectrum] 频谱任务异常，已降级：{type(exc).__name__}: {exc}")
+            result = SpectrumResult(ok=False, error=f"频谱任务异常：{exc}")
+        finally:
+            try:
+                service.dispose()
+            except Exception:  # noqa: BLE001
+                pass
+
+        if not self._cancel_event.is_set():
+            self._signals.done.emit(self._token, result)
+
+
 class _ManagerStopTask(QRunnable):
     """后台停止播放并注销组件（避免 UI 线程等待 MPV 操作 future）。"""
 
@@ -506,8 +564,15 @@ class VideoPlayerLayout(QWidget):
             self._show_loading("正在加载音频…")
             # 音频元数据/封面异步采集与媒体加载并行，UI 立即返回
             self._update_audio_metadata(file_path)
+            # 频谱预生成：首次播放生成并落盘，后续播放直接读缓存
+            self._prepare_spectrum(file_path)
         else:
             self._show_loading("正在加载视频…")
+            self._spectrum_token += 1
+            self._release_spectrum()
+            if self._spectrum_task is not None:
+                self._spectrum_task.request_cancel()
+                self._spectrum_task = None
             if not self._is_mpv_embedded:
                 self._embed_mpv_window()
                 if not self._is_mpv_embedded:
@@ -547,6 +612,75 @@ class VideoPlayerLayout(QWidget):
     def is_audio_mode(self) -> bool:
         """当前是否处于音频预览模式"""
         return self._stack.currentIndex() == self._audio_surface_index
+
+    # ── 音乐频谱数据接口（供音画同步等业务模块调用）───────────────────
+
+    @property
+    def spectrum(self) -> Optional[Any]:
+        """当前音频的频谱结果（``SpectrumResult``）；未就绪/非音频为 ``None``。"""
+        return self._spectrum_result
+
+    def spectrum_frame_at(self, position: float) -> Optional[Any]:
+        """读取指定播放位置的频谱帧。
+
+        纯内存查表，seek 到任意位置都能立即返回（无空窗期）；频谱未就绪时
+        返回 ``None``，调用方据此降级即可，不影响播放。
+
+        Args:
+            position: 播放位置（秒）。
+
+        Returns:
+            Optional[numpy.ndarray]: ``[64]`` 的 ``float32`` 数组，取值 ``[0, 1]``。
+        """
+        result = self._spectrum_result
+        if result is None:
+            return None
+        return result.frame_at(position)
+
+    def _prepare_spectrum(self, file_path: str) -> None:
+        """异步预生成/读取该音频的频谱数据（令牌守卫，非阻塞）。"""
+        self._spectrum_token += 1
+        token = self._spectrum_token
+        if self._spectrum_task is not None:
+            self._spectrum_task.request_cancel()
+            self._spectrum_task = None
+        self._release_spectrum()
+        task = _SpectrumPrepareTask(file_path, token)
+        task.done.connect(self._on_spectrum_done)
+        self._spectrum_task = task
+        task.start()
+
+    def _release_spectrum(self) -> None:
+        """释放当前频谱结果（含 mmap 句柄），防止泄漏。"""
+        result = self._spectrum_result
+        self._spectrum_result = None
+        if result is not None:
+            try:
+                result.release()
+            except Exception:  # noqa: BLE001 — 释放失败不得影响播放
+                pass
+
+    def _on_spectrum_done(self, token: int, result: Any) -> None:
+        """后台频谱结果回写（主线程，令牌守卫）。"""
+        if token != self._spectrum_token:
+            # 陈旧结果：立即释放，避免 mmap 句柄泄漏
+            try:
+                result.release()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        self._spectrum_task = None
+        if result is None or not getattr(result, "ok", False):
+            debug(
+                f"[spectrum] 频谱不可用：{getattr(result, 'error', '未知原因')}"
+            )
+            self._spectrum_result = None
+            return
+        self._spectrum_result = result
+        debug(
+            f"[spectrum] 频谱就绪：source={result.source} "
+            f"frames={result.frame_count} duration={result.duration:.2f}s"
+        )
 
     def set_audio_background_effect(self, effect: str) -> None:
         """切换音频播放背景效果（幂等；主窗口/预览器宿主下发）。
@@ -803,6 +937,12 @@ class VideoPlayerLayout(QWidget):
         self._audio_meta_token += 1
         self._tracks_token += 1
         self._media_load_token += 1
+        # 频谱任务失效并释放结果（含 mmap 句柄）
+        self._spectrum_token += 1
+        if self._spectrum_task is not None:
+            self._spectrum_task.request_cancel()
+            self._spectrum_task = None
+        self._release_spectrum()
         if self._media_load_task is not None:
             self._media_load_task.request_cancel()
             self._media_load_task = None
@@ -1172,6 +1312,11 @@ class VideoPlayerLayout(QWidget):
         # 跨线程 queued 信号被拆除——沿 file_info_panel _tasks 模式）
         self._audio_meta_token = 0
         self._audio_meta_tasks: List["_AudioMetadataTask"] = []
+
+        # 频谱预生成任务令牌与结果（首次播放生成并落盘，后续播放读缓存）
+        self._spectrum_token = 0
+        self._spectrum_task: Optional["_SpectrumPrepareTask"] = None
+        self._spectrum_result: Optional[Any] = None
 
         # 音轨/字幕轨采集任务令牌与在途任务引用（同 audio meta 模式：
         # 文件加载后后台取轨，切歌令牌递增丢弃陈旧结果）

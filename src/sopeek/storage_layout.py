@@ -134,6 +134,7 @@ def _ensure_layout_dirs() -> None:
         _paths.thumbnails_dir,
         _paths.office_cache_dir,
         _paths.lut_previews_dir,
+        _paths.spectrum_cache_dir,
         _paths.updates_download_dir,
         _paths.performance_dir,
         _paths.probes_dir,
