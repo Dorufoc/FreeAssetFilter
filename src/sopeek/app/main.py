@@ -861,26 +861,6 @@ def main(argv=None) -> int:
 
     from PySide6.QtCore import QTimer
 
-    # 关键首帧：先把轻量无边框窗口交给 Qt 显示，标题栏和 StyledLoading
-    # 能在第一个事件循环周期内响应。完整内容与全局 QSS 均放到 show 之后。
-    #
-    # 首帧前保持透明：窗口 show() 后、Qt 尚未绘制首帧时，DWM 会先合成
-    # 扩展帧的玻璃底板（深色主题下表现为闪白）。这里复用设置窗口 present()
-    # 的验证方案：opacity=0 下完成首帧绘制，再恢复不透明；浅色主题下同时
-    # 避免未绘制帧透出深色桌面/系统默认底面（整窗闪黑）。
-    try:
-        window.setWindowOpacity(0.0)
-    except RuntimeError:
-        pass
-    window.show()
-    try:
-        # 同步绘制轻量壳（自绘标题栏 + 不透明加载遮罩），确保揭开时
-        # 已有一帧完整内容，而不是让 DWM 拿未绘制的表面去合成。
-        window.repaint()
-    except RuntimeError:
-        pass
-    info(f"[启动] 轻量窗口显示: {(time.perf_counter()-_start_ts)*1000:.0f}ms")
-
     # ── 第二实例唤回轮询（低频，400ms 一次，开销可忽略）──────────────
     # 第二个实例发现互斥体已存在时会置位命名事件后静默退出；本实例消费到
     # 信号即唤回并置前主窗口。定时器绑定 app 生命周期，句柄由局部变量持有
@@ -966,13 +946,8 @@ def main(argv=None) -> int:
         controller.schedule_startup_tasks()
         info(f"[启动] 启动任务已调度: {(time.perf_counter()-_start_ts)*1000:.0f}ms")
 
-    def _reveal_main_window() -> None:
-        """首帧绘制完成后揭开主窗口，再开始构建重型内容。"""
-        try:
-            window.setWindowOpacity(1.0)
-        except RuntimeError:
-            # 窗口已在 32ms 内关闭/销毁：不再构建重内容。
-            return
+    def _on_first_frame_ready() -> None:
+        """轻量主窗口揭开后，再开始构建重型内容。"""
         # 从终端 / IDE 启动时 Windows 前台可能仍停留在启动器：Qt 的
         # activateWindow() 只会更新内部激活状态，键盘事件仍发往启动器。
         # 在首帧可见后、构建重内容前补一次原生前台激活（只执行一次）。
@@ -983,8 +958,9 @@ def main(argv=None) -> int:
         info(f"[启动] 首帧揭开: {(time.perf_counter()-_start_ts)*1000:.0f}ms")
         QTimer.singleShot(0, _finish_deferred_ui)
 
-    # 让出一拍给首帧绘制与 DWM 状态稳定（与设置窗口 present() 的 32ms 一致）。
-    QTimer.singleShot(32, _reveal_main_window)
+    controller.first_frame_ready.connect(_on_first_frame_ready)
+    controller.show_startup_window()
+    info(f"[启动] 轻量窗口显示: {(time.perf_counter()-_start_ts)*1000:.0f}ms")
 
     # 无边框能力运行时检查（Qt<6.10 退化时显著告警，不阻塞启动）
     _warn_if_frameless_unsupported()

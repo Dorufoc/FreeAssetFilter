@@ -35,7 +35,6 @@ import logging
 import sys
 import threading
 import uuid
-from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 __all__ = [
@@ -63,6 +62,10 @@ IID_ISHELLITEM: str = "{43826D1E-E718-42EE-BC55-A1E261C37BFE}"
 CLSCTX_LOCAL_SERVER: int = 0x4
 STGM_READ: int = 0x00000000
 WM_KEYDOWN: int = 0x0100
+#: ``WM_SIZE`` / ``SIZE_RESTORED``：Word 预览在 ``DoPreview`` 后必须收到一次尺寸
+#: 通知才会真正绘制（其文档窗口已按 ``SetRect`` 铺满，但首帧是空白）。
+WM_SIZE: int = 0x0005
+SIZE_RESTORED: int = 0
 
 S_OK: int = 0
 S_FALSE: int = 1
@@ -174,6 +177,7 @@ _IS_WINDOWS = sys.platform == "win32"
 _ole32 = None
 _shell32 = None
 _user32 = None
+_kernel32 = None
 
 
 class _GUID(ctypes.Structure):
@@ -209,6 +213,10 @@ class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
+#: ``EnumChildWindows`` 回调签名（返回非 0 继续枚举）。
+_WNDENUMPROC = _FUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize_t)
+
+
 class _MSG(ctypes.Structure):
     """Win32 ``MSG``（``IPreviewHandler::TranslateAccelerator`` 的入参）。"""
 
@@ -225,17 +233,19 @@ class _MSG(ctypes.Structure):
 
 def _load_libraries() -> None:
     """加载 ole32 / shell32 / user32 并声明函数原型（仅 Windows 执行一次）。"""
-    global _ole32, _shell32, _user32
+    global _ole32, _shell32, _user32, _kernel32
     if not _IS_WINDOWS or _ole32 is not None:
         return
     try:
         _ole32 = ctypes.WinDLL("ole32", use_last_error=True)
         _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
         _user32 = ctypes.WinDLL("user32", use_last_error=True)
+        _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     except (OSError, AttributeError):  # pragma: no cover - 非 Windows / 残缺环境
         _ole32 = None
         _shell32 = None
         _user32 = None
+        _kernel32 = None
         return
 
     _ole32.OleInitialize.argtypes = [ctypes.c_void_p]
@@ -264,6 +274,46 @@ def _load_libraries() -> None:
         ctypes.c_ssize_t,
     ]
     _user32.PostMessageW.restype = ctypes.c_int
+    _user32.SendMessageW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    ]
+    _user32.SendMessageW.restype = ctypes.c_ssize_t
+    _user32.EnumChildWindows.argtypes = [
+        ctypes.c_void_p,
+        _WNDENUMPROC,
+        ctypes.c_ssize_t,
+    ]
+    _user32.EnumChildWindows.restype = ctypes.c_int
+    _user32.GetParent.argtypes = [ctypes.c_void_p]
+    _user32.GetParent.restype = ctypes.c_void_p
+    _user32.GetClientRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
+    _user32.GetClientRect.restype = ctypes.c_int
+    _user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    _user32.IsWindowVisible.restype = ctypes.c_int
+    _user32.GetWindowThreadProcessId.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_DWORD),
+    ]
+    _user32.GetWindowThreadProcessId.restype = _DWORD
+    _user32.EnumWindows.argtypes = [_WNDENUMPROC, ctypes.c_ssize_t]
+    _user32.EnumWindows.restype = ctypes.c_int
+    _user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    _user32.GetClassNameW.restype = ctypes.c_int
+    _user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _user32.ShowWindow.restype = ctypes.c_int
+    _user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
+    _user32.GetWindowRect.restype = ctypes.c_int
+    _user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
+    _kernel32.GetCurrentProcessId.argtypes = []
+    _kernel32.GetCurrentProcessId.restype = _DWORD
 
 
 _load_libraries()
@@ -335,6 +385,75 @@ def _release(ptr: int) -> None:
         _vtable_call(ptr, 2, [])
     except (OSError, ValueError):  # pragma: no cover - 释放失败不应传播
         pass
+
+
+def _own_process_id() -> int:
+    """当前进程 ID（用于区分宿主窗口与处理器子窗口）。"""
+    if _kernel32 is None:  # pragma: no cover - 非 Windows
+        return 0
+    return int(_kernel32.GetCurrentProcessId())
+
+
+def _foreign_child_windows(host_hwnd: int) -> list[int]:
+    """枚举宿主窗口下由外部进程创建的直接子窗口。
+
+    预览处理器（Word / Excel / PowerPoint）会把自有的承载窗口挂到宿主窗口
+    下面，但 ``IPreviewHandler`` 只负责 ``SetRect``，不会替宿主给这些窗口发
+    ``WM_SIZE``。``EnumChildWindows`` 会遍历所有后代，这里额外用 ``GetParent``
+    过滤出直接子窗口，避免误伤滚动条等孙窗口。
+
+    Args:
+        host_hwnd: 宿主窗口句柄。
+
+    Returns:
+        List[int]: 外部进程直接子窗口的句柄列表（无则空）。
+    """
+    if not host_hwnd or _user32 is None:  # pragma: no cover - 非 Windows
+        return []
+    mine = _own_process_id()
+    found: list[int] = []
+
+    def _callback(hwnd: int, _lparam: int) -> int:
+        try:
+            if _fp(_user32.GetParent(ctypes.c_void_p(hwnd)) or 0) != int(host_hwnd):
+                return 1
+            owner = _DWORD()
+            _user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(owner))
+            if int(owner.value) != mine:
+                found.append(int(hwnd))
+        except (OSError, ValueError):  # pragma: no cover - 枚举中的瞬态失败
+            pass
+        return 1
+
+    callback = _WNDENUMPROC(_callback)
+    try:
+        _user32.EnumChildWindows(ctypes.c_void_p(host_hwnd), callback, 0)
+    except (OSError, ValueError):  # pragma: no cover - 宿主窗口已销毁
+        return []
+    return found
+
+
+def _child_client_size(hwnd: int) -> Tuple[int, int]:
+    """返回窗口客户区尺寸 ``(cx, cy)``（像素）；失败返回 ``(0, 0)``。"""
+    if _user32 is None:  # pragma: no cover - 非 Windows
+        return (0, 0)
+    rect = _RECT()
+    try:
+        if not _user32.GetClientRect(ctypes.c_void_p(hwnd), ctypes.byref(rect)):
+            return (0, 0)
+    except (OSError, ValueError):  # pragma: no cover
+        return (0, 0)
+    return (max(0, rect.right - rect.left), max(0, rect.bottom - rect.top))
+
+
+def _is_window_visible(hwnd: int) -> bool:
+    """窗口是否可见（枚举失败按不可见处理）。"""
+    if _user32 is None:  # pragma: no cover - 非 Windows
+        return False
+    try:
+        return bool(_user32.IsWindowVisible(ctypes.c_void_p(hwnd)))
+    except (OSError, ValueError):  # pragma: no cover
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -718,8 +837,44 @@ class PreviewHandlerSession:
         hr = _vtable_call(self._handler, 5, [])
         if hr < 0:
             raise PreviewHandlerError("dopreview", hr, "Office 预览组件渲染失败")
+        self.refresh_surface()
 
     # -- 运行时控制 ---------------------------------------------------------
+
+    def refresh_surface(self) -> int:
+        """给处理器的承载子窗口补发一次 ``WM_SIZE``，促使其绘制首帧。
+
+        ``IPreviewHandler`` 只把尺寸交给 ``SetRect``，不会替宿主向处理器自己的
+        窗口投递 ``WM_SIZE``。实测 Word 因此停在空白首帧（内容窗口已按矩形铺满，
+        但没有收到尺寸变化就不会布局/绘制），Excel 与 PowerPoint 则恰好不受影响。
+        这里对每个外部进程直接子窗口按其**当前客户区尺寸**补发同尺寸 ``WM_SIZE``：
+        语义上是「你现在的尺寸是这个」，不改变任何几何，对已正常绘制的处理器无副作用。
+
+        Returns:
+            int: 实际收到通知的窗口数量。
+        """
+        if not self._active or not self._hwnd or _user32 is None:
+            return 0
+        notified = 0
+        for child in _foreign_child_windows(self._hwnd):
+            if not _is_window_visible(child):
+                continue
+            width, height = _child_client_size(child)
+            if width <= 0 or height <= 0:
+                continue
+            try:
+                _user32.SendMessageW(
+                    ctypes.c_void_p(child),
+                    WM_SIZE,
+                    SIZE_RESTORED,
+                    (height << 16) | (width & 0xFFFF),
+                )
+            except (OSError, ValueError):  # pragma: no cover - 窗口已随处理器销毁
+                continue
+            notified += 1
+        if notified:
+            _LOG.debug("Office 预览子窗口补发 WM_SIZE：%d 个", notified)
+        return notified
 
     def resize(self, rect: Tuple[int, int, int, int]) -> None:
         """更新渲染区域（窗口缩放 / DPI 变化）。
@@ -738,6 +893,7 @@ class PreviewHandlerSession:
         )
         if hr < 0:
             _LOG.debug("预览组件 SetRect 失败：HRESULT=0x%08X", hr & 0xFFFFFFFF)
+        self.refresh_surface()
 
     def apply_visuals(self, background_rgb: int, text_rgb: int) -> bool:
         """尝试把主题背景/文字色下发给处理器（``IPreviewHandlerVisuals``）。
@@ -852,3 +1008,405 @@ def _colorref(rgb: int) -> int:
     green = (value >> 8) & 0xFF
     blue = value & 0xFF
     return (blue << 16) | (green << 8) | red
+
+
+# ---------------------------------------------------------------------------
+# 服务器进程窗口（冷启动闪现抑制）
+# ---------------------------------------------------------------------------
+
+#: Office 各组件主框架窗口的窗口类名（预览处理器冷启动时会短暂建出它们）。
+_OFFICE_SERVER_FRAME_CLASSES = frozenset(
+    {
+        "OpusApp",  # Word
+        "XLMAIN",  # Excel
+        "PP12FrameClass",  # PowerPoint
+        "PPTFrameClass",  # PowerPoint（旧版本）
+        "Framework::CFrame",  # Office 通用框架
+    }
+)
+
+#: 冷启动时 Office 服务器可能创建的"空壳"框架窗口标题（大小写不敏感）。
+#: 它们不是用户的文档窗口：真正的文档标题形如 ``报告.docx - Word``。
+_BLANK_FRAME_TITLES = frozenset(
+    {
+        "",
+        "word",
+        "excel",
+        "powerpoint",
+        "microsoft word",
+        "microsoft excel",
+        "microsoft powerpoint",
+    }
+)
+
+SW_HIDE = 0
+
+
+def is_blank_frame_title(title: str) -> bool:
+    """判断窗口标题是否属于"空壳框架"（应用名或无标题）。
+
+    Args:
+        title: 窗口标题文本。
+
+    Returns:
+        bool: 是空壳框架标题时为 ``True``。
+    """
+    return (title or "").strip().lower() in _BLANK_FRAME_TITLES
+
+
+def window_rect(hwnd: int) -> Tuple[int, int, int, int]:
+    """读取窗口的屏幕矩形（物理像素）。
+
+    Args:
+        hwnd: 窗口句柄。
+
+    Returns:
+        Tuple[int, int, int, int]: ``(left, top, width, height)``；失败返回全 0。
+    """
+    if _user32 is None:  # pragma: no cover - 非 Windows
+        return (0, 0, 0, 0)
+    rect = _RECT()
+    try:
+        if not _user32.GetWindowRect(ctypes.c_void_p(int(hwnd)), ctypes.byref(rect)):
+            return (0, 0, 0, 0)
+    except (OSError, ValueError):  # pragma: no cover - 窗口已销毁
+        return (0, 0, 0, 0)
+    return (
+        int(rect.left),
+        int(rect.top),
+        int(rect.right - rect.left),
+        int(rect.bottom - rect.top),
+    )
+
+
+def rects_almost_equal(
+    left: Tuple[int, int, int, int],
+    right: Tuple[int, int, int, int],
+    tolerance: int = 8,
+) -> bool:
+    """两个屏幕矩形是否几乎重合（冷启动框架会复制宿主几何）。
+
+    Args:
+        left: 第一个矩形 ``(left, top, width, height)``。
+        right: 第二个矩形。
+        tolerance: 允许的像素偏差。
+
+    Returns:
+        bool: 任一矩形无效时返回 ``False``，避免误判。
+    """
+    if left[2] <= 0 or left[3] <= 0 or right[2] <= 0 or right[3] <= 0:
+        return False
+    return all(abs(int(a) - int(b)) <= tolerance for a, b in zip(left, right))
+
+
+def window_title(hwnd: int) -> str:
+    """读取窗口标题文本。
+
+    Args:
+        hwnd: 窗口句柄。
+
+    Returns:
+        str: 标题文本；失败返回空串。
+    """
+    if _user32 is None:  # pragma: no cover - 非 Windows
+        return ""
+    buffer = ctypes.create_unicode_buffer(512)
+    try:
+        _user32.GetWindowTextW(ctypes.c_void_p(int(hwnd)), buffer, 512)
+    except (OSError, ValueError):  # pragma: no cover
+        return ""
+    return buffer.value
+
+
+def window_class_name(hwnd: int) -> str:
+    """读取窗口类名。
+
+    Args:
+        hwnd: 窗口句柄。
+
+    Returns:
+        str: 类名；失败返回空串。
+    """
+    if _user32 is None:  # pragma: no cover - 非 Windows
+        return ""
+    buffer = ctypes.create_unicode_buffer(256)
+    try:
+        if _user32.GetClassNameW(ctypes.c_void_p(int(hwnd)), buffer, 256) <= 0:
+            return ""
+    except (OSError, ValueError):  # pragma: no cover
+        return ""
+    return buffer.value
+
+
+#: Office 文档内容窗口的类名（绝不能被当作空壳框架隐藏）。
+_OFFICE_DOCUMENT_CLASSES = frozenset({"_WwB", "_WwG", "EXCEL7", "EXCEL2", "screenClass"})
+
+#: 需要抑制空壳框架的 Office / WPS 进程映像名。
+_OFFICE_PROCESS_IMAGES = frozenset(
+    {
+        "winword.exe",
+        "excel.exe",
+        "powerpnt.exe",
+        "msaccess.exe",
+        "wps.exe",
+        "et.exe",
+        "wpp.exe",
+    }
+)
+
+
+def server_process_id(host_hwnd: int) -> int:
+    """返回把子窗口挂到宿主上的 Office 服务器进程 ID。
+
+    预览处理器是 LocalServer（``WINWORD.EXE`` 等），它在宿主 HWND 下创建自己
+    的承载子窗口；这些子窗口的进程 ID 就是服务器进程。
+
+    Args:
+        host_hwnd: 宿主窗口句柄。
+
+    Returns:
+        int: 服务器进程 ID；拿不到时返回 ``0``。
+    """
+    children = _foreign_child_windows(host_hwnd)
+    if not children or _user32 is None:  # pragma: no cover - 非 Windows
+        return 0
+    owner = _DWORD()
+    try:
+        _user32.GetWindowThreadProcessId(ctypes.c_void_p(children[0]), ctypes.byref(owner))
+    except (OSError, ValueError):  # pragma: no cover
+        return 0
+    return int(owner.value)
+
+
+def window_process_image(hwnd: int) -> str:
+    """返回窗口所属进程的映像名（小写，例如 ``winword.exe``）。
+
+    Args:
+        hwnd: 窗口句柄。
+
+    Returns:
+        str: 进程映像名；读不到时返回空串。
+    """
+    if _user32 is None:  # pragma: no cover - 非 Windows
+        return ""
+    from ctypes import wintypes  # noqa: PLC0415 - 仅 Windows 路径需要
+
+    owner = _DWORD()
+    try:
+        _user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(owner))
+    except (OSError, ValueError):  # pragma: no cover
+        return ""
+    pid = int(owner.value)
+    if not pid:  # pragma: no cover - 非法句柄
+        return ""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [_DWORD, wintypes.BOOL, _DWORD]
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return ""
+    try:
+        buffer = ctypes.create_unicode_buffer(1024)
+        size = _DWORD(len(buffer))
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p,
+            _DWORD,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(_DWORD),
+        ]
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return ""
+        return buffer.value.rsplit("\\", 1)[-1].lower()
+    except (OSError, ValueError):  # pragma: no cover - 权限不足的进程
+        return ""
+    finally:
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle(handle)
+
+
+def is_office_process_window(hwnd: int) -> bool:
+    """判断窗口是否属于 Office/WPS 进程。
+
+    Args:
+        hwnd: 窗口句柄。
+
+    Returns:
+        bool: 属于已知 Office 进程时返回 ``True``。
+    """
+    return window_process_image(hwnd) in _OFFICE_PROCESS_IMAGES
+
+
+def hide_server_frames(host_hwnd: int) -> int:
+    """隐藏服务器进程的顶层框架窗口，避免冷启动时整屏白闪。
+
+    冷启动 Word 时，预览服务器会先建出自己的主框架（``OpusApp``/``XLMAIN``），
+    把它按宿主窗口的几何铺在**我们主窗口正上方**，那一瞬间看起来就是"主窗口
+    整体白屏/被 Office 窗口劫持"。这里处理同一服务器进程、已知框架类名的可见
+    顶层窗口，命中以下任一条件即隐藏：
+
+    - 标题是空壳（空串或纯应用名，如 ``Word``）；
+    - 几何与宿主窗口几乎重合（Office 复制了宿主矩形）。
+
+    形如 ``报告.docx - Word`` 的用户文档窗口绝不触碰。
+
+    Args:
+        host_hwnd: 宿主窗口句柄。
+
+    Returns:
+        int: 被隐藏的窗口数量。
+    """
+    pid = server_process_id(host_hwnd)
+    if not pid or _user32 is None:  # pragma: no cover - 非 Windows
+        return 0
+    host_rect = window_rect(host_hwnd)
+    hidden = 0
+
+    def _callback(hwnd: int, _lparam: int) -> int:
+        nonlocal hidden
+        try:
+            if not _user32.IsWindowVisible(ctypes.c_void_p(hwnd)):
+                return 1
+            owner = _DWORD()
+            _user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(owner))
+            if int(owner.value) != pid:
+                return 1
+            if window_class_name(hwnd) not in _OFFICE_SERVER_FRAME_CLASSES:
+                return 1
+            title = window_title(hwnd)
+            if not is_blank_frame_title(title) and not rects_almost_equal(
+                window_rect(hwnd), host_rect
+            ):
+                return 1
+            _user32.ShowWindow(ctypes.c_void_p(hwnd), SW_HIDE)
+            hidden += 1
+        except (OSError, ValueError):  # pragma: no cover - 枚举中的瞬态失败
+            pass
+        return 1
+
+    callback = _WNDENUMPROC(_callback)
+    try:
+        _user32.EnumWindows(callback, 0)
+    except (OSError, ValueError):  # pragma: no cover
+        return hidden
+    return hidden
+
+
+def hide_host_covering_frames(host_hwnd: int) -> int:
+    """隐藏冷启动时盖在应用窗口上的 Office 空壳框架（服务器进程尚未确定时使用）。
+
+    ``DoPreview`` 之前还拿不到服务器进程 ID（宿主下还没有子窗口），但 Word 此时
+    可能已经把主框架铺在屏幕上。这里枚举桌面顶层窗口，隐藏同时满足以下条件的
+    窗口：
+
+    - 类名属于 :data:`_OFFICE_SERVER_FRAME_CLASSES`；
+    - 标题是空壳（空串或纯应用名，如 ``Word``）；
+    - 几何与宿主窗口几乎重合，或者面积达到屏幕的 40% 以上（Word 有时直接按
+      整屏建框架）。
+
+    形如 ``报告.docx - Word`` 的文档窗口标题不匹配空壳规则，绝不会被隐藏。
+
+    Args:
+        host_hwnd: 宿主窗口句柄。
+
+    Returns:
+        int: 被隐藏的窗口数量。
+    """
+    if _user32 is None:  # pragma: no cover - 非 Windows
+        return 0
+    host_rect = window_rect(host_hwnd)
+    screen_width = int(_user32.GetSystemMetrics(0) or 0)
+    screen_height = int(_user32.GetSystemMetrics(1) or 0)
+    screen_area = screen_width * screen_height
+    hidden = 0
+
+    def _callback(hwnd: int, _lparam: int) -> int:
+        nonlocal hidden
+        try:
+            if not _user32.IsWindowVisible(ctypes.c_void_p(hwnd)):
+                return 1
+            if window_class_name(hwnd) not in _OFFICE_SERVER_FRAME_CLASSES:
+                return 1
+            if not is_blank_frame_title(window_title(hwnd)):
+                return 1
+            rect = window_rect(hwnd)
+            large = bool(screen_area) and rect[2] * rect[3] >= screen_area * 0.4
+            if not large and not rects_almost_equal(rect, host_rect):
+                return 1
+            _user32.ShowWindow(ctypes.c_void_p(hwnd), SW_HIDE)
+            hidden += 1
+        except (OSError, ValueError):  # pragma: no cover - 枚举中的瞬态失败
+            pass
+        return 1
+
+    callback = _WNDENUMPROC(_callback)
+    try:
+        _user32.EnumWindows(callback, 0)
+    except (OSError, ValueError):  # pragma: no cover
+        return hidden
+    return hidden
+
+
+def hide_frames_overlapping_host(host_hwnd: int, min_ratio: float = 0.55) -> int:
+    """隐藏压住宿主窗口大半面积的 Office 顶层窗口（不限类名）。
+
+    不同 Office 版本/主题的框架类名会变（``OpusApp``、``Framework::CFrame``、
+    ``OpusWindowsFrame`` …），只按类名过滤会漏。这里改为**按几何判定**：属于
+    Office 进程、可见、标题为空壳，且与宿主窗口的重叠面积达到宿主面积的
+    ``min_ratio`` 以上，就隐藏。
+
+    带标题的用户文档窗口（``报告.docx - Word``）永不触碰。
+
+    Args:
+        host_hwnd: 宿主窗口句柄。
+        min_ratio: 重叠面积占宿主面积的比例阈值。
+
+    Returns:
+        int: 被隐藏的窗口数量。
+    """
+    if _user32 is None:  # pragma: no cover - 非 Windows
+        return 0
+    host_rect = window_rect(host_hwnd)
+    host_area = host_rect[2] * host_rect[3]
+    if host_area <= 0:  # pragma: no cover - 尚未布局
+        return 0
+    hidden = 0
+
+    def _callback(hwnd: int, _lparam: int) -> int:
+        nonlocal hidden
+        try:
+            if not _user32.IsWindowVisible(ctypes.c_void_p(hwnd)):
+                return 1
+            # 先做便宜的几何判定，只有压住宿主的窗口才去查进程（避免每轮
+            # 对几十上百个顶层窗口都 OpenProcess 一次）。
+            left, top, width, height = window_rect(hwnd)
+            if width <= 0 or height <= 0:
+                return 1
+            overlap_x = max(
+                0,
+                min(left + width, host_rect[0] + host_rect[2]) - max(left, host_rect[0]),
+            )
+            overlap_y = max(
+                0,
+                min(top + height, host_rect[1] + host_rect[3]) - max(top, host_rect[1]),
+            )
+            if overlap_x * overlap_y < host_area * min_ratio:
+                return 1
+            if not is_office_process_window(hwnd):
+                return 1
+            if window_class_name(hwnd) in _OFFICE_DOCUMENT_CLASSES:
+                return 1
+            if not is_blank_frame_title(window_title(hwnd)):
+                return 1
+            _user32.ShowWindow(ctypes.c_void_p(hwnd), SW_HIDE)
+            hidden += 1
+        except (OSError, ValueError):  # pragma: no cover - 枚举中的瞬态失败
+            pass
+        return 1
+
+    callback = _WNDENUMPROC(_callback)
+    try:
+        _user32.EnumWindows(callback, 0)
+    except (OSError, ValueError):  # pragma: no cover
+        return hidden
+    return hidden

@@ -47,10 +47,11 @@ from PySide6.QtWidgets import (
 from theme import tm
 from components.styled_button import StyledButton
 from components.styled_loading import StyledLoading
+from sopeek.services import office_native_preview_service
 from sopeek.services.office_converter_worker import OfficeConverterWorker
 from sopeek.services.office_error_report import build_office_error_report
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
-from sopeek.utils.app_logger import error
+from sopeek.utils.app_logger import error, warning
 
 
 class OfficePreviewerLayout(QWidget):
@@ -113,6 +114,19 @@ class OfficePreviewerLayout(QWidget):
         self._pdf_holder_layout: Optional[QVBoxLayout] = None
         self._last_error_message: str = ""
         self._last_error_report: str = ""
+        #: 预览方式：``"native"`` 直接托管 Office/WPS 组件（默认），``"pdf"`` 走转换链路。
+        self._preview_mode: str = "native"
+        #: 懒创建的 Office 原生视图（``OfficeNativeView``）。
+        self._native: Optional[Any] = None
+        self._native_holder_layout: Optional[QVBoxLayout] = None
+        #: 最近一次原生加载失败的文件路径（防止同一文件反复"原生→PDF"抖动）。
+        self._native_failed_path: str = ""
+        #: 本次 set_file 的原始 file_info（模式切换后原地重载用）。
+        self._current_file_info: dict = {}
+        #: 本次文件因原生不可用 / 失败而强制走 PDF（每次 set_file 重置）。
+        self._file_force_pdf: bool = False
+        #: 正在原生加载的路径（用于丢弃过期失败信号）。
+        self._native_loading_path: str = ""
 
         self._init_ui()
 
@@ -269,6 +283,13 @@ class OfficePreviewerLayout(QWidget):
         self._pdf_holder_layout.setSpacing(0)
         self._content_stack.addWidget(self._pdf_holder)
 
+        # index 5：Office 原生视图（懒内嵌 OfficeNativeView，托管 IPreviewHandler）
+        self._native_holder = QWidget()
+        self._native_holder_layout = QVBoxLayout(self._native_holder)
+        self._native_holder_layout.setContentsMargins(0, 0, 0, 0)
+        self._native_holder_layout.setSpacing(0)
+        self._content_stack.addWidget(self._native_holder)
+
         self._content_stack.setCurrentWidget(self._overlay)
         layout.addWidget(self._content_area, stretch=1)
 
@@ -312,7 +333,26 @@ class OfficePreviewerLayout(QWidget):
         suffix = str(normalized.get("suffix", "") or "").lower().lstrip(".")
         self._current_suffix = suffix
         self._current_path = str(normalized.get("path", "") or "")
+        self._current_file_info = dict(normalized or {})
+        self._file_force_pdf = False
+        self._native_failed_path = ""
+        self._native_loading_path = ""
 
+        if self._preview_mode == "native" and self._native_is_available(suffix):
+            self._show_native(self._current_path)
+            return
+        self._start_conversion(dict(normalized or {}), gen)
+
+    def _start_conversion(self, normalized: dict, gen: int) -> None:
+        """启动 PDF 转换 worker（``converted`` / ``failed`` 由 generation 守卫）。
+
+        Args:
+            normalized: 已归一化的 ``{"path": str, "suffix": str}`` 字典。
+            gen: 本轮 generation 值。
+        """
+        self._placeholder.setText("正在转换 Office 文档…")
+        self._loading_spinner.setVisible(True)
+        self._content_stack.setCurrentWidget(self._overlay)
         worker = OfficeConverterWorker(dict(normalized or {}))
         worker.converted.connect(
             lambda payload, g=gen: self._on_converted(payload, g)
@@ -331,6 +371,108 @@ class OfficePreviewerLayout(QWidget):
             )
         self._current_worker = worker
         worker.start()
+
+    # ── 预览方式（PDF 转换 / Office 原生组件） ─────────────────────────────
+
+    @property
+    def office_preview_mode(self) -> str:
+        """当前预览方式：``"native"`` 或 ``"pdf"``。"""
+        return self._preview_mode
+
+    def set_office_preview_mode(self, mode: str) -> None:
+        """切换预览方式；正在显示文件时立即按新方式重载。
+
+        Args:
+            mode: ``"native"``（系统 Office/WPS 组件，默认）或 ``"pdf"``
+                （转换后预览）。非法值回退 ``"native"``，与设置层校验口径一致。
+        """
+        normalized = str(mode or "").strip().lower()
+        if normalized not in ("pdf", "native"):
+            normalized = "native"
+        if normalized == self._preview_mode:
+            return
+        self._preview_mode = normalized
+        self._placeholder.setText(self._loading_text())
+        if self._current_path and not self._cleaned_up and self._current_file_info:
+            self._file_force_pdf = False
+            self.set_file(dict(self._current_file_info))
+
+    def _loading_text(self) -> str:
+        """加载占位文案（随预览方式变化）。"""
+        if self._preview_mode == "native":
+            return "正在使用 Office 组件加载…"
+        return "正在转换 Office 文档…"
+
+    def _native_is_available(self, suffix: str) -> bool:
+        """该后缀是否有可用的 Office/WPS 预览组件（任何异常按不可用处理）。"""
+        if not self._current_path or not suffix:
+            return False
+        try:
+            if not office_native_preview_service.is_supported():
+                return False
+            return bool(
+                office_native_preview_service.availability(f".{suffix}").available
+            )
+        except Exception as exc:  # noqa: BLE001 - 能力探测失败一律回退 PDF
+            warning(f"[OfficePreviewerLayout] 探测 Office 原生预览失败: {exc}")
+            return False
+
+    def _show_native(self, path: str) -> None:
+        """切到原生视图并开始加载（失败由 ``failed`` 信号触发回退）。
+
+        注意：这里必须**直接切到 ``_native_holder``**，让 ``OfficeNativeView`` 的
+        宿主页真正可见——Office 处理器用宿主窗口尺寸创建承载窗口，宿主若被
+        ``QStackedLayout`` 隐藏，Word 会退化成 150×45 的小窗口。加载提示由视图
+        自己的原生覆盖层负责，不再用本布局的占位覆盖层。
+        """
+        view = self._ensure_native()
+        self._native_loading_path = str(path or "")
+        self._placeholder.setText(self._loading_text())
+        self._loading_spinner.setVisible(True)
+        self._content_stack.setCurrentWidget(self._native_holder)
+        # 覆盖层无顶栏：通知宿主迁移统一按钮
+        self.unified_action_host_changed.emit()
+        try:
+            view.load(path)
+        except Exception as exc:  # noqa: BLE001 - 视图异常同样回退
+            self._on_native_failed(f"Office 原生预览启动失败：{exc}")
+
+    def _on_native_loaded(self) -> None:
+        """原生渲染就绪：隐藏占位并切到原生视图。"""
+        if self._cleaned_up:
+            return
+        self._loading_spinner.setVisible(False)
+        self._content_stack.setCurrentWidget(self._native_holder)
+        self.unified_action_host_changed.emit()
+
+    def _on_native_failed(self, message: str) -> None:
+        """原生预览失败：静默回退本次文件为 PDF 转换（不弹窗）。"""
+        if self._cleaned_up or not self._current_path:
+            return
+        failed_path = self._native_loading_path
+        if failed_path and failed_path != self._current_path:
+            return
+        # 同一文件已经因原生失败回退过：迟到的重复失败不再重复启动转换。
+        if self._file_force_pdf and self._native_failed_path == self._current_path:
+            return
+        warning(
+            f"[OfficePreviewerLayout] Office 原生预览不可用，回退 PDF 转换: {message}"
+        )
+        self._native_failed_path = self._current_path
+        self._file_force_pdf = True
+        self._native_loading_path = ""
+        self._start_conversion(dict(self._current_file_info), self._generation)
+
+    def _ensure_native(self) -> Any:
+        """懒创建 ``OfficeNativeView``（首次调用时创建并连接信号）。"""
+        if self._native is None:
+            from sopeek.ui.layout.preview.office_native_view import OfficeNativeView
+
+            self._native = OfficeNativeView(self._native_holder)
+            self._native.failed.connect(self._on_native_failed)
+            self._native.loaded.connect(self._on_native_loaded)
+            self._native_holder_layout.addWidget(self._native)  # type: ignore[union-attr]
+        return self._native
 
     def unified_action_host(self):
         """统一操作按钮宿主（``unified_action_host`` 协议，New 布局注入用）。
@@ -367,6 +509,12 @@ class OfficePreviewerLayout(QWidget):
         # 使在途 worker 的信号全部过期（即使它们仍被排队投递）
         self._generation += 1
         self._cancel_worker()
+        # 先卸载 Office 原生会话（原生子窗口必须先 Unload 才能随控件销毁）
+        if self._native is not None:
+            try:
+                self._native.cleanup()
+            except (RuntimeError, TypeError):
+                pass
         # 退出内嵌 PdfPreviewerLayout 的全屏状态，避免 dangling pointer
         if self._pdf is not None:
             try:
@@ -436,9 +584,15 @@ class OfficePreviewerLayout(QWidget):
         self._error_message.clear()
         self._error_hint.setVisible(True)
         self._reset_copy_button()
-        self._placeholder.setText("正在转换 Office 文档…")
+        self._placeholder.setText(self._loading_text())
         self._loading_spinner.setVisible(True)
         self._content_stack.setCurrentWidget(self._overlay)
+        # 先卸载原生会话：原生子窗口会盖住覆盖层，必须真正 Unload 才会消失。
+        if self._native is not None:
+            try:
+                self._native.unload()
+            except Exception as exc:  # noqa: BLE001 - 卸载失败不应阻断切换
+                warning(f"[OfficePreviewerLayout] 卸载 Office 原生视图失败: {exc}")
         # 覆盖层无顶栏：通知宿主迁移统一按钮（若此前在 PDF 顶栏内）
         self.unified_action_host_changed.emit()
 

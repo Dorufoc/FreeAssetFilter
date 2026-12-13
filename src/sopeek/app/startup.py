@@ -29,7 +29,7 @@ import time
 import traceback
 from typing import Any, Optional
 
-from PySide6.QtCore import QObject, QRunnable, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QRunnable, QTimer, Qt, Signal
 
 # 注：`sopeek.core.pools` 在 `_start_background_warmup` 内延迟导入，
 # 避免把 Qt 池/ctypes 初始化拉到「进程→首帧」的关键路径上。
@@ -193,6 +193,33 @@ class StartupWarmupThread(QRunnable):
 
 class StartupController(QObject):
     """引导层启动任务编排器（全部经 QTimer 调度到主线程）。"""
+
+    first_frame_ready = Signal()
+
+    def show_startup_window(self) -> None:
+        """透明显示，等客户区首次绘制后再揭开，避免露出 DWM 空白底板。"""
+        self._reveal_timer = QTimer(self.window)
+        self._reveal_timer.setSingleShot(True)
+        self._reveal_timer.timeout.connect(self._reveal_window)
+        self.window.centralWidget().installEventFilter(self)
+        self.window.setWindowOpacity(0.0)
+        # 最小化、远程桌面等场景可能一直没有绘制通知，不能永久透明。
+        self._reveal_timer.start(1500)
+        self.window.show()
+        self.window.repaint()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """首个 Paint 到来后只监听一次，留出合成时间。"""
+        if event.type() == QEvent.Type.Paint:
+            watched.removeEventFilter(self)
+            self._reveal_timer.start(32)
+        return False
+
+    def _reveal_window(self) -> None:
+        """恢复不透明并通知入口继续分阶段启动。"""
+        self.window.centralWidget().removeEventFilter(self)
+        self.window.setWindowOpacity(1.0)
+        self.first_frame_ready.emit()
 
     def __init__(self, app, window) -> None:
         super().__init__()

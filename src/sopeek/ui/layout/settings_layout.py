@@ -80,6 +80,7 @@ from sopeek.utils.version_info import (
     get_local_version,
     get_update_source,
 )
+from sopeek.services import office_native_preview_service
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
 
 
@@ -1930,6 +1931,12 @@ class GeneralSettingsPage(QWidget):
     CLOSE_ACTIONS: tuple[str, ...] = ("ask", "tray", "quit")
     CLOSE_ACTION_LABELS: tuple[str, ...] = ("每次询问", "最小化到托盘", "直接退出")
 
+    #: Office 文档预览方式（general.office_preview_mode）：
+    #: "native" 直接托管系统内 Office/WPS 预览组件原生渲染（默认，排在最前）；
+    #: "pdf" 先用 Office/WPS 转成 PDF 再交给 PDF 预览器。
+    OFFICE_PREVIEW_MODES: tuple[str, ...] = ("native", "pdf")
+    OFFICE_PREVIEW_LABELS: tuple[str, ...] = ("Office 原生", "转换为 PDF")
+
     #: 通用页任一设置项发生用户改动时发出，宿主据此刷新「有更改未保存」提示。
     #: 通用页设置属「非外观项」，不实时生效、只能经「保存」按钮提交。
     staged_changed = Signal()
@@ -1975,6 +1982,12 @@ class GeneralSettingsPage(QWidget):
         self._general_updating: bool = False  # 编程式同步开关的守卫标志
         self._ai_row: SettingsRow | None = None
         self._ai_toggle: StyledToggle | None = None
+        # Office 文档预览方式状态（默认 "native"；初值由 refresh_from_staging
+        # 从暂存缓存读取）
+        self._office_preview_mode: str = "native"
+        self._office_preview_updating: bool = False  # 编程式切换的守卫标志
+        self._office_preview_row: SettingsRow | None = None
+        self._office_preview_segmented: StyledSegmented | None = None
         self._drives_row: SettingsRow | None = None
         self._drives_toggle: StyledToggle | None = None
         self._blank_back_row: SettingsRow | None = None
@@ -2031,6 +2044,23 @@ class GeneralSettingsPage(QWidget):
         self._ai_toggle.toggled.connect(self._on_ai_entry_toggled)
         self._ai_row.set_control(self._ai_toggle)
         layout.addWidget(self._ai_row)
+
+        # ── Office 文档预览方式（默认「Office 原生」，排在最前）──
+        # 暂存隔离铁律：分段控件只写入 SettingsStagingCache
+        # （general.office_preview_mode），点击「确定」才经 _submit_settings
+        # 下发主窗口并落盘。
+        self._office_preview_row = SettingsRow(
+            title="Office 文档预览",
+            description=self._office_preview_description_text(),
+        )
+        self._office_preview_segmented = StyledSegmented(variant="pill", size="sm")
+        for label in self.OFFICE_PREVIEW_LABELS:
+            self._office_preview_segmented.add_segment(label)
+        self._office_preview_segmented.current_changed.connect(
+            self._on_office_preview_changed
+        )
+        self._office_preview_row.set_control(self._office_preview_segmented)
+        layout.addWidget(self._office_preview_row)
 
         # ── 网络/映射盘与光驱（默认关闭）──
         self._drives_row = SettingsRow(
@@ -2168,6 +2198,57 @@ class GeneralSettingsPage(QWidget):
         self._ai_entry = bool(checked)
         self._staging_cache.set("general.enable_ai_entry", self._ai_entry)
         self.staged_changed.emit()
+
+    def _office_preview_description_text(self) -> str:
+        """生成 Office 预览方式行的说明文字（含本机组件可用性提示）。
+
+        Returns:
+            str: 基础说明 + 换行 + 原生组件探测结果（探测失败时只保留基础说明）。
+        """
+        base = (
+            "「Office 原生」直接调用系统 Office/WPS 预览组件渲染（默认）；"
+            "「转换为 PDF」先用 Office/WPS 转成 PDF 再预览。"
+        )
+        try:
+            summary = office_native_preview_service.availability_summary()
+        except Exception as exc:  # noqa: BLE001 - 探测失败只影响提示文案
+            debug(f"探测 Office 原生预览组件失败: {exc}")
+            summary = ""
+        return f"{base}\n{summary}" if summary else base
+
+    def _on_office_preview_changed(self, index: int) -> None:
+        """Office 预览方式切换：只写入暂存缓存，点击「确定」才生效。"""
+        if self._office_preview_updating:
+            return
+        if not 0 <= index < len(self.OFFICE_PREVIEW_MODES):
+            return
+        mode = self.OFFICE_PREVIEW_MODES[index]
+        if mode == self._office_preview_mode:
+            return
+        self._office_preview_mode = mode
+        self._staging_cache.set("general.office_preview_mode", mode)
+        self.staged_changed.emit()
+
+    def _sync_office_preview_segment(self, animated: bool = False) -> None:
+        """把 ``_office_preview_mode`` 回填到分段控件（守卫防止信号回环）。
+
+        Args:
+            animated: 是否以动画切换选中段（刷新/初始化时传 False）。
+        """
+        segmented = self._office_preview_segmented
+        if segmented is None:
+            return
+        try:
+            target = self.OFFICE_PREVIEW_MODES.index(self._office_preview_mode)
+        except ValueError:
+            target = 0
+        self._office_preview_updating = True
+        try:
+            segmented.set_current_index(target, animate=animated)
+        except Exception as exc:  # noqa: BLE001 - 同步失败不回抛给调用方
+            debug(f"同步 Office 预览方式分段控件失败: {exc}")
+        finally:
+            self._office_preview_updating = False
 
     def _on_remote_drives_toggled(self, checked: bool) -> None:
         """网络盘/光驱开关：只写入暂存缓存，点击「确定」才生效。"""
@@ -2474,12 +2555,23 @@ class GeneralSettingsPage(QWidget):
         self._sync_layout_segment()
         self._sync_general_toggles()
         self._sync_description_text()
+        # Office 预览方式默认 "native"：缺键/非法值一律回退 "native"（与 V2 默认树一致）。
+        saved_office_mode = self._staging_cache.get(
+            "general.office_preview_mode", "native"
+        )
+        self._office_preview_mode = (
+            saved_office_mode
+            if saved_office_mode in self.OFFICE_PREVIEW_MODES
+            else "native"
+        )
+        self._sync_office_preview_segment()
 
     def refresh_theme(self) -> None:
         """主题切换时刷新页面内文字样式（按统一 token 重注册）。"""
         for row in (
             self._layout_row,
             self._ai_row,
+            self._office_preview_row,
             self._drives_row,
             self._hidden_row,
             self._system_row,
@@ -4788,6 +4880,16 @@ class SettingsLayout(QWidget):
             close_action = "ask"
         if close_action not in ("ask", "tray", "quit"):
             close_action = "ask"
+        # Office 预览方式：只接受 "pdf"/"native"，缺失/非法回退 "native"
+        #（与 V2 合并口径一致；native 不可用时预览器内部自动回退 PDF）。
+        if isinstance(staged_general, dict):
+            office_preview_mode = staged_general.get(
+                "office_preview_mode", "native"
+            )
+        else:
+            office_preview_mode = "native"
+        if office_preview_mode not in ("pdf", "native"):
+            office_preview_mode = "native"
         # 启动时检查更新：仅接受真实 bool（缺失/非法一律回退 True，与
         # V2 合并口径一致）；本键只落盘，不触发网络或更新服务。
         if isinstance(staged_general, dict):
@@ -4836,6 +4938,7 @@ class SettingsLayout(QWidget):
         _unset_value = object()
         prev_check_updates_on_startup: object = _unset_value
         prev_update_source: object = _unset_value
+        prev_office_preview_mode: object = _unset_value
 
         # 设置窗口过渡：与实时预览同款整窗交叉淡入淡出（单实例去重）；
         # 遮罩创建失败仅告警，不阻塞提交本身。
@@ -4891,6 +4994,7 @@ class SettingsLayout(QWidget):
                 floating_pool,
                 floating_pool_snap,
                 close_action,
+                office_preview_mode,
             )
 
             # 性能档位应用（仅提交路径调用；顺序：定时器档位 → 进程电源策略
@@ -4911,6 +5015,14 @@ class SettingsLayout(QWidget):
             prev_update_source = v2.get(
                 "update.source", DEFAULT_UPDATE_SOURCE
             )
+            # Office 预览方式在同一次提交里已先经 set_office_preview_mode 即时
+            # 下发到主窗口；落盘失败时必须把它也拨回提交前的值，否则界面已
+            # 提示「已回滚」而预览方式仍停留在新值。
+            prev_office_preview_mode = v2.get(
+                "general.office_preview_mode", "native"
+            )
+            if prev_office_preview_mode not in ("pdf", "native"):
+                prev_office_preview_mode = "native"
             v2.set("appearance.theme_mode", theme_mode)
             v2.set("appearance.theme", theme)
             v2.set("appearance.accent_color", saved_accent)
@@ -4932,6 +5044,7 @@ class SettingsLayout(QWidget):
             v2.set("general.floating_pool_enabled", floating_pool)
             v2.set("general.floating_pool_snap_enabled", floating_pool_snap)
             v2.set("general.close_action", close_action)
+            v2.set("general.office_preview_mode", office_preview_mode)
             v2.set(
                 "general.check_updates_on_startup", check_updates_on_startup
             )
@@ -4966,6 +5079,29 @@ class SettingsLayout(QWidget):
                     v2.set("update.source", prev_update_source)
                 except Exception as rollback_exc:
                     debug(f"回滚更新源设置失败：{rollback_exc}")
+            if (
+                v2 is not None
+                and prev_office_preview_mode is not _unset_value
+            ):
+                try:
+                    v2.set(
+                        "general.office_preview_mode",
+                        prev_office_preview_mode,
+                    )
+                    rollback_mw = self._appearance_page.find_main_window()
+                    office_mode_setter = (
+                        getattr(
+                            rollback_mw,
+                            "set_office_preview_mode",
+                            None,
+                        )
+                        if rollback_mw is not None
+                        else None
+                    )
+                    if callable(office_mode_setter):
+                        office_mode_setter(prev_office_preview_mode)
+                except Exception as rollback_exc:
+                    debug(f"回滚 Office 预览方式失败：{rollback_exc}")
             self._notify_save_failure(exc)
             return False
 
@@ -5139,6 +5275,7 @@ class SettingsLayout(QWidget):
         floating_pool: bool,
         floating_pool_snap: bool,
         close_action: str,
+        office_preview_mode: str,
     ) -> None:
         """将暂存的通用页开关应用到主窗口（仅提交路径调用）。
 
@@ -5148,7 +5285,8 @@ class SettingsLayout(QWidget):
         显示受保护系统文件控制文件选择器的可见性过滤，全局浮窗控制
         桌面浮窗的存在（``set_floating_pool_enabled`` 建/拆窗），贴边
         吸附控制浮窗拖动靠边时的自动吸附（``set_floating_pool_snap_enabled``）。
-        关闭行为经 ``set_close_action`` 下发（仅更新内存态，落盘由调用方
+        关闭行为经 ``set_close_action`` 下发，Office 预览方式经
+        ``set_office_preview_mode`` 下发（均仅更新内存态，落盘由调用方
         完成）。失败仅记录 warning，不阻断整体提交。
 
         Args:
@@ -5160,6 +5298,7 @@ class SettingsLayout(QWidget):
             floating_pool: 是否启用全局存储池浮窗。
             floating_pool_snap: 是否启用浮窗贴边吸附。
             close_action: 关闭主窗口行为（"ask" | "tray" | "quit"）。
+            office_preview_mode: Office 预览方式（"pdf" | "native"）。
         """
         try:
             mw = self._appearance_page.find_main_window()
@@ -5191,6 +5330,9 @@ class SettingsLayout(QWidget):
             close_action_setter = getattr(mw, "set_close_action", None)
             if close_action_setter is not None:
                 close_action_setter(close_action)
+            office_mode_setter = getattr(mw, "set_office_preview_mode", None)
+            if office_mode_setter is not None:
+                office_mode_setter(office_preview_mode)
         except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻断提交
             from sopeek.utils.app_logger import warning
 
@@ -5199,7 +5341,7 @@ class SettingsLayout(QWidget):
                 f"（AI={ai_entry}, 远程盘={include_remote}, 空白右键返回={blank_back},"
                 f" 隐藏文件={show_hidden_files}, 系统文件={show_system_files},"
                 f" 全局浮窗={floating_pool}, 贴边吸附={floating_pool_snap},"
-                f" 关闭行为={close_action}）: {exc}"
+                f" 关闭行为={close_action}, Office 预览方式={office_preview_mode}）: {exc}"
             )
 
     def _apply_staged_perf_profile(self, profile: str) -> None:

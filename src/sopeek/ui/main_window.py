@@ -918,6 +918,9 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             self._floating_pool_snap_enabled,
         ) = self._load_general_toggles()
         self._close_action = self._load_close_action()
+        # Office 文档预览方式（general.office_preview_mode；"pdf" | "native"）：
+        # 启动时读取，提交时经 set_office_preview_mode 即时生效。
+        self._office_preview_mode: str = self._load_office_preview_mode()
         self._background_mode = background_saved.get("mode", "mica")
         self._background_image_name = background_saved.get("image", "")
         self._background_ambient = bool(background_saved.get("ambient", True))
@@ -1200,6 +1203,32 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         except Exception:
             behavior = "ask"
         return behavior if behavior in ("ask", "tray", "quit") else "ask"
+
+    @staticmethod
+    def _load_office_preview_mode() -> str:
+        """启动时读取 Office 预览方式（``general.office_preview_mode``）。
+
+        取值 "native"（直接托管系统 Office/WPS 预览组件）或 "pdf"（Office/WPS
+        → PDF 再预览）；缺失/非法一律回退 "native"（与 DEFAULT_SETTINGS_V2
+        默认一致）。
+
+        Returns:
+            str: 预览方式："native" 或 "pdf"。
+        """
+        try:
+            # 优先复用应用引导层提前加载的设置管理器，避免启动期二次磁盘加载。
+            app = QApplication.instance()
+            v2 = getattr(app, "settings_manager", None)
+            if v2 is None:
+                from sopeek.core.managers.settings_manager_v2 import SettingsManagerV2
+
+                v2 = SettingsManagerV2()
+                v2.load()
+            mode = v2.get("general.office_preview_mode", "native")
+        except Exception as exc:  # noqa: BLE001 - 读取失败按默认值处理
+            debug(f"读取 Office 预览方式失败（按默认值处理）：{exc}")
+            mode = "native"
+        return mode if mode in ("pdf", "native") else "native"
 
     def _setup_window(self) -> None:
         """设置窗口基本属性"""
@@ -1794,6 +1823,11 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                     self._previewer.set_show_system_files(self._show_system_files)
                 except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻塞构建
                     warning(f"显示隐藏/系统文件开关下发失败: {exc}")
+                # Office 预览方式随启动读取结果下发（Office 预览器消费；默认 PDF 转换）
+                try:
+                    self._previewer.set_office_preview_mode(self._office_preview_mode)
+                except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻塞构建
+                    warning(f"Office 预览方式下发失败: {exc}")
                 # 统一操作按钮承载方式：New 布局走预览器顶栏（经典走底部栏）
                 self._previewer.set_actions_mode(self._layout_mode == "workspace")
                 # 经典布局：底部操作栏挂到右列槽位（信息面板下方，整列最底部）
@@ -5914,6 +5948,25 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         valid = behavior in ("ask", "tray", "quit")
         self._close_action = behavior if valid else "ask"
         debug(f"关闭主窗口行为已更新: {self._close_action}")
+
+    def set_office_preview_mode(self, mode: str) -> None:
+        """运行时更新 Office 文档预览方式（设置提交路径调用；幂等）。
+
+        仅更新内存态并逐级下发给统一预览器（Office 预览器会按新方式重载
+        当前文档）；不落盘（落盘由设置页提交完成）。非法值按 "native" 处理。
+
+        Args:
+            mode: "native"（系统 Office/WPS 组件）或 "pdf"（转 PDF 预览）。
+        """
+        normalized = mode if mode in ("pdf", "native") else "native"
+        self._office_preview_mode = normalized
+        previewer = self._previewer
+        if previewer is None:
+            return
+        try:
+            previewer.set_office_preview_mode(self._office_preview_mode)
+        except Exception as exc:  # noqa: BLE001 - 下发失败不抛给调用方
+            warning(f"Office 预览方式应用失败: {exc}")
 
     # ── 关闭询问 / 系统托盘 ─────────────────────────────────────────────
 

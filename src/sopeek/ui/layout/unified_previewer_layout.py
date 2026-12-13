@@ -107,6 +107,8 @@ class UnifiedPreviewerLayout(QWidget):
         self._show_system_files: bool = False
         # 音频播放背景效果（由主窗口下发；媒体预览器消费，默认流体背景）
         self._audio_background_effect: str = "fluid"
+        # Office 预览方式（由主窗口下发；Office 预览器消费，默认 Office 原生）
+        self._office_preview_mode: str = "native"
         self._placeholder_label: Optional[QLabel] = None
         self._content_layout: Optional[QVBoxLayout] = None
 
@@ -711,6 +713,23 @@ class UnifiedPreviewerLayout(QWidget):
         if self._current_preview_widget is not None:
             self._apply_audio_background_effect(self._current_preview_widget)
 
+    def set_office_preview_mode(self, mode: str) -> None:
+        """运行时切换 Office 预览方式（幂等；主窗口启动/设置提交路径调用）。
+
+        仅 Office 预览器消费：``"native"`` 直接托管系统 Office/WPS 预览组件，
+        ``"pdf"`` 走「转 PDF 再预览」链路。未创建预览器时仅记录，创建时下发；
+        正在显示 Office 文档时由预览器自行按新方式重载。
+
+        Args:
+            mode: ``"native"`` 或 ``"pdf"``；非法值回退 ``"native"``。
+        """
+        normalized = str(mode or "").strip().lower()
+        if normalized not in ("pdf", "native"):
+            normalized = "native"
+        self._office_preview_mode = normalized
+        if self._current_preview_widget is not None:
+            self._apply_office_preview_mode(self._current_preview_widget)
+
     def current_file_info(self) -> Optional[dict]:
         """返回当前预览文件信息（无预览时为 None；信息面板联动用）。"""
         return self._current_file_info
@@ -726,6 +745,16 @@ class UnifiedPreviewerLayout(QWidget):
             setter(self._audio_background_effect)
         except Exception as exc:  # noqa: BLE001 - 开关下发失败不影响预览
             warning(f"音频背景效果下发失败: {exc}")
+
+    def _apply_office_preview_mode(self, widget: QWidget) -> None:
+        """将 Office 预览方式下发给支持的预览器（不支持则静默跳过）。"""
+        setter = getattr(widget, "set_office_preview_mode", None)
+        if not callable(setter):
+            return
+        try:
+            setter(self._office_preview_mode)
+        except Exception as exc:  # noqa: BLE001 - 开关下发失败不影响预览
+            warning(f"Office 预览方式下发失败: {exc}")
 
     def _apply_ai_entry_flag(self, widget: QWidget) -> None:
         """将 AI 入口开关下发给支持的预览器（不支持则静默跳过）。"""
@@ -900,6 +929,8 @@ class UnifiedPreviewerLayout(QWidget):
                 self._current_preview_type = previewer_class
                 # AI 入口开关下发（仅支持的预览器；关闭时不创建相关控件）
                 self._apply_ai_entry_flag(self._current_preview_widget)
+                # Office 预览方式下发（Office 预览器消费；默认 PDF 转换）
+                self._apply_office_preview_mode(self._current_preview_widget)
                 # 音频背景效果下发（媒体预览器消费；默认流体背景）
                 self._apply_audio_background_effect(self._current_preview_widget)
                 # 显示隐藏/系统文件开关下发（仅支持的预览器；文件夹预览器消费）

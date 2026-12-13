@@ -622,6 +622,13 @@ DEFAULT_SETTINGS_V2: Dict[str, Any] = {
         # 启动时由 MainWindow._load_close_action 读取，提交时经
         # MainWindow.set_close_action 下发。
         "close_action": "ask",
+        # Office 文档预览方式（设置页「通用」分类，默认 "native"）：
+        # "native"（直接托管系统 Office/WPS 预览组件，原生渲染与滚动） |
+        # "pdf"（Office/WPS → PDF，再走 PDF 预览器）。
+        # native 不可用或加载失败时自动回退为 pdf。启动时由
+        # MainWindow._load_office_preview_mode 读取，提交时经
+        # MainWindow.set_office_preview_mode 下发。
+        "office_preview_mode": "native",
     },
     "update": {
         # 更新检查源（设置页「检查更新」页，默认 GitHub）：
@@ -1080,6 +1087,14 @@ class SettingsManagerV2:
                 "quit",
             ):
                 merged["general"]["close_action"] = staged_close_action
+            # office_preview_mode 为字符串白名单键（"pdf"/"native"）：
+            # 非字符串或不在白名单内（含旧文件缺键）一律保留默认 "native"。
+            staged_office_mode = general_loaded.get("office_preview_mode", None)
+            if isinstance(staged_office_mode, str) and staged_office_mode in (
+                "pdf",
+                "native",
+            ):
+                merged["general"]["office_preview_mode"] = staged_office_mode
 
         # update 域合并：source 只接受已登记的更新源标识（github/gitcode），
         # 旧文件缺键或非法值时回退默认 github（不抛异常）。
