@@ -3,17 +3,22 @@
 
 排版（单控件自绘文本流，从零实现）：
 - 内容区不再创建任何条目卡片 / 行容器 / 图标徽章等子控件，全部信息由
-  一个自绘控件以 QPainter 文本流逐行绘制（无可视定位框、无分隔线）。
+  一个自绘控件以 QPainter 文本流逐行绘制（无可视定位框、无可视分隔线）。
 - 顶部：文件名（大字号，超长省略，悬停提示全名）与其下方路径（单行显示，
   超长中间省略，悬停提示/单击复制仍为全文）；
   字段区：标签列定宽左对齐 + 值列自动换行。
-- 底侧常驻两行小字入口（滚动区外固定）：「详细信息」「哈希值」——
-  独立展开/收起、独立计算、互不触发；展开内容（含 EXIF 常用子集与
-  「展开全部 N 条标签」命中链接）作为画布区块追加并自动滚到底部。
+- 基础信息下方是居中的胶囊按钮（展开/收起箭头 + 文案）作为内联折叠触发
+  器：展开后在原位置向下平滑展示「详细信息」与「哈希值」两个区块，收起
+  时反向播放动画。展开/收起不主动滚到底部，尽量保持当前可视位置。
+- 哈希区默认只显示 Style 次选按钮「计算哈希值」，**绝不随折叠展开自动
+  计算**；用户点击后才在后台线程分块流式计算，同一位置切换为进度条，
+  计算完成后才显示「哈希值」标题与 MD5 / SHA1 / SHA256 三行结果。
+- 展开内容（含 EXIF 常用子集与「展开全部 N 条标签」命中链接）作为画布
+  区块追加。
 - 单击某字段值 = 复制该值；右键单击信息区 = 复制全部信息。两者都在底部
-  折叠入口行居中弹出「✓ 已复制 / ✓ 已复制全部信息」短暂提示（无右键菜单），
+  浮现「✓ 已复制 / ✓ 已复制全部信息」短暂提示（无右键菜单），
   提示以淡入淡出过渡显隐（受 ``appearance.animations.copy_toast`` 开关门控）。
-- 哈希展开时画布内自绘细进度条与百分比。
+- 哈希计算中该位置显示 Style 进度条，完成后才渲染最终结果。
 - 全部耗时采集在工作线程执行；切换文件/清空后旧结果作废（令牌守卫）；
   哈希与详细信息（不含 EXIF）写入共享缓存 ``<data>/cache/file_info.json``。
 """
@@ -23,6 +28,7 @@ from __future__ import annotations
 import os
 import subprocess  # noqa: F401 -- 模块级引用仅作测试补丁锚点：tests/.../test_file_info_panel.py 以 patch.object(fip_module.subprocess, "Popen") 打桩；生产代码在 _open_in_explorer 内函数级局部导入。
 import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 # 短路径导入（components.* / theme.*）的 sys.path 由 sopeek.ui 包统一注入，
@@ -30,7 +36,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import sopeek.ui  # noqa: F401  (副作用：把 sopeek/ui 加入 sys.path)
 
 from sopeek.utils.app_logger import debug
-from components.icon_utils import svg_tinted_pixmap
+from components.icon_utils import render_icon, svg_tinted_pixmap
+from components.styled_button import StyledButton
+from components.styled_progress import StyledProgress
 from components.styled_scroll_area import StyledScrollArea, StyledScrollBar
 from PySide6.QtCore import (
     QEasingCurve,
@@ -43,6 +51,7 @@ from PySide6.QtCore import (
     QSize,
     Qt,
     QTimer,
+    QVariantAnimation,
     Signal,
 )
 from PySide6.QtGui import (
@@ -79,6 +88,17 @@ from sopeek.utils.animation_settings import is_animation_enabled
 
 def _rgba(color: QColor) -> str:
     return f"rgba({color.red()},{color.green()},{color.blue()},{color.alpha() / 255:.2f})"
+
+
+def _mix_color(start: QColor, end: QColor, t: float) -> QColor:
+    """在两个颜色间线性插值（含 alpha），用于胶囊按钮的状态过渡。"""
+    ratio = max(0.0, min(1.0, float(t)))
+    return QColor(
+        int(round(start.red() + (end.red() - start.red()) * ratio)),
+        int(round(start.green() + (end.green() - start.green()) * ratio)),
+        int(round(start.blue() + (end.blue() - start.blue()) * ratio)),
+        int(round(start.alpha() + (end.alpha() - start.alpha()) * ratio)),
+    )
 
 
 def _fold_text_color() -> QColor:
@@ -231,84 +251,6 @@ class _MediaLightRowsTask(_WorkTask):
         self.done.emit(rows)
 
 
-class _FoldLink(QLabel):
-    """底部小字折叠入口（▸/▾ + 文案，hover 变色）。
-
-    Args:
-        text: 初始文案。
-        color: 常规文字颜色（QColor）；缺省为主题次要文字（浅色 text 60%，
-            深色 mid 80% 历史口径）。
-        hover_color: 悬停颜色；缺省为主题强调色（浅色为压暗后的 accent_text）。
-    """
-
-    clicked = Signal()
-
-    def __init__(
-        self,
-        text: str = "",
-        parent: Optional[QWidget] = None,
-        color: Optional[QColor] = None,
-        hover_color: Optional[QColor] = None,
-    ):
-        super().__init__(parent)
-        self._base_text = text
-        self._custom_color = color is not None
-        self._custom_hover = hover_color is not None
-        self._color = QColor(color) if color is not None else _fold_text_color()
-        self._hover_color = (
-            QColor(hover_color)
-            if hover_color is not None
-            else QColor(tm.accent if tm.is_dark_theme() else tm.accent_text)
-        )
-        self.setText(text)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-        self._hovered = False
-        self.setAttribute(Qt.WA_Hover, True)
-        self._apply_style()
-
-    def refresh_theme(self) -> None:
-        """主题切换后刷新默认配色（调用方显式传入的颜色保持不变）。"""
-        if not self._custom_color:
-            self._color = _fold_text_color()
-        if not self._custom_hover:
-            self._hover_color = QColor(
-                tm.accent if tm.is_dark_theme() else tm.accent_text
-            )
-        self._apply_style()
-
-    def _apply_style(self) -> None:
-        if not self.isEnabled():
-            text_color = _rgba(
-                tm.alpha_of(tm.mid, 35) if tm.is_dark_theme() else tm.text_disabled
-            )
-        elif self._hovered:
-            text_color = _rgba(self._hover_color)
-        else:
-            text_color = _rgba(self._color)
-        register_widget_qss(self, (f"color: {text_color}; font-size: 12px;"))
-
-    def set_text(self, text: str) -> None:
-        self._base_text = text
-        self.setText(text)
-        self._apply_style()
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.clicked.emit()
-        super().mouseReleaseEvent(event)
-
-    def enterEvent(self, event) -> None:  # noqa: N802
-        self._hovered = True
-        self._apply_style()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802
-        self._hovered = False
-        self._apply_style()
-        super().leaveEvent(event)
-
-
 class _InfoScrollArea(StyledScrollArea):
     """信息面板专用滚动区：不携带 QAbstractScrollArea 的最小高度暗示。
 
@@ -335,6 +277,7 @@ class _CanvasItem:
         "kind", "rect", "height", "text_h", "text", "full_text", "label",
         "value", "mono", "label_col", "value_x", "value_width",
         "row_height", "action", "progress", "track_top", "highlight", "lines",
+        "reveal", "pill_text", "pill_action", "pill_rect", "copyable",
     )
 
     def __init__(
@@ -358,6 +301,11 @@ class _CanvasItem:
         track_top: int = 0,
         highlight: bool = False,
         lines: Optional[List[str]] = None,
+        reveal: bool = False,
+        pill_text: str = "",
+        pill_action: str = "",
+        pill_rect: Optional[QRect] = None,
+        copyable: bool = True,
     ):
         self.kind = kind
         self.rect = rect
@@ -377,11 +325,17 @@ class _CanvasItem:
         self.track_top = track_top
         self.highlight = highlight
         self.lines = lines or []
+        #: 属于折叠面板展开内容（受折叠进度裁剪/淡入）。
+        self.reveal = reveal
+        self.pill_text = pill_text
+        self.pill_action = pill_action
+        self.pill_rect = pill_rect if pill_rect is not None else QRect()
+        self.copyable = copyable
 
     @property
     def is_field(self) -> bool:
         """可点击复制/定位/提示的条目（属性行、文件名行、路径行）。"""
-        return self.kind in ("grid", "title", "path")
+        return self.copyable and self.kind in ("grid", "title", "path")
 
     @property
     def content_h(self) -> int:
@@ -431,6 +385,12 @@ class _InfoCanvas(QWidget):
         self._items: List[_CanvasItem] = []
         self._hover_row: Optional[_CanvasItem] = None
         self._hover_link_action: Optional[str] = None
+        # 胶囊按钮的 hover/按下过渡：0=常态，1=悬停，2=按下（连续插值）。
+        self._pill_progress: Dict[str, float] = {}
+        self._pill_targets: Dict[str, float] = {}
+        self._pill_animations: Dict[str, QVariantAnimation] = {}
+        self._pill_hover_action: Optional[str] = None
+        self._pressed_pill_action: Optional[str] = None
         #: 键盘光标索引（指向 ``focusable_items()`` 列表，-1 = 未激活）
         self._focus_index: int = -1
         # 空面板不是焦点区：初始无文件时不可聚焦；set_file() 会按内容切换为
@@ -446,6 +406,39 @@ class _InfoCanvas(QWidget):
         self.setMouseTracking(True)
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        # 哈希区的内嵌 Style 控件：空闲时只显示「计算哈希值」次选按钮，
+        # 点击后在同一位置换成进度条；两者都随折叠进度淡入淡出。
+        self._hash_button = StyledButton(
+            "计算哈希值",
+            variant="secondary",
+            size="sm",
+            parent=self,
+        )
+        self._hash_button.clicked.connect(self._on_hash_button_clicked)
+        self._hash_button_effect = QGraphicsOpacityEffect(self._hash_button)
+        self._hash_button_effect.setOpacity(0.0)
+        self._hash_button.setGraphicsEffect(self._hash_button_effect)
+        self._hash_button.hide()
+
+        self._hash_progress = StyledProgress(
+            value=0.0,
+            size="sm",
+            label_title="正在计算哈希值",
+            label_value="0%",
+            parent=self,
+        )
+        self._hash_progress.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+        )
+        self._hash_progress_effect = QGraphicsOpacityEffect(self._hash_progress)
+        self._hash_progress_effect.setOpacity(0.0)
+        self._hash_progress.setGraphicsEffect(self._hash_progress_effect)
+        self._hash_progress.hide()
+
+    def _on_hash_button_clicked(self, checked: bool = False) -> None:
+        """点击次选按钮：通知面板启动后台哈希计算。"""
+        del checked
+        self._panel._request_hashes()
 
     # ------------------------------------------------------------------
     # 公共（由面板驱动）
@@ -467,7 +460,10 @@ class _InfoCanvas(QWidget):
         self._focus_index = -1
 
     def set_hash_progress(self, percent: int) -> None:
-        self._panel._hash["percent"] = max(0, min(100, int(percent)))
+        value = max(0, min(100, int(percent)))
+        self._panel._hash["percent"] = value
+        self._hash_progress.value = value / 100.0
+        self._hash_progress.set_label("正在计算哈希值", f"{value}%")
         self._relayout(self.width())
         self.update()
 
@@ -530,61 +526,92 @@ class _InfoCanvas(QWidget):
         self._append_grid_blocks(blocks, panel._rows, content_width, mono=False)
         blocks.append({"kind": "gap", "height": int(4 * 1.0)})
 
-        # ── 详细信息折叠区块 ───────────────────────────────────────
-        if panel._expanded == "details":
-            self._append_section_blocks(blocks, "详细信息")
-            status = panel._detail.get("status", "idle")
-            if status == "loading":
-                blocks.append({"kind": "busy", "text": "正在分析文件详细信息"})
-            else:
-                detail_rows: List[Tuple[str, str]] = []
-                if status == "done":
-                    detail_rows = [tuple(r) for r in panel._detail.get("rows") or []]
-                self._append_grid_blocks(blocks, detail_rows, content_width, mono=False)
-                exif_common = [tuple(r) for r in panel._detail.get("exif_common") or []]
-                exif_more = [tuple(r) for r in panel._detail.get("exif_more") or []]
-                if exif_common or exif_more:
-                    if not exif_common:
-                        self._append_grid_blocks(blocks, exif_more, content_width, mono=False)
-                    elif panel._detail.get("exif_expanded"):
-                        self._append_grid_blocks(
-                            blocks, exif_common + exif_more, content_width, mono=False
-                        )
-                    else:
-                        self._append_grid_blocks(blocks, exif_common, content_width, mono=False)
-                        if exif_more:
-                            blocks.append({
-                                "kind": "link",
-                                "text": f"展开全部 {len(exif_more)} 条标签",
-                                "action": "expand_exif",
-                            })
-                elif status == "done" and not detail_rows:
-                    blocks.append({
-                        "kind": "note", "text": "该文件没有可提取的详细信息",
-                    })
-
-        # ── 哈希折叠区块 ───────────────────────────────────────────
-        if panel._expanded == "hashes":
-            self._append_section_blocks(blocks, "哈希值")
-            status = panel._hash.get("status", "idle")
-            if status == "loading":
-                blocks.append({
-                    "kind": "busy",
-                    "text": f"正在计算哈希值 {panel._hash.get('percent', 0)}%",
-                    "progress": panel._hash.get("percent", 0),
-                })
-            else:
-                values = panel._hash.get("values") or {}
-                hash_rows = [
-                    (label, values.get(label, fis.UNAVAILABLE))
-                    for label in FileInfoPanel._HASH_LABELS
-                ]
-                self._append_grid_blocks(blocks, hash_rows, content_width, mono=True)
+        # ── 内联折叠面板（居中胶囊按钮）────────────────────────────────
+        self._append_fold_header(blocks)
+        # 收起动画期间（_expanded=False 但进度仍 > 0）继续保留展开区块，
+        # 由高度裁剪 + 透明度随进度一起淡出，避免内容突然消失。
+        if panel._expanded or panel._fold_progress > 0.0:
+            self._append_detail_blocks(blocks, content_width)
+            self._append_hash_blocks(blocks, content_width)
         return blocks
 
-    def _append_section_blocks(self, blocks: List[dict], title: str) -> None:
+    def _append_fold_header(self, blocks: List[dict]) -> None:
+        """在基础信息下方追加居中的胶囊折叠触发器。"""
+        blocks.append({
+            "kind": "fold_header",
+            "action": "toggle_fold",
+        })
+
+    def _append_detail_blocks(self, blocks: List[dict], content_width: int) -> None:
+        """追加「详细信息」区块（仅对支持详情采集的类型显示）。"""
+        panel = self._panel
+        if not panel._detail_supported:
+            return
+        self._append_section_blocks(blocks, "详细信息")
+        status = panel._detail.get("status", "idle")
+        if status in ("idle", "loading"):
+            blocks.append({"kind": "busy", "text": "正在分析文件详细信息"})
+            return
+        detail_rows: List[Tuple[str, str]] = []
+        if status == "done":
+            detail_rows = [tuple(r) for r in panel._detail.get("rows") or []]
+        self._append_grid_blocks(blocks, detail_rows, content_width, mono=False)
+        exif_common = [tuple(r) for r in panel._detail.get("exif_common") or []]
+        exif_more = [tuple(r) for r in panel._detail.get("exif_more") or []]
+        if exif_common or exif_more:
+            if not exif_common:
+                self._append_grid_blocks(blocks, exif_more, content_width, mono=False)
+            elif panel._detail.get("exif_expanded"):
+                self._append_grid_blocks(
+                    blocks, exif_common + exif_more, content_width, mono=False
+                )
+            else:
+                self._append_grid_blocks(blocks, exif_common, content_width, mono=False)
+                if exif_more:
+                    blocks.append({
+                        "kind": "link",
+                        "text": f"展开全部 {len(exif_more)} 条标签",
+                        "action": "expand_exif",
+                    })
+        elif status == "done" and not detail_rows:
+            blocks.append({
+                "kind": "note", "text": "该文件没有可提取的详细信息",
+            })
+
+    def _append_hash_blocks(self, blocks: List[dict], content_width: int) -> None:
+        """追加哈希区：未计算/计算中只放 Style 控件，完成后才显示标题与三行结果。"""
+        panel = self._panel
+        status = panel._hash.get("status", "idle")
+        if status == "idle":
+            blocks.append({"kind": "gap", "height": int(10 * 1.0)})
+            blocks.append({"kind": "hash_button"})
+            return
+        if status == "loading":
+            blocks.append({"kind": "gap", "height": int(10 * 1.0)})
+            blocks.append({"kind": "hash_progress"})
+            return
+        self._append_section_blocks(blocks, "哈希值")
+        values = panel._hash.get("values") or {}
+        hash_rows = [
+            (label, values.get(label, fis.UNAVAILABLE))
+            for label in FileInfoPanel._HASH_LABELS
+        ]
+        self._append_grid_blocks(blocks, hash_rows, content_width, mono=True)
+
+    def _append_section_blocks(
+        self,
+        blocks: List[dict],
+        title: str,
+        *,
+        pill_text: str = "",
+        pill_action: str = "",
+    ) -> None:
         blocks.append({"kind": "gap", "height": int(10 * 1.0)})
-        blocks.append({"kind": "heading", "text": title})
+        heading = {"kind": "heading", "text": title}
+        if pill_text:
+            heading["pill_text"] = pill_text
+            heading["pill_action"] = pill_action
+        blocks.append(heading)
         blocks.append({"kind": "gap", "height": int(2 * 1.0)})
 
     def _append_grid_blocks(
@@ -593,6 +620,8 @@ class _InfoCanvas(QWidget):
         rows: List[Tuple[str, str]],
         content_width: int,
         mono: bool,
+        *,
+        copyable: bool = True,
     ) -> None:
         if not rows:
             return
@@ -608,15 +637,18 @@ class _InfoCanvas(QWidget):
             value_height = self._measure_block(
                 fm_value, str(value), value_width
             )
-            blocks.append({
+            row_height = max(fm_label.height(), value_height)
+            block: dict = {
                 "kind": "grid",
                 "label": str(label),
                 "value": str(value),
                 "mono": mono,
                 "label_col": label_col,
                 "value_width": value_width,
-                "row_height": max(fm_label.height(), value_height),
-            })
+                "row_height": row_height,
+                "copyable": copyable,
+            }
+            blocks.append(block)
 
     @staticmethod
     def _measure_block(fm: QFontMetrics, text: str, width: int) -> int:
@@ -643,6 +675,8 @@ class _InfoCanvas(QWidget):
         pad4 = int(4 * 1.0)
         if kind == "grid":
             row_height = int(block["row_height"])
+            value_x = self.PAD_X + int(block["label_col"]) + self.LABEL_GAP
+            value_width = int(block["value_width"])
             return _CanvasItem(
                 kind="grid",
                 rect=QRect(0, y, width, row_height),
@@ -652,10 +686,11 @@ class _InfoCanvas(QWidget):
                 value=block["value"],
                 mono=bool(block["mono"]),
                 label_col=int(block["label_col"]),
-                value_x=self.PAD_X + int(block["label_col"]) + self.LABEL_GAP,
-                value_width=int(block["value_width"]),
+                value_x=value_x,
+                value_width=value_width,
                 row_height=row_height,
                 highlight=True,
+                copyable=bool(block.get("copyable", True)),
             )
         if kind == "title":
             fm = QFontMetrics(self.FONT_TITLE)
@@ -688,14 +723,42 @@ class _InfoCanvas(QWidget):
                 lines=[elided],
             )
         if kind == "heading":
+            text = str(block["text"])
             fm = QFontMetrics(self.FONT_HEADING)
-            h = self._measure_block(fm, block["text"], content_width)
+            h = self._measure_block(fm, text, content_width)
+            pill_text = str(block.get("pill_text") or "")
+            pill_action = str(block.get("pill_action") or "")
+            text_h = h
+            pill_rect = QRect()
+            if pill_text:
+                fm_pill = QFontMetrics(self.FONT_LINK)
+                pill_h = 24
+                text_h = max(h, pill_h)
+                heading_w = fm.horizontalAdvance(text)
+                available = max(1, content_width - heading_w - 8)
+                pill_w = max(
+                    1, min(available, fm_pill.horizontalAdvance(pill_text) + 24)
+                )
+                pill_x = min(
+                    self.PAD_X + heading_w + 8,
+                    self.PAD_X + content_width - pill_w,
+                )
+                pill_rect = QRect(
+                    max(self.PAD_X, pill_x),
+                    y + max(0, (text_h - pill_h) // 2),
+                    pill_w,
+                    pill_h,
+                )
             return _CanvasItem(
                 kind="heading",
-                rect=QRect(0, y, width, h + pad4),
-                height=h + pad4,
-                text_h=h,
-                text=block["text"],
+                rect=QRect(0, y, width, text_h + pad4),
+                height=text_h + pad4,
+                text_h=text_h,
+                text=text,
+                pill_text=pill_text,
+                pill_action=pill_action,
+                pill_rect=pill_rect,
+                copyable=False,
             )
         if kind == "note":
             fm = QFontMetrics(self.FONT_VALUE)
@@ -736,6 +799,59 @@ class _InfoCanvas(QWidget):
                 text=block["text"],
                 action=str(block.get("action") or ""),
             )
+        if kind == "fold_header":
+            fm = QFontMetrics(self.FONT_LINK)
+            text = (
+                "收起更多信息" if self._panel._expanded else "展开更多信息"
+            )
+            icon_w = 14
+            gap = 5
+            pad_x = 12
+            pill_h = 28
+            pill_w = min(
+                max(1, content_width),
+                fm.horizontalAdvance(text) + icon_w + gap + pad_x * 2,
+            )
+            return _CanvasItem(
+                kind="fold_header",
+                rect=QRect((width - pill_w) // 2, y, pill_w, pill_h),
+                height=30,
+                text_h=pill_h,
+                text=text,
+                action=str(block.get("action") or "toggle_fold"),
+                copyable=False,
+            )
+        if kind == "hash_button":
+            # 真实子控件负责绘制与交互，画布只负责给它排版位置。
+            button_h = max(1, self._hash_button.minimumHeight())
+            button_w = min(
+                max(1, content_width),
+                max(
+                    1,
+                    self._hash_button.minimumWidth(),
+                    self._hash_button.sizeHint().width(),
+                ),
+            )
+            return _CanvasItem(
+                kind="hash_button",
+                rect=QRect(self.PAD_X, y, button_w, button_h),
+                height=button_h + self.LINE_SPACING,
+                text_h=button_h,
+                copyable=False,
+            )
+        if kind == "hash_progress":
+            progress_h = max(
+                1,
+                self._hash_progress.height(),
+                self._hash_progress.sizeHint().height(),
+            )
+            return _CanvasItem(
+                kind="hash_progress",
+                rect=QRect(self.PAD_X, y, content_width, progress_h),
+                height=progress_h + 6,
+                text_h=progress_h,
+                copyable=False,
+            )
         raise AssertionError(f"未知块类型: {kind}")
 
     def _build_items(self, content_width: int, width: int) -> Tuple[List[_CanvasItem], int]:
@@ -743,6 +859,7 @@ class _InfoCanvas(QWidget):
         items: List[_CanvasItem] = []
         y = self.PAD_TOP
         pending_gap = 0
+        in_reveal = False
         for block in self._blocks(content_width):
             kind = block["kind"]
             if kind == "gap":
@@ -752,6 +869,9 @@ class _InfoCanvas(QWidget):
                 y += pending_gap
                 pending_gap = 0
             item = self._make_item(kind, block, content_width, width, y)
+            item.reveal = in_reveal
+            if kind == "fold_header":
+                in_reveal = True
             items.append(item)
             y += item.height
         return items, y
@@ -780,6 +900,35 @@ class _InfoCanvas(QWidget):
             content_bottom += self.PAD_BOTTOM
         return max(0, content_bottom)
 
+    def _sync_hash_controls(self) -> None:
+        """按当前条目同步哈希区 Style 控件的位置、显隐与折叠淡入透明度。"""
+        panel = self._panel
+        progress = max(0.0, min(1.0, float(panel._fold_progress)))
+        button_item = next(
+            (item for item in self._items if item.kind == "hash_button"), None
+        )
+        progress_item = next(
+            (item for item in self._items if item.kind == "hash_progress"), None
+        )
+        if progress_item is not None and panel._file_info is not None:
+            percent = max(0, min(100, int(panel._hash.get("percent", 0) or 0)))
+            self._hash_progress.value = percent / 100.0
+            self._hash_progress.set_label("正在计算哈希值", f"{percent}%")
+        for widget, effect, item in (
+            (self._hash_button, self._hash_button_effect, button_item),
+            (self._hash_progress, self._hash_progress_effect, progress_item),
+        ):
+            if item is None or panel._file_info is None:
+                effect.setOpacity(0.0)
+                widget.hide()
+                continue
+            opacity = progress if item.reveal else 1.0
+            widget.setGeometry(item.rect)
+            effect.setOpacity(opacity)
+            widget.setVisible(opacity > 0.0)
+            if opacity > 0.0:
+                widget.raise_()
+
     def _relayout(self, width: int) -> None:
         if self._relayouting:
             return
@@ -794,6 +943,8 @@ class _InfoCanvas(QWidget):
             self._hover_row = None
             self._hover_link_action = None
             if panel._file_info is None:
+                self._clear_pill_states()
+                self._sync_hash_controls()
                 # 空状态：不钉画布高度，清除高度约束交给 widgetResizable 的
                 # 滚动区把画布撑满视口——画布随视口 resize 同步刷新，不存在
                 # 「固定高度→收不到 resizeEvent→滞留旧高度」的滞后：缩小视口
@@ -806,7 +957,15 @@ class _InfoCanvas(QWidget):
 
             items, end_y = self._build_items(content_width, width)
             self._items = items
-            total = self._content_height(items, end_y)
+            self._sync_hash_controls()
+            self._prune_pill_states()
+            full_height = self._content_height(items, end_y)
+            base_items = [item for item in items if not item.reveal]
+            base_height = (
+                self._content_height(base_items, end_y) if base_items else full_height
+            )
+            progress = max(0.0, min(1.0, float(panel._fold_progress)))
+            total = base_height + int(round((full_height - base_height) * progress))
             if self.height() != total:
                 self.setFixedHeight(total)
         finally:
@@ -863,7 +1022,9 @@ class _InfoCanvas(QWidget):
             painter.end()
             return
 
+        reveal_alpha = max(0.0, min(1.0, float(panel._fold_progress)))
         for item in self._items:
+            painter.setOpacity(reveal_alpha if item.reveal else 1.0)
             kind = item.kind
             top = item.rect.top()
             if kind == "title":
@@ -892,8 +1053,15 @@ class _InfoCanvas(QWidget):
                 painter.setPen(tm.accent_text)
                 painter.drawText(
                     QRect(self.PAD_X, top, item.rect.width() - 2 * self.PAD_X, item.text_h),
-                    Qt.AlignLeft | Qt.AlignTop, item.text,
+                    Qt.AlignLeft | Qt.AlignVCenter, item.text,
                 )
+                if item.pill_text:
+                    self._paint_pill(
+                        painter,
+                        QRectF(item.pill_rect),
+                        item.pill_text,
+                        state=self._pill_progress.get(item.pill_action, 0.0),
+                    )
                 continue
 
             if kind == "note":
@@ -931,6 +1099,10 @@ class _InfoCanvas(QWidget):
                         )
                 continue
 
+            if kind in ("hash_button", "hash_progress"):
+                # 由真实 StyledButton / StyledProgress 子控件绘制与交互。
+                continue
+
             if kind == "link":
                 hovered = self._hover_link_action == item.action
                 painter.setFont(self.FONT_LINK)
@@ -950,6 +1122,10 @@ class _InfoCanvas(QWidget):
                 )
                 continue
 
+            if kind == "fold_header":
+                self._paint_fold_header(painter, item)
+                continue
+
             if kind == "grid":
                 if item is self._hover_row and item.highlight:
                     painter.fillRect(
@@ -963,8 +1139,10 @@ class _InfoCanvas(QWidget):
                     QRect(self.PAD_X, top, item.label_col, item.row_height),
                     Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, item.label,
                 )
-                painter.setFont(self.FONT_MONO if item.mono else self.FONT_VALUE)
-                painter.setPen(tm.text)
+                painter.setFont(
+                    self.FONT_MONO if item.mono else self.FONT_VALUE
+                )
+                painter.setPen(self._grid_value_color(item))
                 painter.drawText(
                     QRect(item.value_x, top, item.value_width, item.row_height),
                     Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, item.value,
@@ -972,6 +1150,7 @@ class _InfoCanvas(QWidget):
                 continue
 
             # 键盘光标描边（最后统一绘制在聚焦条目上方，避免被后续条目覆盖）
+        painter.setOpacity(1.0)
         focus_item = self.focus_item()
         if focus_item is not None and self.hasFocus():
             painter.setPen(QPen(tm.accent, 1.5))
@@ -982,6 +1161,201 @@ class _InfoCanvas(QWidget):
 
         painter.end()
 
+    def _grid_value_color(self, item: _CanvasItem) -> QColor:
+        """字段值颜色：可复制项用正文色，不可复制的占位/计算中项用半透明次要色。"""
+        if item.copyable:
+            return tm.text
+        return tm.alpha_of(tm.text_secondary, 58)
+
+    def _paint_fold_header(self, painter: QPainter, item: _CanvasItem) -> None:
+        """绘制只含箭头与文案的居中胶囊折叠按钮。"""
+        progress = max(0.0, min(1.0, float(self._panel._fold_progress)))
+        self._paint_pill(
+            painter,
+            QRectF(item.rect),
+            item.text,
+            state=self._pill_progress.get(item.action, 0.0),
+            icon="chevron_down",
+            icon_rotation=180.0 * progress,
+        )
+
+    def _paint_pill(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        text: str,
+        *,
+        state: float,
+        icon: str = "",
+        icon_rotation: float = 0.0,
+    ) -> None:
+        """绘制无边框胶囊按钮；悬停与按下均使用 G 系列半透明灰。"""
+        hover = max(0.0, min(1.0, float(state)))
+        press = max(0.0, min(1.0, float(state) - 1.0))
+        fill, foreground = self._pill_colors(state)
+
+        painter.save()
+        center = rect.center()
+        if press > 0.0:
+            scale = 1.0 - 0.03 * press
+            painter.translate(center)
+            painter.scale(scale, scale)
+            painter.translate(-center)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(fill)
+        painter.drawRoundedRect(rect, rect.height() / 2.0, rect.height() / 2.0)
+
+        painter.setFont(self.FONT_LINK)
+        fm = QFontMetrics(self.FONT_LINK)
+        text_w = fm.horizontalAdvance(text)
+        icon_w = 14 if icon else 0
+        gap = 5 if icon else 0
+        content_w = icon_w + gap + text_w
+        content_left = center.x() - content_w / 2.0
+        if icon:
+            icon_center_x = content_left + icon_w / 2.0
+            painter.save()
+            painter.translate(icon_center_x, center.y())
+            if icon_rotation:
+                painter.rotate(icon_rotation)
+            render_icon(
+                painter,
+                icon,
+                QRectF(-7.0, -7.0, 14.0, 14.0),
+                foreground,
+                pen_width=1.8,
+            )
+            painter.restore()
+            text_left = content_left + icon_w + gap
+        else:
+            text_left = content_left
+        painter.setPen(foreground)
+        painter.drawText(
+            QRectF(text_left, rect.top(), text_w + 2.0, rect.height()),
+            Qt.AlignVCenter | Qt.AlignLeft,
+            text,
+        )
+        painter.restore()
+
+    def _pill_colors(self, state: float) -> Tuple[QColor, QColor]:
+        """返回胶囊的 (填充色, 前景色)：悬停/按下均保持灰度，不切到强调色。"""
+        hover = max(0.0, min(1.0, float(state)))
+        press = max(0.0, min(1.0, float(state) - 1.0))
+        dark = tm.is_dark_theme()
+        base_fill = tm.alpha_of(tm.mid, 0)
+        hover_fill = tm.alpha_of(tm.mid, 18 if dark else 12)
+        press_fill = tm.alpha_of(tm.mid, 30 if dark else 22)
+        fill = _mix_color(base_fill, hover_fill, hover)
+        fill = _mix_color(fill, press_fill, press)
+        foreground = _mix_color(tm.text_secondary, tm.text, hover)
+        foreground = _mix_color(foreground, tm.text, press)
+        return fill, foreground
+
+    def _present_pill_actions(self) -> set:
+        """当前画布中实际存在的胶囊按钮动作名集合。"""
+        actions: set = set()
+        for item in self._items:
+            if item.kind == "fold_header" and item.action:
+                actions.add(item.action)
+            elif item.pill_action:
+                actions.add(item.pill_action)
+        return actions
+
+    def _clear_pill_states(self) -> None:
+        """清空胶囊按钮的悬停/按下状态并停止在途过渡动画。"""
+        for animation in list(self._pill_animations.values()):
+            try:
+                animation.stop()
+            except RuntimeError:
+                pass
+            animation.deleteLater()
+        self._pill_animations.clear()
+        self._pill_progress.clear()
+        self._pill_targets.clear()
+        self._pill_hover_action = None
+        self._pressed_pill_action = None
+
+    def _prune_pill_states(self) -> None:
+        """移除画布中已消失的胶囊动作对应的状态与动画。"""
+        present = self._present_pill_actions()
+        for action in list(self._pill_progress):
+            if action in present:
+                continue
+            self._pill_progress.pop(action, None)
+            self._pill_targets.pop(action, None)
+            animation = self._pill_animations.pop(action, None)
+            if animation is not None:
+                animation.stop()
+                animation.deleteLater()
+        if self._pill_hover_action not in present:
+            self._pill_hover_action = None
+        if self._pressed_pill_action not in present:
+            self._pressed_pill_action = None
+
+    def _should_animate_pill(self) -> bool:
+        """胶囊按钮过渡是否播放（面板可见且全局布局动画开关开启）。"""
+        if not self._panel.isVisible():
+            return False
+        return is_animation_enabled("layout_switch", default=True)
+
+    def _animate_pill(self, action: Optional[str], target: float) -> None:
+        """把指定胶囊按钮平滑过渡到目标状态（0 常态 / 1 悬停 / 2 按下）。"""
+        if not action:
+            return
+        target = max(0.0, min(2.0, float(target)))
+        current = float(self._pill_progress.get(action, 0.0))
+        if (
+            action in self._pill_animations
+            and self._pill_targets.get(action) == target
+        ):
+            return
+        if abs(current - target) < 0.001:
+            self._pill_targets[action] = target
+            self._pill_progress[action] = target
+            self._invalidate_items(self._link_items(action))
+            return
+        old_animation = self._pill_animations.pop(action, None)
+        if old_animation is not None:
+            old_animation.stop()
+            old_animation.deleteLater()
+        self._pill_targets[action] = target
+        if not self._should_animate_pill():
+            self._pill_progress[action] = target
+            self._invalidate_items(self._link_items(action))
+            return
+        animation = QVariantAnimation(self)
+        animation.setDuration(90 if target > 1.0 else 130)
+        animation.setStartValue(current)
+        animation.setEndValue(target)
+        animation.setEasingCurve(QEasingCurve.OutCubic)
+        animation.valueChanged.connect(
+            lambda value, a=action: self._on_pill_progress(a, value)
+        )
+        animation.finished.connect(
+            lambda a=action, an=animation: self._on_pill_animation_finished(a, an)
+        )
+        self._pill_animations[action] = animation
+        animation.start()
+
+    def _on_pill_progress(self, action: str, value: Any) -> None:
+        try:
+            progress = max(0.0, min(2.0, float(value)))
+        except (TypeError, ValueError):
+            return
+        self._pill_progress[action] = progress
+        self._invalidate_items(self._link_items(action))
+
+    def _on_pill_animation_finished(
+        self, action: str, animation: QVariantAnimation
+    ) -> None:
+        if self._pill_animations.get(action) is not animation:
+            return
+        self._pill_animations.pop(action, None)
+        animation.deleteLater()
+        target = float(self._pill_targets.get(action, 0.0))
+        self._pill_progress[action] = target
+        self._invalidate_items(self._link_items(action))
+
     def _advance_dots(self) -> None:
         self._dot_frame = (self._dot_frame + 1) % 4
         self.update()
@@ -991,8 +1365,8 @@ class _InfoCanvas(QWidget):
         need_dots = (
             panel._file_info is not None
             and (
-                (panel._expanded == "details" and panel._detail.get("status") == "loading")
-                or (panel._expanded == "hashes" and panel._hash.get("status") == "loading")
+                (panel._expanded and panel._detail.get("status") == "loading")
+                or (panel._expanded and panel._hash.get("status") == "loading")
             )
         )
         if need_dots:
@@ -1104,8 +1478,18 @@ class _InfoCanvas(QWidget):
 
     def _link_action_at(self, pos: QPoint) -> Optional[str]:
         for item in reversed(self._items):
-            if item.kind == "link" and item.rect.contains(pos):
+            if item.kind in ("link", "fold_header") and item.rect.contains(pos):
                 return item.action
+            if item.pill_action and item.pill_rect.contains(pos):
+                return item.pill_action
+        return None
+
+    def _pill_action_at(self, pos: QPoint) -> Optional[str]:
+        for item in reversed(self._items):
+            if item.kind == "fold_header" and item.rect.contains(pos):
+                return item.action
+            if item.pill_action and item.pill_rect.contains(pos):
+                return item.pill_action
         return None
 
     def _invalidate_items(self, items) -> None:
@@ -1146,12 +1530,19 @@ class _InfoCanvas(QWidget):
         """
         if action is None:
             return []
-        return [item for item in self._items if item.kind == "link" and item.action == action]
+        return [
+            item for item in self._items
+            if (
+                (item.kind in ("link", "fold_header") and item.action == action)
+                or (item.pill_action and item.pill_action == action)
+            )
+        ]
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         pos = event.position().toPoint()
         row = self._row_at(pos)
         link_action = self._link_action_at(pos)
+        pill_action = self._pill_action_at(pos)
         if row is not self._hover_row:
             # A4：hover 高亮只影响新旧两行，按行矩形失效。
             old_row = self._hover_row
@@ -1164,6 +1555,19 @@ class _InfoCanvas(QWidget):
             self._invalidate_items(
                 self._link_items(old_action) + self._link_items(link_action)
             )
+        if pill_action != self._pill_hover_action:
+            old_pill = self._pill_hover_action
+            self._pill_hover_action = pill_action
+            if old_pill:
+                self._animate_pill(
+                    old_pill,
+                    2.0 if old_pill == self._pressed_pill_action else 0.0,
+                )
+            if pill_action:
+                self._animate_pill(
+                    pill_action,
+                    2.0 if pill_action == self._pressed_pill_action else 1.0,
+                )
         self.setCursor(
             Qt.PointingHandCursor
             if (row is not None or link_action is not None)
@@ -1171,6 +1575,10 @@ class _InfoCanvas(QWidget):
         )
         if row is not None:
             self.setToolTip(f"{row.label}: {row.value}"[:800])
+        elif link_action == "toggle_fold":
+            self.setToolTip(
+                "收起更多信息" if self._panel._expanded else "展开更多信息"
+            )
         else:
             self.setToolTip("")
         super().mouseMoveEvent(event)
@@ -1181,6 +1589,15 @@ class _InfoCanvas(QWidget):
         old_action = self._hover_link_action
         self._hover_row = None
         self._hover_link_action = None
+        pill_actions = {
+            action
+            for action in (self._pill_hover_action, self._pressed_pill_action)
+            if action
+        }
+        self._pill_hover_action = None
+        self._pressed_pill_action = None
+        for action in pill_actions:
+            self._animate_pill(action, 0.0)
         self.setToolTip("")
         self.setCursor(Qt.ArrowCursor)
         self._invalidate_items((old_row,) + tuple(self._link_items(old_action)))
@@ -1188,15 +1605,33 @@ class _InfoCanvas(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
-            action = self._link_action_at(event.position().toPoint())
+            pos = event.position().toPoint()
+            action = self._link_action_at(pos)
+            pill_action = self._pill_action_at(pos)
+            if pill_action:
+                self._pill_hover_action = pill_action
+                self._pressed_pill_action = pill_action
+                self._animate_pill(pill_action, 2.0)
             if action == "expand_exif":
                 self._panel._expand_all_exif()
+                event.accept()
+                return
+            if action == "toggle_fold":
+                self._panel._toggle_fold()
                 event.accept()
                 return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
+            if self._pressed_pill_action is not None:
+                action = self._pressed_pill_action
+                self._pressed_pill_action = None
+                self._animate_pill(
+                    action, 1.0 if self._pill_hover_action == action else 0.0
+                )
+                event.accept()
+                return
             pos = event.position().toPoint()
             row = self._row_at(pos)
             if row is not None and row.rect.contains(pos):
@@ -1244,7 +1679,7 @@ class _InfoCanvas(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# 文件信息面板（固定外壳：滚动区 + 画布 + 底部折叠入口）
+# 文件信息面板（滚动区 + 自绘画布 + 内联折叠面板）
 # ---------------------------------------------------------------------------
 
 class FileInfoPanel(QWidget):
@@ -1262,6 +1697,7 @@ class FileInfoPanel(QWidget):
     _TOAST_ICON_GAP = 4  # 图标与文案间距（px）
     _TOAST_FADE_IN_MS = 140  # 提示淡入时长（ms）
     _TOAST_FADE_OUT_MS = 220  # 提示淡出时长（ms，比淡入略慢更柔和）
+    _FOLD_DURATION_MS = 220  # 折叠面板展开/收起时长（ms）
     #: 最小宽度参考值：修改时间行完整单行显示口径（"0000-00-00 00:00"）
     _MIN_WIDTH_VALUE_TEXT = "0000-00-00 00:00"
     #: 最小宽度兜底标签（无文件时标签列宽的基准）
@@ -1288,7 +1724,10 @@ class FileInfoPanel(QWidget):
             "exif_expanded": False,
         }
         self._hash: Dict[str, Any] = {"status": "idle", "values": {}, "percent": 0}
-        self._expanded: Optional[str] = None  # 'details' / 'hashes' / None
+        self._expanded = False  # 内联折叠面板的当前逻辑状态
+        self._fold_progress = 0.0  # 0=完全收起，1=完全展开（动画中间值）
+        self._fold_animation: Optional[QVariantAnimation] = None
+        self._hash_progress_last_ms = 0.0
 
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._build_skeleton()
@@ -1341,27 +1780,10 @@ class FileInfoPanel(QWidget):
         self._float_bar.valueChanged.connect(self._on_float_value_changed)
         self._scroll_area.installEventFilter(self)
 
-        # 底部折叠入口行
-        self._fold_bar = QWidget()
-        self._fold_bar.setAttribute(Qt.WA_StyledBackground, False)
-        fold_layout = QHBoxLayout(self._fold_bar)
-        fold_layout.setContentsMargins(16, 0, 16, 0)
-        fold_layout.setSpacing(18)
-
-        self._detail_link = _FoldLink("详细信息", self._fold_bar)
-        self._hash_link = _FoldLink("哈希值", self._fold_bar)
-        self._detail_link.clicked.connect(self._toggle_details)
-        self._hash_link.clicked.connect(self._toggle_hashes)
-        # 「详细信息」在左、「哈希值」固定在最右
-        fold_layout.addWidget(self._detail_link)
-        fold_layout.addStretch(1)
-        fold_layout.addWidget(self._hash_link)
-        root.addWidget(self._fold_bar)
-
-        # 「已复制」提示：居中叠在折叠入口行上方（图标 + 文案整组居中）
+        # 「已复制」提示：叠在面板底部居中（图标 + 文案整组居中）
         # 图标与文案装进同一个容器，整组共用一个 QGraphicsOpacityEffect，
         # 淡入淡出只改一处 opacity，不会出现图标/文字错帧。
-        self._toast = QWidget(self._fold_bar)
+        self._toast = QWidget(self)
         self._toast.hide()
         self._toast.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         toast_layout = QHBoxLayout(self._toast)
@@ -1388,8 +1810,6 @@ class FileInfoPanel(QWidget):
         self._toast_timer.timeout.connect(self._hide_copy_toast)
         self._apply_toast_style()
 
-        self._fold_bar.hide()
-
     # ------------------------------------------------------------------
     # 公共生命周期
     # ------------------------------------------------------------------
@@ -1403,8 +1823,8 @@ class FileInfoPanel(QWidget):
     def is_loading(self) -> bool:
         """是否有正在进行的后台采集（详细信息 / 哈希值）。"""
         return bool(
-            (self._expanded == "details" and self._detail.get("status") == "loading")
-            or (self._expanded == "hashes" and self._hash.get("status") == "loading")
+            (self._expanded and self._detail.get("status") == "loading")
+            or self._hash.get("status") == "loading"
         )
 
     def has_file(self) -> bool:
@@ -1439,6 +1859,7 @@ class FileInfoPanel(QWidget):
     def set_file(self, file_info: Optional[dict]) -> None:
         """切换预览文件；None 表示清空。"""
         self.stop()
+        self._stop_fold_animation()
         self._hide_copy_toast_immediately()
         self._file_token += 1
         # 清空前记录焦点是否在面板内：清空后必须主动回退，不能让一个已经
@@ -1453,7 +1874,13 @@ class FileInfoPanel(QWidget):
             "exif_expanded": False,
         }
         self._hash = {"status": "idle", "values": {}, "percent": 0}
-        self._expanded = None
+        self._hash_progress_last_ms = 0.0
+        if file_info is None:
+            self._expanded = False
+            self._fold_progress = 0.0
+        else:
+            # 切换文件保留折叠面板的展开状态；哈希区域始终重置为未计算态。
+            self._fold_progress = 1.0 if self._expanded else 0.0
 
         if file_info:
             path = str(file_info.get("path") or "")
@@ -1464,6 +1891,8 @@ class FileInfoPanel(QWidget):
             self._rows = self._collect_sync_light_rows(file_info)
             self._detail_supported = self._rule_detail_supported(file_info)
             self._start_media_light_rows(file_info)
+            if self._expanded:
+                self._ensure_details_loaded()
         self._sync_canvas()
         self._apply_minimums()
         self._apply_focus_policy()
@@ -1523,22 +1952,20 @@ class FileInfoPanel(QWidget):
         )
 
     def minimum_content_height(self) -> int:
-        """「文件名 + 路径 + 首行信息 + 折叠入口行」完整可见的最小高度。
+        """「文件名 + 路径 + 首行信息」完整可见的最小高度。
 
         口径与画布排版几何同源（``_InfoCanvas.minimum_visible_height``）：
         PAD_TOP + 文件名行 + 3px 间隔 + 路径行（单行）+ 12px 间隔 + 首行信息
-        （文本底边），再加上根布局间距与底部折叠入口行——最小高度下视口恰好
-        裁在首行信息底部：既不露出第二行、也不出现「无需滚动」的假滚动条。
+        （文本底边）——最小高度下视口恰好裁在首行信息底部：既不露出第二行、
+        也不出现「无需滚动」的假滚动条。折叠触发器改为画布内联后不再额外
+        叠加固定底栏高度。
         主窗口据此推导底行下限（workspace 底行最小高 = max(储存池一行,
         本值)）与经典布局信息区下限（见 ``MainWindow._apply_window_minimums``）。
 
         Returns:
             int: 信息面板最小高度（px，随字体度量/DPI 自动换算）。
         """
-        canvas_h = self._canvas.minimum_visible_height()
-        root = self.layout()
-        spacing = int(root.spacing()) if root is not None else 6
-        return canvas_h + max(0, spacing) + self._fold_bar.sizeHint().height()
+        return self._canvas.minimum_visible_height()
 
     # ── 快捷键（注册表驱动） ──────────────────────────────────────────────
 
@@ -1652,6 +2079,8 @@ class FileInfoPanel(QWidget):
 
     def stop(self) -> None:
         """取消全部后台任务（面板销毁/切换文件时调用；过期结果由令牌守卫丢弃）。"""
+        self._stop_fold_animation()
+        self._canvas._clear_pill_states()
         for task in list(self._tasks):
             try:
                 task.request_cancel()
@@ -1680,38 +2109,99 @@ class FileInfoPanel(QWidget):
     # 折叠控制
     # ------------------------------------------------------------------
 
-    def _toggle_details(self) -> None:
-        if not self._detail_supported or self._file_info is None:
-            return
-        if self._expanded == "details":
-            self._expanded = None
-        else:
-            self._expanded = "details"
-            if self._detail["status"] == "idle":
-                self._detail["status"] = "loading"
-                self._start_details_thread()
-        self._sync_canvas()
-        if self._expanded == "details":
-            self._scroll_to_bottom()
-
-    def _toggle_hashes(self) -> None:
+    def _toggle_fold(self) -> None:
+        """点击居中胶囊按钮：展开或收起内联折叠面板。"""
         if self._file_info is None:
             return
-        if self._expanded == "hashes":
-            self._expanded = None
-        else:
-            self._expanded = "hashes"
-            if self._hash["status"] == "idle":
-                self._hash["status"] = "loading"
-                self._start_hash_thread()
+        self._set_fold_expanded(not self._expanded)
+
+    def _set_fold_expanded(self, expanded: bool) -> None:
+        """切换折叠状态并播放高度/淡入过渡动画。"""
+        self._expanded = bool(expanded)
+        if self._expanded:
+            # 展开只自动加载详细信息；哈希必须保持未计算，由用户点击触发。
+            self._ensure_details_loaded()
+        target = 1.0 if self._expanded else 0.0
+        self._stop_fold_animation()
+        if not self._should_animate_fold():
+            self._fold_progress = target
+            self._sync_canvas()
+            return
+        if abs(self._fold_progress - target) < 0.001:
+            self._fold_progress = target
+            self._sync_canvas()
+            return
+        animation = QVariantAnimation(self)
+        animation.setDuration(self._FOLD_DURATION_MS)
+        animation.setStartValue(float(self._fold_progress))
+        animation.setEndValue(float(target))
+        animation.setEasingCurve(
+            QEasingCurve.OutCubic
+            if target > self._fold_progress
+            else QEasingCurve.InOutQuad
+        )
+        animation.valueChanged.connect(self._on_fold_progress)
+        animation.finished.connect(self._on_fold_animation_finished)
+        self._fold_animation = animation
         self._sync_canvas()
-        if self._expanded == "hashes":
-            self._scroll_to_bottom()
+        animation.start()
+
+    def _should_animate_fold(self) -> bool:
+        """是否播放折叠动画（面板可见且全局布局动画开关开启）。"""
+        if not self.isVisible():
+            return False
+        return is_animation_enabled("layout_switch", default=True)
+
+    def _on_fold_progress(self, value: Any) -> None:
+        try:
+            self._fold_progress = max(0.0, min(1.0, float(value)))
+        except (TypeError, ValueError):
+            return
+        self._sync_canvas()
+
+    def _on_fold_animation_finished(self) -> None:
+        animation = self._fold_animation
+        self._fold_animation = None
+        if animation is not None:
+            animation.deleteLater()
+        self._fold_progress = 1.0 if self._expanded else 0.0
+        self._sync_canvas()
+
+    def _stop_fold_animation(self) -> None:
+        """停止并回收在途折叠动画（不改变逻辑展开状态）。"""
+        animation = self._fold_animation
+        if animation is not None:
+            self._fold_animation = None
+            try:
+                animation.stop()
+            except RuntimeError:
+                pass
+            animation.deleteLater()
+
+    def _ensure_details_loaded(self) -> None:
+        """确保当前文件的详细信息在后台加载（已加载/加载中则不重复触发）。"""
+        if self._file_info is None or not self._detail_supported:
+            return
+        if self._detail.get("status") != "idle":
+            return
+        self._detail["status"] = "loading"
+        self._start_details_thread()
+
+    def _request_hashes(self) -> None:
+        """用户点击「计算哈希值」次选按钮后，才启动后台哈希计算。"""
+        if self._file_info is None:
+            return
+        if self._hash.get("status") != "idle":
+            return
+        self._hash["status"] = "loading"
+        self._hash["percent"] = 0
+        self._hash_progress_last_ms = 0.0
+        self._start_hash_thread()
+        self._sync_canvas()
 
     def _expand_all_exif(self) -> None:
         self._detail["exif_expanded"] = True
         self._sync_canvas()
-        self._scroll_to_bottom()
 
     def _start_details_thread(self) -> None:
         token = self._file_token
@@ -1754,8 +2244,6 @@ class FileInfoPanel(QWidget):
         })
         self.details_loaded.emit()
         self._sync_canvas()
-        if self._expanded == "details":
-            self._scroll_to_bottom()
 
     def _on_media_light_rows_done(self, token: int, rows: Any) -> None:
         """媒体 light 行异步结果回写（令牌守卫：陈旧结果直接丢弃）。"""
@@ -1776,6 +2264,17 @@ class FileInfoPanel(QWidget):
     def _on_hash_progress(self, token: int, percent: int) -> None:
         if token != self._file_token:
             return
+        if self._hash.get("status") != "loading":
+            return
+        now = time.monotonic()
+        if now - self._hash_progress_last_ms < 0.05 and percent < 100:
+            return
+        self._hash_progress_last_ms = now
+        try:
+            value = max(0, min(100, int(percent)))
+        except (TypeError, ValueError):
+            return
+        self._hash["percent"] = value
         self._canvas.set_hash_progress(percent)
 
     def _on_hash_done(self, token: int, values: Any) -> None:
@@ -1785,38 +2284,13 @@ class FileInfoPanel(QWidget):
         self._hash["values"] = dict(values or {})
         self.hashes_loaded.emit()
         self._sync_canvas()
-        if self._expanded == "hashes":
-            self._scroll_to_bottom()
 
     # ------------------------------------------------------------------
     # 画布同步 / 底栏 / 复制提示 / 滚动 / 主题
     # ------------------------------------------------------------------
 
     def _sync_canvas(self) -> None:
-        if self._file_info is None:
-            self._fold_bar.hide()
-        else:
-            self._fold_bar.show()
-            self._update_fold_bar()
         self._canvas.refresh()
-
-    def _update_fold_bar(self) -> None:
-        self._detail_link.setVisible(self._detail_supported)
-        if self._detail_supported:
-            arrow = "\u25be" if self._expanded == "details" else "\u25b8"
-            text = "详细信息"
-            if self._detail["status"] == "done":
-                count = (len(self._detail["rows"]) + len(self._detail["exif_common"])
-                         + len(self._detail["exif_more"]))
-                if count:
-                    text = f"详细信息 \u00b7 {count}"
-            self._detail_link.set_text(f"{arrow} {text}")
-
-        arrow = "\u25be" if self._expanded == "hashes" else "\u25b8"
-        hash_text = "哈希值"
-        if self._hash["status"] == "done":
-            hash_text = "哈希值 \u00b7 \u5df2\u8ba1\u7b97"
-        self._hash_link.set_text(f"{arrow} {hash_text}")
 
     def _apply_toast_style(self) -> None:
         # category (c) 直写：toast 颜色按主题次要文字色在运行时计算，属
@@ -1946,16 +2420,14 @@ class FileInfoPanel(QWidget):
         self._toast_effect.setOpacity(0.0)
 
     def _position_toast(self) -> None:
-        """图标 + 文案整组在折叠入口行内水平/垂直居中。"""
+        """图标 + 文案整组在面板底部水平居中。"""
         # 用 isHidden() 而非 isVisible()：面板本身尚未 show() 时子控件
         # isVisible() 恒为 False，会把首次定位整段跳过（离屏测试亦如此）。
         if self._toast.isHidden():
             return
         self._toast.adjustSize()
-        bar_width = self._fold_bar.width()
-        bar_height = self._fold_bar.height()
-        x = max(0, (bar_width - self._toast.width()) // 2)
-        y = max(0, (bar_height - self._toast.height()) // 2)
+        x = max(0, (self.width() - self._toast.width()) // 2)
+        y = max(0, self.height() - self._toast.height() - 8)
         self._toast.move(x, y)
 
     # ------------------------------------------------------------------
@@ -2043,35 +2515,19 @@ class FileInfoPanel(QWidget):
         if self._hash["status"] == "done":
             for label in self._HASH_LABELS:
                 lines.append(f"{label}: {self._hash['values'].get(label, fis.UNAVAILABLE)}")
-        elif self._expanded == "hashes":
+        elif self._expanded and self._hash["status"] == "loading":
             # 哈希正在计算：明确标注，避免用户误以为复制漏项
-            for label in self._HASH_LABELS:
-                lines.append(f"{label}: （计算中）")
+            lines.append("哈希值: （计算中）")
         QApplication.clipboard().setText("\n".join(lines))
         self._show_copy_toast("已复制全部信息")
-
-    def _scroll_to_bottom(self) -> None:
-        def _do_scroll() -> None:
-            try:
-                bar = self._scroll_area.verticalScrollBar()
-                bar.setValue(bar.maximum())
-            except RuntimeError:
-                pass
-
-        QTimer.singleShot(0, _do_scroll)
 
     def _on_theme_changed(self, _theme: str) -> None:
         if hasattr(self, "_toast_label"):
             self._apply_toast_style()
             self._position_toast()
-        for link in (
-            getattr(self, "_detail_link", None),
-            getattr(self, "_hash_link", None),
-        ):
-            if link is not None:
-                link.refresh_theme()
         self._sync_canvas()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         QTimer.singleShot(0, self._position_float_bar)
+        QTimer.singleShot(0, self._position_toast)
