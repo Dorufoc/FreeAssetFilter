@@ -20,7 +20,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QPainter, QColor, QPaintEvent, QPen, QFont, QHideEvent, QCloseEvent,
     QConicalGradient, QBrush, QPixmap, QDesktopServices,
-    QShowEvent,
+    QShowEvent, QKeySequence,
 )
 from PySide6.QtSvg import QSvgRenderer
 
@@ -58,6 +58,12 @@ from components.theme_transition_overlay import (
 from sopeek.core.managers.settings_manager_v2 import (
     DEFAULT_SETTINGS_V2,
     SettingsManagerV2,
+)
+from sopeek.core.shortcuts.keymap import (
+    ACTION_SPECS,
+    GROUP_ORDER,
+    Keymap,
+    parse_binding,
 )
 from sopeek._paths import icons_dir
 from sopeek.core.native.platform_gpu import apply_gpu_profile
@@ -3753,6 +3759,208 @@ class UpdateSettingsPage(QWidget):
         self._apply_status_style()
 
 
+class ShortcutSettingsPage(QWidget):
+    """快捷键页：展示全部操作，仅包含修饰键的组合键可修改。
+
+    修改只写入 ``SettingsStagingCache`` 的 ``shortcuts.bindings``，
+    由 :class:`SettingsLayout` 的确定按钮统一提交；取消/关闭自动丢弃。
+    """
+
+    staged_changed = Signal()
+
+    _MODIFIER_KEYS = {
+        Qt.Key.Key_Control,
+        Qt.Key.Key_Shift,
+        Qt.Key.Key_Alt,
+        Qt.Key.Key_Meta,
+        Qt.Key.Key_AltGr,
+    }
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        staging_cache: SettingsStagingCache | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._staging_cache = staging_cache
+        self._capture_action: str | None = None
+        self._capture_button: StyledButton | None = None
+        self._capture_preview = ""
+        self._buttons: dict[str, StyledButton] = {}
+        self._value_labels: dict[str, QLabel] = {}
+        self._filter_installed = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(SETTINGS_GROUP_GAP)
+
+        title = QLabel("快捷键")
+        apply_settings_title_style(title)
+        root.addWidget(title)
+        intro = QLabel(
+            "这里列出全部操作的快捷键。包含 Ctrl / Alt / Shift / Meta 的组合键"
+            "可点击修改；单键、工作区导航与固定操作保持只读。修改先暂存，"
+            "点击确定后生效。"
+        )
+        apply_settings_desc_style(intro)
+        intro.setWordWrap(True)
+        root.addWidget(intro)
+
+        self._error_label = QLabel("")
+        apply_settings_desc_style(self._error_label)
+        self._error_label.setObjectName("ShortcutCaptureError")
+        self._error_label.setWordWrap(True)
+        self._error_label.hide()
+        root.addWidget(self._error_label)
+
+        specs_by_group: dict[str, list] = {group: [] for group, _ in GROUP_ORDER}
+        for spec in ACTION_SPECS:
+            specs_by_group.setdefault(spec.group, []).append(spec)
+
+        for group, group_title in GROUP_ORDER:
+            specs = specs_by_group.get(group, [])
+            if not specs:
+                continue
+            block = SettingsBlock(title=group_title)
+            for spec in specs:
+                row = SettingsRow(title=spec.title, description=spec.hint)
+                if spec.editable:
+                    button = StyledButton(
+                        text=spec.default,
+                        variant="secondary",
+                        size="sm",
+                    )
+                    button.setObjectName(f"ShortcutButton_{spec.action_id}")
+                    button.clicked.connect(
+                        lambda _checked=False, aid=spec.action_id: self._start_capture(aid)
+                    )
+                    self._buttons[spec.action_id] = button
+                    row.set_control(button)
+                else:
+                    label = QLabel(spec.default)
+                    label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                    apply_settings_value_style(label)
+                    self._value_labels[spec.action_id] = label
+                    row.set_control(label)
+                block.body_layout.addWidget(row)
+            root.addWidget(block)
+        root.addStretch(1)
+        self.refresh_from_staging()
+
+    def _current_bindings(self) -> dict[str, str]:
+        raw = self._staging_cache.get("shortcuts.bindings", {}) if self._staging_cache else {}
+        return Keymap(raw).overrides
+
+    def refresh_from_staging(self) -> None:
+        """从暂存缓存重新读取键位并刷新按钮显示。"""
+        self._end_capture()
+        bindings = self._current_bindings()
+        for spec in ACTION_SPECS:
+            text = bindings.get(spec.action_id, spec.default)
+            if spec.action_id in self._buttons:
+                button = self._buttons[spec.action_id]
+                button.setText(text)
+            elif spec.action_id in self._value_labels:
+                self._value_labels[spec.action_id].setText(text)
+
+    def refresh_theme(self) -> None:
+        """主题切换时刷新页内文字样式。"""
+        for label in self._value_labels.values():
+            apply_settings_value_style(label)
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        """页面隐藏或设置窗口关闭时取消正在进行的按键捕获。"""
+        self._end_capture()
+        super().hideEvent(event)
+
+    def _show_capture_error(self, message: str) -> None:
+        self._error_label.setText(message)
+        self._error_label.show()
+
+    def _clear_capture_error(self) -> None:
+        self._error_label.clear()
+        self._error_label.hide()
+
+    def _start_capture(self, action_id: str) -> None:
+        self._end_capture()
+        button = self._buttons.get(action_id)
+        if button is None:
+            return
+        self._capture_action = action_id
+        self._capture_button = button
+        self._capture_preview = ""
+        self._clear_capture_error()
+        button.setText("请按下组合键…（Esc 取消）")
+        if not self._filter_installed:
+            app = QApplication.instance()
+            if app is not None:
+                app.installEventFilter(self)
+                self._filter_installed = True
+
+    def _end_capture(self) -> None:
+        action_id = self._capture_action
+        if action_id is not None and action_id in self._buttons:
+            bindings = self._current_bindings()
+            spec = next((s for s in ACTION_SPECS if s.action_id == action_id), None)
+            if spec is not None:
+                self._buttons[action_id].setText(bindings.get(action_id, spec.default))
+        self._capture_action = None
+        self._capture_button = None
+        self._capture_preview = ""
+        if self._filter_installed:
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+            self._filter_installed = False
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """捕获下一次组合键输入，Esc 取消，非法组合给出页内提示。"""
+        if self._capture_action is None:
+            return False
+        etype = event.type()
+        if etype == QEvent.Type.MouseButtonPress:
+            if self._capture_button is not None and watched is not self._capture_button:
+                self._end_capture()
+                self._clear_capture_error()
+            return False
+        if etype == QEvent.Type.KeyRelease:
+            return event.key() not in self._MODIFIER_KEYS
+        if etype != QEvent.Type.KeyPress:
+            return False
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            self._end_capture()
+            self._clear_capture_error()
+            return True
+        if key in self._MODIFIER_KEYS:
+            return True
+        sequence = QKeySequence(event.keyCombination()).toString(
+            QKeySequence.SequenceFormat.PortableText
+        )
+        try:
+            chords = parse_binding(sequence)
+        except ValueError:
+            self._show_capture_error("该按键无法用作组合键，请重新按下。")
+            return True
+        if not any(chord.modifiers for chord in chords):
+            self._show_capture_error("必须包含 Ctrl / Alt / Shift / Meta 组合键。")
+            return True
+        try:
+            new_bindings = Keymap(self._current_bindings()).with_binding(
+                self._capture_action, sequence
+            )
+        except ValueError as exc:
+            self._show_capture_error(str(exc))
+            return True
+        if self._staging_cache is not None:
+            self._staging_cache.set("shortcuts.bindings", new_bindings)
+        self._clear_capture_error()
+        self._end_capture()
+        self.staged_changed.emit()
+        self.refresh_from_staging()
+        return True
+
+
 class SettingsLayout(QWidget):
     """设置布局（暂存隔离 + 统一提交）。
 
@@ -3837,9 +4045,10 @@ class SettingsLayout(QWidget):
             transparent=True,  # 透明背景以显示 Mica 效果
             parent=self,
         )
-        # 侧边栏列表顺序 = 页面顺序：通用 → 外观 → 检查更新 → 关于Sopeek
+        # 侧边栏列表顺序 = 页面顺序：通用 → 外观 → 快捷键 → 检查更新 → 关于Sopeek
         self._sidebar.add_item("通用", icon_svg="general_settings")
         self._sidebar.add_item("外观", icon_svg="appearance_settings")
+        self._sidebar.add_item("快捷键", icon_svg="keyboard")
         self._sidebar.add_item("检查更新", icon_svg="check_update")
         self._sidebar.add_item("关于 Sopeek", icon_svg="about")
         self._sidebar.item_selected.connect(self._on_item_selected)
@@ -3875,7 +4084,16 @@ class SettingsLayout(QWidget):
         appearance_scroll.attach_floating_bar_region(appearance_card)
         self._stack.addWidget(appearance_card)
 
-        # 页面 2：检查更新（版本信息 + 手动检查 + 更新选项；包进滚动区）
+        # 页面 2：快捷键（展示全部操作，仅组合键可改；写入暂存）
+        self._shortcut_page = ShortcutSettingsPage(
+            staging_cache=self._staging_cache
+        )
+        shortcut_scroll = self._wrap_page_in_scroll(self._shortcut_page)
+        shortcut_card = self._create_page_card(shortcut_scroll)
+        shortcut_scroll.attach_floating_bar_region(shortcut_card)
+        self._stack.addWidget(shortcut_card)
+
+        # 页面 3：检查更新（版本信息 + 手动检查 + 更新选项；包进滚动区）
         self._update_page = UpdateSettingsPage(
             staging_cache=self._staging_cache
         )
@@ -3884,7 +4102,7 @@ class SettingsLayout(QWidget):
         update_scroll.attach_floating_bar_region(update_card)
         self._stack.addWidget(update_card)
 
-        # 页面 3：关于Sopeek（居中身份区 + 外链；包进滚动区，
+        # 页面 4：关于Sopeek（居中身份区 + 外链；包进滚动区，
         # 小窗口下可滚动访问，默认尺寸下内容居中且不出现滚动条）
         self._about_page = AboutSettingsPage()
         about_scroll = self._wrap_page_in_scroll(self._about_page)
@@ -3934,6 +4152,7 @@ class SettingsLayout(QWidget):
             )
             self._appearance_page.staged_changed.connect(self._update_dirty_hint)
             self._general_page.staged_changed.connect(self._update_dirty_hint)
+            self._shortcut_page.staged_changed.connect(self._update_dirty_hint)
             self._update_page.staged_changed.connect(self._update_dirty_hint)
         except Exception as exc:
             debug(f"设置页实时预览信号连接失败：{exc}")
@@ -4002,6 +4221,9 @@ class SettingsLayout(QWidget):
         general_page = getattr(self, "_general_page", None)
         if general_page is not None:
             general_page.refresh_theme()
+        shortcut_page = getattr(self, "_shortcut_page", None)
+        if shortcut_page is not None:
+            shortcut_page.refresh_theme()
         update_page = getattr(self, "_update_page", None)
         if update_page is not None:
             update_page.refresh_theme()
@@ -4395,6 +4617,7 @@ class SettingsLayout(QWidget):
         self._staging_cache.reset_to_defaults(copy.deepcopy(DEFAULT_SETTINGS_V2))
         self._appearance_page.refresh_from_staging()
         self._general_page.refresh_from_staging()
+        self._shortcut_page.refresh_from_staging()
         self._update_page.refresh_from_staging()
         try:
             dirty = set(self._staging_cache.dirty_keys())
@@ -4418,6 +4641,7 @@ class SettingsLayout(QWidget):
         self._staging_cache.discard()
         self._appearance_page.refresh_from_staging()
         self._general_page.refresh_from_staging()
+        self._shortcut_page.refresh_from_staging()
         self._update_page.refresh_from_staging()
         self._update_dirty_hint()
         self._close_host_window()
@@ -5106,11 +5330,28 @@ class SettingsLayout(QWidget):
             return False
 
         self._staging_cache.mark_committed(staged)
+        self._apply_shortcut_bindings_to_main_window(staged)
         self._last_submit_ms = (time.perf_counter() - t0) * 1000.0
         if close_after:
             self._submitted = True
             self._close_host_window()
         return True
+
+    def _apply_shortcut_bindings_to_main_window(self, staged: dict) -> None:
+        """把已落盘的快捷键覆盖应用到主窗口即时生效。"""
+        try:
+            shortcuts = staged.get("shortcuts", {}) if isinstance(staged, dict) else {}
+            bindings = shortcuts.get("bindings", {}) if isinstance(shortcuts, dict) else {}
+            host = self._host_window if self._host_window is not None else self.window()
+            parent = host.parentWidget() if host is not None else None
+            while parent is not None:
+                reloader = getattr(parent, "reload_shortcuts", None)
+                if callable(reloader):
+                    reloader(bindings)
+                    return
+                parent = parent.parentWidget()
+        except Exception as exc:  # noqa: BLE001 - 已落盘后应用失败不阻断保存
+            debug(f"应用快捷键设置失败：{exc}")
 
     def _notify_save_failure(self, error: Exception) -> None:
         """保存失败提示（非阻塞）：告知用户本次修改已回滚、未写入磁盘。
@@ -5425,6 +5666,7 @@ class SettingsLayout(QWidget):
             try:
                 self._appearance_page.refresh_from_staging()
                 self._general_page.refresh_from_staging()
+                self._shortcut_page.refresh_from_staging()
                 self._update_page.refresh_from_staging()
             except Exception as exc:
                 debug(f"关闭钩子刷新页面失败：{exc}")

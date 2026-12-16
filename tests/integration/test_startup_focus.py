@@ -74,7 +74,8 @@ def test_startup_focus_lands_on_file_selector(window: Any, qapp: Any) -> None:
         qapp, lambda: QApplication.focusWidget() is selector._file_list
     )
     assert selector._file_list.hasFocus()
-    assert window._shortcuts.region() == "selector"
+    assert window._shortcut_controller is not None
+    assert window._shortcut_controller._zone == "selector"
 
 
 def test_startup_focus_is_one_shot(window: Any, qapp: Any) -> None:

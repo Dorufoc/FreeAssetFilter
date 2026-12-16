@@ -2807,7 +2807,8 @@ class FileSelectorLayout(QWidget):
             list_widget = QListWidget()
             list_widget.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
             list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            list_widget.setSelectionMode(QAbstractItemView.NoSelection)
+            list_widget.setSelectionMode(QAbstractItemView.SingleSelection)
+            list_widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             list_widget.setEditTriggers(QAbstractItemView.NoEditTriggers)
             list_widget.setMouseTracking(True)
             register_widget_qss(list_widget,(f"""
@@ -2829,9 +2830,13 @@ class FileSelectorLayout(QWidget):
                 list_widget.addItem(item)
             list_widget.setFixedHeight(280)
 
+            list_widget.itemActivated.connect(
+                lambda item: self._on_favorite_activated(item, list_widget)
+            )
             list_widget.itemDoubleClicked.connect(
                 lambda item: self._on_favorite_activated(item, list_widget)
             )
+            list_widget.setCurrentRow(0)
             list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
             list_widget.customContextMenuRequested.connect(
                 lambda pos: self._show_favorite_context_menu(list_widget, pos)
@@ -2847,21 +2852,27 @@ class FileSelectorLayout(QWidget):
             modal=True,
         )
         dialog._favorites_list_widget = list_widget
+        if list_widget is not None:
+            dialog.set_initial_focus_widget(list_widget)
         self._track_dialog(dialog, kind="favorites")
 
         close_btn = StyledButton("关闭", variant="primary")
         close_btn.clicked.connect(lambda: dialog.close_dialog(0))
         dialog._footer_layout.addWidget(close_btn)
         _show_dialog(dialog)
+        if list_widget is not None:
+            list_widget.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _on_favorite_activated(self, item, list_widget) -> None:
         """双击收藏项 → 跳转到对应路径并关闭对话框。"""
+        dialog = list_widget.window()
+        if getattr(dialog, "_is_closing", False):
+            return
         path = item.data(Qt.ItemDataRole.UserRole)
         if not path:
             return
         if os.path.isdir(path):
             self._navigate_to(path)
-        dialog = list_widget.window()
         if isinstance(dialog, StyledDialog):
             dialog.close_dialog(1)
 
@@ -3382,6 +3393,7 @@ class FileSelectorLayout(QWidget):
         dialog._footer_layout.addWidget(clear_btn)
         dialog._footer_layout.addWidget(cancel_btn)
         dialog._footer_layout.addWidget(apply_btn)
+        dialog.set_initial_focus_widget(edit)
         edit.returnPressed.connect(apply_btn.click)
         _show_dialog(dialog)
 

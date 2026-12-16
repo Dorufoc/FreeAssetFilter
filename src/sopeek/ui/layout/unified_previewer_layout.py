@@ -27,7 +27,7 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QMimeData, QUrl, Qt, Signal
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel,
+    QAbstractButton, QAbstractScrollArea, QApplication, QFrame, QHBoxLayout, QLabel,
     QVBoxLayout, QWidget,
 )
 
@@ -643,7 +643,45 @@ class UnifiedPreviewerLayout(QWidget):
             widget.setFocus()
         except RuntimeError:
             return False
-        return True
+        focus = QApplication.focusWidget()
+        if focus is not None and (focus is widget or widget.isAncestorOf(focus)):
+            return True
+        # 外层预览器容器未必可聚焦：把焦点交给其内部真正的内容控件。
+        candidates: list[QWidget] = []
+        for attr in ("_image_view", "_text_edit", "_scroll_area"):
+            candidate = getattr(widget, attr, None)
+            if isinstance(candidate, QWidget):
+                candidates.append(candidate)
+        renderer = getattr(widget, "_renderer", None)
+        view = getattr(renderer, "_view", None) if renderer is not None else None
+        if isinstance(view, QWidget):
+            candidates.append(view)
+        candidates.extend(widget.findChildren(QAbstractScrollArea))
+        candidates.extend(widget.findChildren(QWidget))
+        for candidate in candidates:
+            try:
+                if (
+                    candidate is widget
+                    or isinstance(candidate, QAbstractButton)
+                    or not candidate.isVisible()
+                    or not candidate.isEnabled()
+                    or not (candidate.focusPolicy() & Qt.FocusPolicy.StrongFocus)
+                ):
+                    continue
+                candidate.setFocus()
+            except RuntimeError:
+                continue
+            focus = QApplication.focusWidget()
+            if focus is not None and (focus is candidate or candidate.isAncestorOf(focus)):
+                return True
+        try:
+            if widget.focusPolicy() == Qt.FocusPolicy.NoFocus:
+                widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                widget.setFocus()
+                return True
+        except RuntimeError:
+            pass
+        return False
 
     def request_open_with_system(self) -> None:
         """用系统默认方式打开当前预览文件（``Ctrl+K`` 复用）。"""

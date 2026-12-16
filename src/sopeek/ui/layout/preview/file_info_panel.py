@@ -945,6 +945,7 @@ class _InfoCanvas(QWidget):
             if panel._file_info is None:
                 self._clear_pill_states()
                 self._sync_hash_controls()
+                self._clamp_focus_index()
                 # 空状态：不钉画布高度，清除高度约束交给 widgetResizable 的
                 # 滚动区把画布撑满视口——画布随视口 resize 同步刷新，不存在
                 # 「固定高度→收不到 resizeEvent→滞留旧高度」的滞后：缩小视口
@@ -958,6 +959,7 @@ class _InfoCanvas(QWidget):
             items, end_y = self._build_items(content_width, width)
             self._items = items
             self._sync_hash_controls()
+            self._clamp_focus_index()
             self._prune_pill_states()
             full_height = self._content_height(items, end_y)
             base_items = [item for item in items if not item.reveal]
@@ -970,6 +972,14 @@ class _InfoCanvas(QWidget):
                 self.setFixedHeight(total)
         finally:
             self._relayouting = False
+
+    def _clamp_focus_index(self) -> None:
+        """焦点条目变化（展开/收起、哈希状态切换）后校正索引。"""
+        count = len(self.focusable_items())
+        if count == 0:
+            self._focus_index = -1
+        elif self._focus_index >= count:
+            self._focus_index = count - 1
 
     # ------------------------------------------------------------------
     # 一致性自检（结构性保证：供测试/调试调用）
@@ -1149,17 +1159,44 @@ class _InfoCanvas(QWidget):
                 )
                 continue
 
-            # 键盘光标描边（最后统一绘制在聚焦条目上方，避免被后续条目覆盖）
+        # 键盘光标描边（最后统一绘制在聚焦条目上方，避免被后续条目覆盖）
         painter.setOpacity(1.0)
         focus_item = self.focus_item()
-        if focus_item is not None and self.hasFocus():
-            painter.setPen(QPen(tm.accent, 1.5))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawRoundedRect(
-                QRectF(focus_item.rect).adjusted(2.0, 1.0, -2.0, -1.0), 4.0, 4.0
-            )
+        if (
+            focus_item is not None
+            and self.hasFocus()
+            and focus_item.kind != "hash_button"
+        ):
+            self._paint_focus_ring(painter, focus_item)
 
         painter.end()
+
+    def _paint_focus_ring(
+        self, painter: QPainter, item: _CanvasItem
+    ) -> None:
+        """为画布焦点条目绘制强调色描边；折叠胶囊使用胶囊形外框。"""
+        painter.save()
+        painter.setPen(QPen(tm.accent, 1.5))
+        painter.setBrush(Qt.NoBrush)
+        if item.kind == "fold_header":
+            ring = QRectF(item.rect).adjusted(-2.0, -2.0, 2.0, 2.0)
+            painter.drawRoundedRect(
+                ring, ring.height() / 2.0, ring.height() / 2.0
+            )
+        elif item.kind == "link":
+            text_width = QFontMetrics(self.FONT_LINK).horizontalAdvance(item.text)
+            ring = QRectF(
+                self.PAD_X - 3.0,
+                item.rect.top() - 2.0,
+                text_width + 6.0,
+                item.text_h + 4.0,
+            )
+            painter.drawRoundedRect(ring, 4.0, 4.0)
+        else:
+            painter.drawRoundedRect(
+                QRectF(item.rect).adjusted(2.0, 1.0, -2.0, -1.0), 4.0, 4.0
+            )
+        painter.restore()
 
     def _grid_value_color(self, item: _CanvasItem) -> QColor:
         """字段值颜色：可复制项用正文色，不可复制的占位/计算中项用半透明次要色。"""
@@ -1402,12 +1439,24 @@ class _InfoCanvas(QWidget):
         self.reset_to_first_item()
 
     def focusable_items(self) -> List[_CanvasItem]:
-        """返回可复制条目（``is_field`` 为 True 的行）。
+        """返回可用键盘聚焦的条目（按画布从上到下的顺序）。
+
+        包括可复制的属性行，以及可交互的折叠胶囊、详情链接和
+        「计算哈希值」按钮。折叠动画结束前不可见的按钮不会混入焦点序列。
 
         Returns:
             List[_CanvasItem]: 可被键盘光标选中的条目。
         """
-        return [item for item in self._items if item.is_field]
+        focusable: List[_CanvasItem] = []
+        for item in self._items:
+            if item.reveal and not self._panel._expanded:
+                continue
+            if item.is_field or item.kind in ("fold_header", "link"):
+                focusable.append(item)
+                continue
+            if item.kind == "hash_button" and not self._hash_button.isHidden():
+                focusable.append(item)
+        return focusable
 
     def focus_item(self) -> Optional[_CanvasItem]:
         """返回当前键盘光标指向的条目（无则 None）。"""
@@ -1416,11 +1465,13 @@ class _InfoCanvas(QWidget):
             return items[self._focus_index]
         return None
 
-    def move_focus(self, step: int) -> bool:
-        """``↑`` / ``↓``：在可复制条目间移动键盘光标（首尾环绕）。
+    def move_focus(self, step: int, ensure_focus: bool = False) -> bool:
+        """``↑`` / ``↓`` 或 ``Tab`` / ``Shift+Tab``：在焦点条目间移动。
 
         Args:
             step: -1 上一条 / +1 下一条。
+            ensure_focus: 为 True 时无条件将真实 Qt 焦点同步到目标条目
+                （供工作区 Tab 闭环从滚动区等非条目控件进入时使用）。
 
         Returns:
             bool: 有可聚焦条目并移动成功返回 True。
@@ -1429,25 +1480,88 @@ class _InfoCanvas(QWidget):
         if not items:
             return False
         if self._focus_index < 0:
-            self._focus_index = 0 if step > 0 else len(items) - 1
+            index = 0 if step > 0 else len(items) - 1
         else:
-            self._focus_index = (self._focus_index + step) % len(items)
-        self._scroll_to_item(items[self._focus_index])
+            index = (min(self._focus_index, len(items) - 1) + step) % len(items)
+        item = items[index]
+        self._scroll_to_item(item)
+        self._sync_item_focus(item, ensure_focus)
+        # setFocus() 可能触发 focusInEvent 将索引重置到首项；焦点转移完成后
+        # 恢复目标索引，保证从哈希按钮返回画布时不会跳回顶部。
+        self._focus_index = index
+        self._scroll_to_item(item)
         self.update()
         return True
 
-    def activate_focus(self) -> bool:
-        """``Enter``：复制当前键盘光标指向的条目值。
+    def _sync_item_focus(
+        self, item: _CanvasItem, ensure_focus: bool = False
+    ) -> None:
+        """把 Qt 焦点落到当前画布条目的真实承接控件上。
 
-        Returns:
-            bool: 复制成功返回 True。
+        哈希按钮是真实子控件，聚焦到它才能由 StyledButton 绘制键盘焦点
+        描边并响应 Enter；其余条目仍由画布承接焦点并由画布绘制描边。
+
+        Args:
+            item: 即将成为当前焦点的画布条目。
+            ensure_focus: 是否无条件转移真实焦点。
         """
+        focus = QApplication.focusWidget()
+        focus_in_canvas = (
+            focus is self
+            or focus is self._hash_button
+            or (focus is not None and self.isAncestorOf(focus))
+        )
+        if not (ensure_focus or focus_in_canvas or focus is None):
+            return
+        if item.kind == "hash_button":
+            if self._hash_button.isVisible() and self._hash_button.isEnabled():
+                self._hash_button.setFocus(Qt.FocusReason.TabFocusReason)
+            return
+        if focus is self:
+            return
+        self.setFocus(Qt.FocusReason.TabFocusReason)
+
+    def copy_focus(self) -> bool:
+        """复制当前焦点条目的属性文本；非属性条目返回 False。"""
         item = self.focus_item()
-        if item is None:
+        if item is None or not item.is_field:
             return False
         QApplication.clipboard().setText(item.value)
         self._panel._show_copy_toast()
         return True
+
+    def activate_item_action(self) -> bool:
+        """激活当前焦点条目上的按钮式动作（折叠、详情链接、哈希计算）。
+
+        Returns:
+            bool: 当前条目确实带有按钮式动作并已触发时返回 True。
+        """
+        item = self.focus_item()
+        if item is None:
+            return False
+        if item.kind == "fold_header":
+            self._panel._toggle_fold()
+            return True
+        if item.kind == "link" and item.action:
+            if item.action == "expand_exif":
+                self._panel._expand_all_exif()
+                return True
+            return False
+        if item.kind == "hash_button":
+            if self._hash_button.isVisible() and self._hash_button.isEnabled():
+                self._hash_button.click()
+                return True
+        return False
+
+    def activate_focus(self) -> bool:
+        """``Enter``：激活按钮式条目，否则复制当前属性文本。
+
+        Returns:
+            bool: 激活或复制成功返回 True。
+        """
+        if self.activate_item_action():
+            return True
+        return self.copy_focus()
 
     def _scroll_to_item(self, item: _CanvasItem) -> None:
         """把条目滚动到可视化区域内（上下各留 12px 边距）。
@@ -2193,6 +2307,18 @@ class FileInfoPanel(QWidget):
             return
         if self._hash.get("status") != "idle":
             return
+        canvas = self._canvas
+        focus = QApplication.focusWidget()
+        focus_item = canvas.focus_item()
+        if focus is canvas._hash_button or (
+            focus is canvas
+            and focus_item is not None
+            and focus_item.kind == "hash_button"
+        ):
+            # 哈希按钮在启动后会被进度条替换并隐藏。若它正持有焦点，
+            # 先主动把焦点交还给画布中的上一个条目，避免 Qt 在控件隐藏时
+            # 把焦点丢到其它工作区的控件上。
+            canvas.move_focus(-1, ensure_focus=True)
         self._hash["status"] = "loading"
         self._hash["percent"] = 0
         self._hash_progress_last_ms = 0.0

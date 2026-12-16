@@ -37,7 +37,7 @@ from PySide6.QtCore import (
     QPropertyAnimation,
     QEasingCurve,
 )
-from PySide6.QtGui import QPainter, QPaintEvent, QPixmap, QRegion, QResizeEvent, QMoveEvent, QMouseEvent, QKeyEvent, QColor, QCursor, QPalette
+from PySide6.QtGui import QPainter, QPaintEvent, QPixmap, QRegion, QResizeEvent, QMoveEvent, QMouseEvent, QColor, QCursor, QPalette
 
 # UI 短路径导入（components/theme/...）由 sopeek.ui 包在导入时注入，
 # 见 sopeek/ui/__init__.py；包本身可导入说明源码根已在 sys.path 上。
@@ -3635,23 +3635,6 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             if path:
                 self._file_pool.remove_file(path)
 
-    def keyPressEvent(self, event: QKeyEvent) -> None:
-        """Esc：退出储存池重命名编辑态 / 清除框选选中态。
-
-        键盘事件冒泡到主窗口说明当前焦点控件未消费 Esc（全屏预览、弹窗等
-        在各自控件内处理并接受事件），因此不会与其 Esc 语义冲突。
-        """
-        if event.key() == Qt.Key_Escape:
-            if self._file_selector is not None:
-                self._file_selector.clear_box_selection()
-            if self._file_pool is not None:
-                if self._file_pool.is_rename_mode():
-                    self._file_pool.set_rename_edit_mode(False)
-                self._file_pool.clear_box_selection()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
     def _on_pool_contents_changed(self) -> None:
         """文件池内容变更时，同步路径集合到文件选择器 delegate（边框标记）。"""
         pool_paths = self._file_pool.get_pool_paths()
@@ -3732,7 +3715,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         self._file_pool.set_previewing_file(file_path)
         self._show_preview(file_info)
 
-    def _on_preview_cancelled(self) -> None:
+    def _on_preview_cancelled(self, *, restore_focus: bool = True) -> None:
         """处理预览取消事件：清除卡片预览态并清空预览器与信息面板"""
         self._file_selector.clear_previewing_state()
         self._file_pool.clear_previewing_state()
@@ -3741,7 +3724,8 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         if self._info_panel is not None:
             self._info_panel.clear()
         self._release_preview_shortcut_region()
-        self._restore_selector_focus_after_cancel()
+        if restore_focus:
+            self._restore_selector_focus_after_cancel()
 
     def _release_preview_shortcut_region(self) -> None:
         """取消预览后把快捷键区域从 ``preview.*`` 收回选择器（幂等）。
@@ -4781,75 +4765,47 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
     _ZONE_ORDER_CLASSIC = ("path", "selector", "pool", "preview", "info")
 
     def _install_shortcut_dispatcher(self) -> None:
-        """幂等安装快捷键派发器并连接区域解析。
-
-        派发器是**应用级**事件过滤器（装在 ``QApplication``），因为需要覆盖
-        全屏宿主、设置窗口等独立顶层窗口。区域由 ``focusChanged`` 实时维护。
-        """
+        """幂等安装新的快捷键控制器（应用级事件过滤器）。"""
         if getattr(self, "_shortcut_installed", False):
             return
         try:
-            app = QApplication.instance()
-            if app is None:
-                return
-            from sopeek.core.shortcuts import shortcut_dispatcher
+            from sopeek.ui.shortcut_controller import ShortcutController
 
-            self._shortcuts = shortcut_dispatcher()
-            self._shortcuts.install(app)
-            app.focusChanged.connect(self._on_shortcut_focus_changed)
-            # 应用整体失活（切到别的程序）时兜底收尾长按：否则倍速会一直
-            # 停在临时值。这是唯一保留的「非松手」收尾入口。
-            app.applicationStateChanged.connect(self._on_app_state_changed)
-            # 主窗口自身的鼠标过滤器也挂到应用级：点击 NoFocus 按钮 / 卡片时
-            # 焦点不会变化，只有应用级过滤才能看到点击并把区域切过去。
-            app.installEventFilter(self)
-            self._window_filter_installed = True
+            controller = ShortcutController(self, self._shortcut_bindings())
+            controller.install()
+            self._shortcut_controller = controller
             self._shortcut_installed = True
         except Exception as exc:  # noqa: BLE001 - 快捷键系统失败不阻塞启动
             warning(f"快捷键派发器安装失败: {exc}")
 
     def _uninstall_shortcut_dispatcher(self) -> None:
-        """幂等卸载派发器与焦点监听（``destroyed`` 槽中调用，容错 RuntimeError）。"""
+        """幂等卸载新快捷键控制器（``destroyed`` 槽中调用，容错 RuntimeError）。"""
         if not getattr(self, "_shortcut_installed", False):
             return
         self._shortcut_installed = False
-        app = QApplication.instance()
-        if app is not None:
-            if getattr(self, "_window_filter_installed", False):
-                self._window_filter_installed = False
-                try:
-                    app.removeEventFilter(self)
-                except RuntimeError:
-                    pass
-            try:
-                app.focusChanged.disconnect(self._on_shortcut_focus_changed)
-            except (RuntimeError, TypeError):
-                pass
-            try:
-                app.applicationStateChanged.disconnect(self._on_app_state_changed)
-            except (RuntimeError, TypeError):
-                pass
         try:
-            from sopeek.core.shortcuts import shortcut_dispatcher
-
-            dispatcher = shortcut_dispatcher()
-            # 子组件也各自登记过 handler：主窗口关闭时一并注销，
-            # 避免同一进程内重建主窗口（测试 / 重新登录）时残留旧控件引用。
-            for child in (
-                getattr(self, "_file_selector", None),
-                getattr(self, "_file_pool", None),
-                getattr(self, "_info_panel", None),
-            ):
-                unregister = getattr(child, "_unregister_shortcuts", None)
-                if callable(unregister):
-                    try:
-                        unregister()
-                    except RuntimeError:
-                        pass
-            dispatcher.handlers.unregister_owner(self)
-            dispatcher.uninstall()
+            controller = getattr(self, "_shortcut_controller", None)
+            if controller is not None:
+                controller.uninstall()
         except Exception:  # noqa: BLE001 - 拆除阶段忽略
             pass
+
+    def _shortcut_bindings(self) -> dict:
+        """读取用户快捷键覆盖（设置页提交后也会调用）。"""
+        try:
+            from sopeek.core.managers.settings_manager_v2 import SettingsManagerV2
+
+            bindings = SettingsManagerV2().get("shortcuts.bindings", {})
+            return bindings if isinstance(bindings, dict) else {}
+        except Exception:  # noqa: BLE001 - 设置不可读时使用默认键位
+            return {}
+
+    def reload_shortcuts(self, bindings: Optional[dict] = None) -> None:
+        """应用快捷键设置变化。"""
+        controller = getattr(self, "_shortcut_controller", None)
+        if controller is None:
+            return
+        controller.reload(self._shortcut_bindings() if bindings is None else bindings)
 
     def _on_app_state_changed(self, state) -> None:
         """应用激活状态变化：失活时兜底收尾长按（恢复临时倍速）。
@@ -5203,93 +5159,13 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
     )
 
     def _setup_shortcuts(self) -> None:
-        """登记主窗口层的快捷键处理器（全局 / 焦点区 / 媒体委托）。
-
-        选择器、储存池、信息面板、各预览器的处理器由各自
-        ``_register_shortcuts()`` 登记；本方法只处理「跨组件转发方」。
-        """
+        """新快捷键控制器接管全部按键，旧派发器不再登记 handler。"""
         if getattr(self, "_shortcuts_wired", False):
             return
-        try:
-            from sopeek.core.shortcuts import shortcut_dispatcher
-
-            dispatcher = shortcut_dispatcher()
-            self._shortcuts = dispatcher
-            dispatcher.handlers.register_many(
-                {
-                    "global.open_settings": self._shortcut_open_settings,
-                    "global.open_in_explorer": self._shortcut_open_in_explorer,
-                    "global.open_with_default": self._shortcut_open_with_default,
-                    "global.locate_in_app": self._shortcut_locate_in_app,
-                    "nav.next_zone": lambda: self._focus_next_zone(+1),
-                    "nav.prev_zone": lambda: self._focus_next_zone(-1),
-                    "nav.next_zone_f6": lambda: self._focus_next_zone(+1),
-                    "nav.prev_zone_f6": lambda: self._focus_next_zone(-1),
-                },
-                owner=self,
-            )
-
-            for prefix in ("selector", "pool"):
-                for action, method in self._MEDIA_DELEGATION:
-                    dispatcher.handlers.register(
-                        f"{prefix}.{action}",
-                        self._make_media_call(method),
-                        owner=self,
-                    )
-                for action, speed in self._MEDIA_SPEEDS:
-                    dispatcher.handlers.register(
-                        f"{prefix}.{action}.press",
-                        self._make_media_speed_press(speed),
-                        owner=self,
-                    )
-                    dispatcher.handlers.register(
-                        f"{prefix}.{action}.release",
-                        self._make_media_speed_release(),
-                        owner=self,
-                    )
-
-            # 储存池的缩略图动作委托给文件选择器的控制器执行（池内无控制器）
-            dispatcher.handlers.register_many(
-                {
-                    "pool.gen_thumbs": self._shortcut_pool_gen_thumbs,
-                    "pool.clear_thumbs": self._shortcut_pool_clear_thumbs,
-                },
-                owner=self,
-            )
-
-            # 全屏切换在非预览器区域也生效：注册表已把 5 个 *.fullscreen 动作
-            # 声明到 app / selector / pool / info / path，这里为每个区域补一份
-            # 「转发到当前预览器」的备用 handler（派发器优先取 {id}@{region}）。
-            for region in ("app", "selector", "pool", "info", "path"):
-                for action_id in (
-                    "preview.media.fullscreen",
-                    "preview.image.fullscreen",
-                    "preview.pdf.fullscreen",
-                    "preview.text.fullscreen",
-                    "preview.font.fullscreen",
-                ):
-                    dispatcher.handlers.register(
-                        f"{action_id}@{region}",
-                        self._shortcut_toggle_fullscreen,
-                        owner=self,
-                    )
-
-            # 预览器抽屉 / 内联搜索键：焦点在文件选择器或储存池时也应生效，
-            # 且必须是真正的 toggle（第二次按下关闭）。
-            for region in ("app", "selector", "pool", "info", "path", "fullscreen"):
-                for action_id in (
-                    "preview.pdf.toggle_index",
-                    "preview.text.toggle_search",
-                    "preview.archive.toggle_search",
-                ):
-                    dispatcher.handlers.register(
-                        f"{action_id}@{region}",
-                        lambda a=action_id: self._shortcut_toggle_preview_ui(a),
-                        owner=self,
-                    )
-            self._shortcuts_wired = True
-        except Exception as exc:  # noqa: BLE001 - 快捷键接线失败不阻塞主界面
-            warning(f"快捷键处理器接线失败: {exc}")
+        self._shortcuts_wired = True
+        controller = getattr(self, "_shortcut_controller", None)
+        if controller is not None:
+            controller.reload(self._shortcut_bindings())
 
     # ── 媒体委托 ────────────────────────────────────────────────
 

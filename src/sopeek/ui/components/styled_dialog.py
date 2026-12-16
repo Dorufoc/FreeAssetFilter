@@ -8,6 +8,7 @@ Provides:
 
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QAbstractItemView,
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QLineEdit, QComboBox, QTextEdit, QPlainTextEdit,
     QApplication,
@@ -216,6 +217,8 @@ class StyledDialog(QWidget):
         self._show_started = False
         #: 应用级方向键过滤器是否已安装（打开期间安装，关闭时卸下）
         self._nav_filter_installed = False
+        #: 显式指定弹窗首次落焦控件（如收藏列表）；设置后优先于自动推断
+        self._preferred_focus_widget: Optional[QWidget] = None
 
         # Drag support
         self._drag_pos: QPoint = None
@@ -494,6 +497,14 @@ class StyledDialog(QWidget):
 
     # ── Public API ─────────────────────────────────────────────────
 
+    def set_initial_focus_widget(self, widget: Optional[QWidget]) -> None:
+        """指定弹窗首次获得焦点的控件（优先级高于自动推断）。
+
+        Args:
+            widget: 弹窗内的目标控件；``None`` 恢复自动选择。
+        """
+        self._preferred_focus_widget = widget
+
     def close_dialog(self, result: int = 0):
         """Close the dialog with a result code."""
         self._result = result
@@ -520,6 +531,18 @@ class StyledDialog(QWidget):
         Args:
             event: 键盘事件。
         """
+        # 焦点在列表 / 表格内时，未消费而冒泡上来的按键不应再触发弹窗的
+        # 默认按钮或空间焦点导航（例如收藏夹列表末项继续按 ↓、列表按 Enter
+        # 激活条目后的事件冒泡）。
+        focused = QApplication.focusWidget()
+        if (
+            isinstance(focused, QAbstractItemView)
+            and focused is not self
+            and self.isAncestorOf(focused)
+        ):
+            super().keyPressEvent(event)
+            return
+
         key = event.key()
         plain_key = _is_plain_key(event)
 
@@ -632,6 +655,9 @@ class StyledDialog(QWidget):
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if isinstance(focused, (QTextEdit, QPlainTextEdit)):
                 return False
+            if isinstance(focused, QAbstractItemView):
+                # 列表 / 表格自行处理 Enter（收藏夹按回车跳转）
+                return False
             if self._activate_focused_button():
                 event.accept()
                 return True
@@ -647,6 +673,9 @@ class StyledDialog(QWidget):
             Qt.Key.Key_Right: "right",
         }.get(key)
         if direction is None:
+            return False
+        if isinstance(focused, QAbstractItemView):
+            # 列表 / 表格自行消费方向键（如收藏夹 ↑↓ 选择条目）
             return False
         from . import spatial_focus_nav
 
@@ -703,6 +732,20 @@ class StyledDialog(QWidget):
                     return
             except RuntimeError:
                 return
+
+        preferred = self._preferred_focus_widget
+        if preferred is not None:
+            try:
+                if (
+                    preferred.isVisible()
+                    and preferred.isEnabled()
+                    and preferred.focusPolicy() != Qt.FocusPolicy.NoFocus
+                    and self.isAncestorOf(preferred)
+                ):
+                    preferred.setFocus(Qt.FocusReason.OtherFocusReason)
+                    return
+            except RuntimeError:
+                self._preferred_focus_widget = None
 
         def _usable(widget: QWidget) -> bool:
             try:

@@ -17,6 +17,7 @@ import os
 import threading
 from typing import Any, Dict, Optional
 
+from sopeek.core.shortcuts.keymap import Keymap
 from sopeek.utils.version_info import UPDATE_SOURCES
 
 
@@ -636,6 +637,9 @@ DEFAULT_SETTINGS_V2: Dict[str, Any] = {
         # 启动检查与手动检查都读取该键；设置页修改先暂存，点击「确定」后生效。
         "source": "github",
     },
+    "shortcuts": {
+        "bindings": {},
+    },
 }
 
 
@@ -964,6 +968,12 @@ class SettingsManagerV2:
         # 合并 version
         if "version" in loaded and isinstance(loaded["version"], int):
             merged["version"] = loaded["version"]
+
+        shortcuts_loaded = loaded.get("shortcuts")
+        if isinstance(shortcuts_loaded, dict):
+            merged["shortcuts"]["bindings"] = Keymap(
+                shortcuts_loaded.get("bindings")
+            ).overrides
 
         # 逐域合并（嵌套 dict 整体替换，不含逐叶合并）
         if "appearance" in loaded and isinstance(loaded["appearance"], dict):

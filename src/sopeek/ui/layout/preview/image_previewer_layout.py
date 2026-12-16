@@ -984,6 +984,18 @@ class ImagePreviewerLayout(QWidget):
             if saved_pct != 100:
                 self._apply_zoom_pct(saved_pct)
 
+    def _rotate_ccw(self) -> None:
+        """图片逆时针旋转 90°，复用顺时针旋转的视图锚定逻辑。"""
+        self._rotation = (self._rotation - 90) % 360
+        self._rotate_btn._variant = "primary" if self._rotation != 0 else "ghost"
+        self._rotate_btn.update()
+        self._apply_item_transform()
+        if self._is_gif_mode or not self._pixmap_item.pixmap().isNull():
+            saved_pct = self._zoom_pct
+            self._fit_to_view()
+            if saved_pct != 100:
+                self._apply_zoom_pct(saved_pct)
+
     def _toggle_flip_h(self) -> None:
         """切换水平翻转（以视口垂直中心轴线为基准）。"""
         self._flip_h = not self._flip_h

@@ -706,3 +706,55 @@ def test_info_card_keyboard_focus_flag() -> None:
     card.set_keyboard_focused(False)
     assert card._keyboard_focused is False
     card.deleteLater()
+
+
+def test_dialog_preferred_list_keeps_item_keys(host: QWidget, qapp: Any) -> None:
+    """显式指定列表为首焦后，弹窗不抢列表的 ↑↓ / Enter，Esc 仍可关闭。"""
+    from PySide6.QtWidgets import (
+        QAbstractItemView,
+        QListWidget,
+        QListWidgetItem,
+        QVBoxLayout,
+    )
+
+    from sopeek.ui.components.styled_dialog import StyledDialog
+
+    body = QWidget()
+    layout = QVBoxLayout(body)
+    items = QListWidget()
+    items.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    items.addItem(QListWidgetItem("A"))
+    items.addItem(QListWidgetItem("B"))
+    items.setCurrentRow(0)
+    layout.addWidget(items)
+
+    dialog = StyledDialog(title="收藏夹", body_widget=body, parent=host, animate=False)
+    clicked: list[str] = []
+    confirm = dialog.add_footer_button("确定", variant="primary")
+    confirm.clicked.connect(lambda: clicked.append("confirm"))
+    dialog.set_initial_focus_widget(items)
+    activated: list[str] = []
+    items.itemActivated.connect(lambda item: activated.append(item.text()))
+    closing: list[int] = []
+    dialog.closing.connect(closing.append)
+    dialog.show()
+    qapp.processEvents()
+    QTest.qWait(30)
+    qapp.processEvents()
+    try:
+        assert QApplication.focusWidget() is items
+        QTest.keyClick(items, Qt.Key.Key_Down)
+        qapp.processEvents()
+        assert items.currentRow() == 1
+        QTest.keyClick(items, Qt.Key.Key_Return)
+        qapp.processEvents()
+        assert activated == ["B"]
+        assert clicked == []
+        QTest.keyClick(items, Qt.Key.Key_Escape)
+        qapp.processEvents()
+        assert closing == [0]
+    finally:
+        if dialog.isVisible():
+            dialog.close_dialog(0)
+        dialog.deleteLater()
+        qapp.processEvents()
