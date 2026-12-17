@@ -948,6 +948,14 @@ def main(argv=None) -> int:
 
     def _on_first_frame_ready() -> None:
         """轻量主窗口揭开后，再开始构建重型内容。"""
+        # 在首帧揭示后、任何重型初始化之前就让独立原生线程接管圆环，避免
+        # 随后的预算初始化/QSS/三栏构建冻结 Qt 主线程动画。
+        try:
+            ensure_ring = getattr(window, "ensure_startup_loading_ring", None)
+            if callable(ensure_ring):
+                ensure_ring()
+        except Exception as exc:  # noqa: BLE001 - 原生失败不得阻断启动
+            debug(f"[启动] 原生启动圆环接管失败（保留 Qt 圆环）: {exc!r}")
         # 从终端 / IDE 启动时 Windows 前台可能仍停留在启动器：Qt 的
         # activateWindow() 只会更新内部激活状态，键盘事件仍发往启动器。
         # 在首帧可见后、构建重内容前补一次原生前台激活（只执行一次）。

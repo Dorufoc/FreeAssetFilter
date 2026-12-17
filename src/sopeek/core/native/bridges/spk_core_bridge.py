@@ -63,7 +63,18 @@ import struct
 import sys
 import threading
 from collections.abc import Callable
-from ctypes import POINTER, c_char_p, c_double, c_int, c_int64, c_size_t, c_uint64, c_void_p
+from ctypes import (
+    POINTER,
+    c_char_p,
+    c_double,
+    c_float,
+    c_int,
+    c_int64,
+    c_size_t,
+    c_uint32,
+    c_uint64,
+    c_void_p,
+)
 from pathlib import Path
 from typing import Optional
 
@@ -183,6 +194,7 @@ class SpkCoreBridge:
         self._supports_dir_rows_pod = False
         self._supports_scan_stream = False
         self._supports_frame_clock = False
+        self._supports_loading_ring = False
         self._abi_info = None
         self._dll_directory_handle = None
         self._load()
@@ -300,6 +312,7 @@ class SpkCoreBridge:
         self._supports_pdf_select_words = False
         self._supports_pdf_select_indices = False
         self._supports_frame_clock = False
+        self._supports_loading_ring = False
 
         self._native_free_message = dll.spk_free_message
         self._native_free_message.argtypes = [c_void_p]
@@ -572,6 +585,45 @@ class SpkCoreBridge:
         except Exception:  # noqa: BLE001
             self._supports_frame_clock = False
 
+        # 启动加载环：整套导出要么全绑、要么全不绑。旧 DLL 缺任一导出时
+        # 由界面层继续使用 Qt 圆环，不影响其它原生能力。
+        try:
+            dll.spk_loading_ring_create.argtypes = [
+                c_void_p,
+                c_float,
+                c_float,
+                c_uint32,
+                c_void_p,
+                c_uint32,
+                c_float,
+            ]
+            dll.spk_loading_ring_create.restype = c_uint64
+            dll.spk_loading_ring_set_color.argtypes = [c_uint64, c_uint32]
+            dll.spk_loading_ring_set_color.restype = c_int
+            dll.spk_loading_ring_fade_out.argtypes = [c_uint64, c_uint32]
+            dll.spk_loading_ring_fade_out.restype = c_int
+            dll.spk_loading_ring_stop.argtypes = [c_uint64]
+            dll.spk_loading_ring_stop.restype = c_int
+            dll.spk_loading_ring_free.argtypes = [c_uint64]
+            dll.spk_loading_ring_free.restype = c_int
+            dll.spk_loading_ring_is_alive.argtypes = [c_uint64]
+            dll.spk_loading_ring_is_alive.restype = c_int
+            dll.spk_loading_ring_wait.argtypes = [c_uint64, c_uint32]
+            dll.spk_loading_ring_wait.restype = c_int
+            dll.spk_loading_ring_stats.argtypes = [c_uint64]
+            dll.spk_loading_ring_stats.restype = c_void_p
+            self._native_loading_ring_create = dll.spk_loading_ring_create
+            self._native_loading_ring_set_color = dll.spk_loading_ring_set_color
+            self._native_loading_ring_fade_out = dll.spk_loading_ring_fade_out
+            self._native_loading_ring_stop = dll.spk_loading_ring_stop
+            self._native_loading_ring_free = dll.spk_loading_ring_free
+            self._native_loading_ring_is_alive = dll.spk_loading_ring_is_alive
+            self._native_loading_ring_wait = dll.spk_loading_ring_wait
+            self._native_loading_ring_stats = dll.spk_loading_ring_stats
+            self._supports_loading_ring = True
+        except Exception:  # noqa: BLE001
+            self._supports_loading_ring = False
+
     def free_message(self, raw) -> None:
         """释放 Rust 侧堆分配的 JSON 字符串指针（null 安全）。
 
@@ -760,6 +812,152 @@ class SpkCoreBridge:
             return int(self._native_frameclock_now_ns())
         except Exception:  # noqa: BLE001  # broad catch intentional at ctypes FFI boundary
             return 0
+
+    # ------------------------------------------------------------------
+    # 启动加载环（独立原生线程的分层圆环窗口）
+    # ------------------------------------------------------------------
+
+    @property
+    def supports_loading_ring(self) -> bool:
+        """DLL 是否提供整套加载环导出（旧 DLL 为 ``False``）。"""
+        return bool(self._available and self._supports_loading_ring)
+
+    def loading_ring_create(
+        self,
+        owner_hwnd: int,
+        diameter_dip: float,
+        stroke_dip: float,
+        color_rgb: int,
+        samples: list[float] | tuple[float, ...],
+        cycle_ms: float,
+    ) -> int:
+        """创建加载环句柄。
+
+        Args:
+            owner_hwnd: 宿主窗口的原生句柄（圆环作为其 owned 分层窗口）。
+            diameter_dip: 圆环外径（DIP）。
+            stroke_dip: 圆环线宽（DIP）。
+            color_rgb: ``0xRRGGBB`` 圆环颜色。
+            samples: 一个周期的扁平相位表 ``[头部角度, 扫角, ...]``。
+            cycle_ms: 相位表覆盖的周期长度（毫秒）。
+
+        Returns:
+            int: 非零句柄；不可用、参数非法或创建失败返回 0。
+        """
+        if not self.supports_loading_ring:
+            return 0
+        if owner_hwnd <= 0 or diameter_dip <= 0 or stroke_dip <= 0:
+            return 0
+        if color_rgb < 0 or color_rgb > 0xFFFFFF:
+            return 0
+        if len(samples) < 4 or len(samples) % 2 != 0:
+            return 0
+        if cycle_ms <= 0:
+            return 0
+        sample_buffer = (c_float * len(samples))(*samples)
+        return self._call_handle(
+            lambda: int(
+                self._native_loading_ring_create(
+                    int(owner_hwnd),
+                    float(diameter_dip),
+                    float(stroke_dip),
+                    int(color_rgb),
+                    ctypes.cast(sample_buffer, c_void_p),
+                    len(samples) // 2,
+                    float(cycle_ms),
+                )
+            ),
+            default=0,
+            name="loading_ring_create",
+        )
+
+    def loading_ring_set_color(self, handle: int, color_rgb: int) -> bool:
+        """切换圆环颜色（当前颜色立即用于下一帧）。"""
+        if not self.supports_loading_ring or not handle:
+            return False
+        if color_rgb < 0 or color_rgb > 0xFFFFFF:
+            return False
+        return bool(
+            self._call_handle(
+                lambda: self._native_loading_ring_set_color(int(handle), int(color_rgb)),
+                default=-1,
+                name="loading_ring_set_color",
+                transform=lambda code: code == 0,
+            )
+        )
+
+    def loading_ring_fade_out(self, handle: int, duration_ms: int) -> bool:
+        """请求圆环淡出；淡出结束后线程自行关闭窗口。"""
+        if not self.supports_loading_ring or not handle:
+            return False
+        return bool(
+            self._call_handle(
+                lambda: self._native_loading_ring_fade_out(int(handle), max(0, int(duration_ms))),
+                default=-1,
+                name="loading_ring_fade_out",
+                transform=lambda code: code == 0,
+            )
+        )
+
+    def loading_ring_stop(self, handle: int) -> bool:
+        """立即请求停止（不等待线程结束）。"""
+        if not self.supports_loading_ring or not handle:
+            return False
+        return bool(
+            self._call_handle(
+                lambda: self._native_loading_ring_stop(int(handle)),
+                default=-1,
+                name="loading_ring_stop",
+                transform=lambda code: code == 0,
+            )
+        )
+
+    def loading_ring_free(self, handle: int) -> bool:
+        """释放句柄（幂等）；线程会自行收尾并退出。"""
+        if not self.supports_loading_ring or not handle:
+            return False
+        return bool(
+            self._call_handle(
+                lambda: self._native_loading_ring_free(int(handle)),
+                default=-1,
+                name="loading_ring_free",
+                transform=lambda code: code == 0,
+            )
+        )
+
+    def loading_ring_is_alive(self, handle: int) -> bool:
+        """是否已有至少一帧成功显示且线程尚未结束。"""
+        if not self.supports_loading_ring or not handle:
+            return False
+        return bool(
+            self._call_handle(
+                lambda: self._native_loading_ring_is_alive(int(handle)),
+                default=0,
+                name="loading_ring_is_alive",
+                transform=lambda value: value == 1,
+            )
+        )
+
+    def loading_ring_wait(self, handle: int, timeout_ms: int = 1000) -> bool:
+        """等待线程结束（关闭流程与测试使用）。"""
+        if not self.supports_loading_ring or not handle:
+            return False
+        return bool(
+            self._call_handle(
+                lambda: self._native_loading_ring_wait(int(handle), max(0, int(timeout_ms))),
+                default=0,
+                name="loading_ring_wait",
+                transform=lambda value: value == 1,
+            )
+        )
+
+    def loading_ring_stats(self, handle: int) -> Optional[dict]:
+        """读取渲染统计（帧数、样式、失败原因等）。"""
+        if not self.supports_loading_ring or not handle:
+            return None
+        return self._call_json_object_export(
+            lambda: self._native_loading_ring_stats(int(handle))
+        )
 
     def scan_begin(self, path: str) -> int:
         """打开流式扫描游标（P3.4）；失败返回 0（调用方回退 Python）。

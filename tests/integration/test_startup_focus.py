@@ -59,6 +59,8 @@ def window(qapp: Any) -> Iterator[Any]:
         assert _wait_until(qapp, lambda: win._file_selector is not None)
         yield win
     finally:
+        # 该用例只验证启动焦点，teardown 不应被“关闭行为=询问”的模态框阻塞。
+        win.set_close_action("quit")
         win.close()
         win.deleteLater()
         qapp.processEvents()

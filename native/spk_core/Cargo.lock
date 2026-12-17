@@ -661,6 +661,7 @@ dependencies = [
  "sha2",
  "syntect",
  "ttf-parser",
+ "windows-sys",
 ]
 
 [[package]]

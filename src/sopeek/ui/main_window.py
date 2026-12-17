@@ -78,7 +78,7 @@ from components.modal_guard import MODAL_PASSTHROUGH_PROPERTY, get_modal_guard
 from components.styled_fluid_background import prewarm_top_level_rhi
 # 启动加载覆盖层：铺满整个客户区、垫在标题栏之下只显示一个旋转圆环
 # （见 MainWindow._setup_startup_overlay / _mount_startup_overlay）
-from components.styled_loading import StyledLoading
+from components.styled_loading import StyledLoading, sample_spinner_phase_samples
 from components.styled_dialog import close_active_dialogs
 # 内容层主题过渡遮罩（旧外观快照自绘淡出，轻量自绘替代整窗遮罩的两处卡顿源）
 # 与背景层交叉过渡遮罩（设置页切换窗口背景：旧背景帧淡出、新层实时在底）
@@ -734,6 +734,11 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
     STARTUP_OVERLAY_MIN_MS = 250
     STARTUP_OVERLAY_MAX_MS = 8000
     STARTUP_OVERLAY_FADE_MS = 200
+    STARTUP_NATIVE_RING_POLL_MS = 500
+    STARTUP_NATIVE_RING_GRACE_MS = 1000
+    STARTUP_NATIVE_RING_WARMUP_MS = 80
+    STARTUP_NATIVE_RING_WARMUP_ATTEMPTS = 4
+    STARTUP_PAINT_GATE_TIMEOUT_MS = 150
 
     #: 标题栏软件图标（位于软件名称左侧）的逻辑像素边长。
     TITLE_BAR_LOGO_SIZE = 20
@@ -851,6 +856,20 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         self._startup_overlay_timer = None
         self._startup_overlay_animation = None
         self._startup_overlay_started_at = 0.0
+        # 启动圆环的独立原生线程状态（不参与 Qt 帧调度；见
+        # _ensure_startup_native_ring / _release_startup_native_ring）。
+        self._startup_native_ring = 0
+        self._startup_native_ring_attempted = False
+        self._startup_native_ring_hiding = False
+        self._startup_native_ring_started_at = 0.0
+        self._startup_native_ring_poll = None
+        self._startup_native_ring_warmup = None
+        self._startup_native_ring_warmup_attempts = 0
+        # 启动内容绘制闸门：构建期冻结隐藏内容树，全部就绪后等一次 Paint
+        # 再撤遮罩，避免露出未绘制的白帧。
+        self._startup_paint_gate_armed = False
+        self._startup_paint_gate_widget = None
+        self._startup_paint_gate_timer = None
         self._splitter_container = None
         # 自绘标题栏 QFrame：启动加载覆盖层据它做 stackUnder，使遮罩不透明底
         # 铺到标题栏区域、而标题栏文字与按钮仍留在遮罩之上（见 _mount_startup_overlay）
@@ -1308,11 +1327,26 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         root_layout.addWidget(self._content)
         self._setup_startup_overlay()
 
+    def ensure_startup_loading_ring(self) -> None:
+        """首帧揭示后立即让独立原生圆环接管启动动画（幂等）。
+
+        由主入口在首帧揭示后、任何重型构建之前调用；原生不可用或创建失败
+        时保留 Qt 圆环，不影响启动流程。
+        """
+        try:
+            self._ensure_startup_native_ring()
+        except Exception as exc:  # noqa: BLE001 - 原生失败必须回退 Qt 圆环
+            warning(f"启动圆环原生接管失败（保留 Qt 圆环）: {exc}")
+
     def initialize_deferred_content(self) -> None:
         """在首帧后构建完整内容；可重复调用且只执行一次。"""
         if not self._defer_heavy_init or getattr(self, "_deferred_content_ready", False):
             return
         self._deferred_content_ready = True
+        # 先让独立圆环线程接管动画，再开始删旧内容与重建三栏：这段同步工作
+        # 最长可达数百毫秒，Qt 定时器在此期间完全停摆。
+        self._suspend_startup_background_animations()
+        self._ensure_startup_native_ring()
         old_root = self._root
         if old_root is not None:
             old_root.deleteLater()
@@ -1553,6 +1587,15 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             )
             self._mount_startup_overlay()
             self._startup_overlay_started_at = time.perf_counter()
+            if self._splitter_container is not None:
+                # 遮罩期间不绘制被遮挡的三栏内容，构建/套样式只改状态不提交
+                # 绘制；标题栏与遮罩是它的兄弟层，不受影响。
+                self._splitter_container.setUpdatesEnabled(False)
+            self._suspend_startup_background_animations()
+            if self._startup_native_ring:
+                # 内容重建后覆盖层是新的实例；原生环若还在，重新交接一次。
+                self._startup_overlay.set_spinner_enabled(False)
+                self._start_startup_native_ring_warmup()
         except Exception as exc:  # 覆盖层失败不影响启动
             warning(f"启动加载覆盖层创建失败（回退占位标签）: {exc}")
             self._startup_overlay = None
@@ -1596,8 +1639,23 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         if overlay is None:
             return
         self._startup_overlay = None
+        self._startup_native_ring_hiding = True
+        self._cancel_startup_paint_gate()
         if self._startup_overlay_timer is not None:
             self._startup_overlay_timer.stop()
+        self._stop_startup_native_ring_poll()
+        # 兜底超时可能在面板尚未完全构建时就撤走遮罩；无论哪种路径，内容
+        # 容器都不能永久停在 updatesEnabled=False。
+        content = self._splitter_container
+        if content is not None:
+            try:
+                content.setUpdatesEnabled(True)
+                content.update()
+            except RuntimeError:
+                pass
+        # 原生环即将开始淡出：先把 Qt 圆环关掉，避免两只环同屏。
+        overlay.set_spinner_enabled(False)
+        self._request_startup_native_ring_fade()
 
         # 子控件淡出走 QGraphicsOpacityEffect + QPropertyAnimation（windowOpacity
         # 只对顶层窗口生效）；缓动沿用全项目统一的 InOutCubic，禁用弹簧效果。
@@ -1610,11 +1668,280 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
         animation.finished.connect(overlay.hide)
         animation.finished.connect(overlay.deleteLater)
+        animation.finished.connect(self._release_startup_native_ring)
+        animation.finished.connect(self._resume_startup_background_animations)
         # 收尾链（Mica / 浮窗 / 设置预热）必须等遮罩**真正淡出完**再启动：
         # 遮罩仍在屏上时跑 numpy 导入与烘焙提交，会直接冻结转圈的加载动画。
         animation.finished.connect(self._start_post_startup_chain)
         self._startup_overlay_animation = animation  # 持引用防止提前回收
         animation.start()
+
+    # ──── 启动圆环：独立原生线程的接入与回收 ─────────────────────────────
+
+    @staticmethod
+    def _startup_ring_color_rgb() -> int:
+        """返回当前主题强调色的 ``0xRRGGBB`` 表示。"""
+        color = tm.accent
+        return (color.red() << 16) | (color.green() << 8) | color.blue()
+
+    @staticmethod
+    def _loading_ring_bridge():
+        """惰性取得 spk_core 桥（避免启动前导入原生桥模块）。"""
+        from sopeek.core.native.bridges.spk_core_bridge import get_spk_core_bridge
+
+        return get_spk_core_bridge()
+
+    def _ensure_startup_native_ring(self) -> None:
+        """在首帧后创建独立原生圆环；任何失败都保留 Qt 圆环回退。
+
+        只尝试一次；``SPK_DISABLE_NATIVE_LOADING_RING=1`` 可在排障时强制走
+        Qt 路径。创建成功后先让原生线程画出第一帧，再把 Qt 控件切成纯遮罩；
+        若它在宽限期内没有起来，则释放句柄并恢复 Qt 圆环。
+        """
+        if self._startup_native_ring or self._startup_native_ring_attempted:
+            return
+        if self._startup_overlay is None or self._startup_native_ring_hiding:
+            return
+        if sys.platform != "win32":
+            return
+        if os.environ.get("SPK_DISABLE_NATIVE_LOADING_RING") == "1":
+            return
+        self._startup_native_ring_attempted = True
+        try:
+            bridge = self._loading_ring_bridge()
+            if bridge is None or not bridge.supports_loading_ring:
+                return
+            overlay = self._startup_overlay
+            config = StyledLoading.SIZE_CONFIG[overlay.size_variant]
+            samples = sample_spinner_phase_samples(512)
+            handle = bridge.loading_ring_create(
+                int(self.winId()),
+                float(config["size"]),
+                float(config["stroke"]),
+                self._startup_ring_color_rgb(),
+                samples,
+                float(StyledLoading.CYCLE_MS),
+            )
+            if not handle:
+                return
+            self._startup_native_ring = handle
+            self._startup_native_ring_started_at = time.perf_counter()
+            self._startup_native_ring_warmup_attempts = 0
+            self._start_startup_native_ring_warmup()
+            self._start_startup_native_ring_poll()
+        except Exception as exc:  # noqa: BLE001 - 原生不可用必须回退 Qt 圆环
+            warning(f"原生启动圆环创建失败（回退 Qt 圆环）: {exc}")
+
+    def _start_startup_native_ring_poll(self) -> None:
+        """启动约 500ms 的存活轮询。"""
+        if self._startup_native_ring_poll is None:
+            self._startup_native_ring_poll = QTimer(self)
+            self._startup_native_ring_poll.setInterval(
+                self.STARTUP_NATIVE_RING_POLL_MS
+            )
+            self._startup_native_ring_poll.timeout.connect(
+                self._check_startup_native_ring_alive
+            )
+        self._startup_native_ring_poll.start()
+
+    def _stop_startup_native_ring_poll(self) -> None:
+        if self._startup_native_ring_poll is not None:
+            self._startup_native_ring_poll.stop()
+        if self._startup_native_ring_warmup is not None:
+            self._startup_native_ring_warmup.stop()
+
+    def _start_startup_native_ring_warmup(self) -> None:
+        """安排一次宽限检查，确认原生线程已经出帧后再停用 Qt 圆环。"""
+        if self._startup_native_ring_warmup is None:
+            self._startup_native_ring_warmup = QTimer(self)
+            self._startup_native_ring_warmup.setSingleShot(True)
+            self._startup_native_ring_warmup.timeout.connect(
+                self._check_startup_native_ring_started
+            )
+        self._startup_native_ring_warmup.start(self.STARTUP_NATIVE_RING_WARMUP_MS)
+
+    def _check_startup_native_ring_started(self) -> None:
+        handle = self._startup_native_ring
+        if not handle or self._startup_native_ring_hiding:
+            return
+        try:
+            bridge = self._loading_ring_bridge()
+            alive = bool(bridge and bridge.loading_ring_is_alive(handle))
+        except Exception:  # noqa: BLE001 - 原生异常按未启动处理
+            alive = False
+        if alive:
+            overlay = self._startup_overlay
+            if overlay is not None:
+                overlay.set_spinner_enabled(False)
+            return
+        self._startup_native_ring_warmup_attempts += 1
+        if (
+            self._startup_native_ring_warmup_attempts
+            < self.STARTUP_NATIVE_RING_WARMUP_ATTEMPTS
+        ):
+            self._start_startup_native_ring_warmup()
+            return
+        warning("原生启动圆环在宽限期内未出帧，恢复 Qt 圆环")
+        self._stop_startup_native_ring_poll()
+        self._release_startup_native_ring()
+        overlay = self._startup_overlay
+        if overlay is not None:
+            overlay.set_spinner_enabled(True)
+
+    def _check_startup_native_ring_alive(self) -> None:
+        """原生圆环意外退出时恢复 Qt 圆环，正常淡出期间不介入。"""
+        handle = self._startup_native_ring
+        if not handle or self._startup_native_ring_hiding:
+            return
+        elapsed_ms = (
+            time.perf_counter() - self._startup_native_ring_started_at
+        ) * 1000.0
+        if elapsed_ms < self.STARTUP_NATIVE_RING_GRACE_MS:
+            return
+        try:
+            bridge = self._loading_ring_bridge()
+            alive = bool(bridge and bridge.loading_ring_is_alive(handle))
+        except Exception:  # noqa: BLE001
+            alive = False
+        if alive:
+            return
+        warning("原生启动圆环意外退出，恢复 Qt 圆环")
+        self._stop_startup_native_ring_poll()
+        self._release_startup_native_ring()
+        overlay = self._startup_overlay
+        if overlay is not None:
+            overlay.set_spinner_enabled(True)
+
+    def _sync_startup_native_ring_color(self) -> None:
+        """主题/配色变化时同步原生圆环颜色；无圆环时零成本。"""
+        handle = self._startup_native_ring
+        if not handle:
+            return
+        try:
+            bridge = self._loading_ring_bridge()
+            if bridge is not None:
+                bridge.loading_ring_set_color(handle, self._startup_ring_color_rgb())
+        except Exception:  # noqa: BLE001 - 改色失败不影响启动
+            pass
+
+    def _request_startup_native_ring_fade(self) -> None:
+        handle = self._startup_native_ring
+        if not handle:
+            return
+        try:
+            bridge = self._loading_ring_bridge()
+            if bridge is not None:
+                bridge.loading_ring_fade_out(handle, self.STARTUP_OVERLAY_FADE_MS)
+        except Exception as exc:  # noqa: BLE001
+            warning(f"原生启动圆环淡出请求失败: {exc}")
+
+    def _release_startup_native_ring(self, wait_ms: int = 0) -> None:
+        """停止并释放原生句柄；可重复调用。"""
+        handle = self._startup_native_ring
+        self._startup_native_ring = 0
+        if not handle:
+            return
+        try:
+            bridge = self._loading_ring_bridge()
+            if bridge is None:
+                return
+            bridge.loading_ring_stop(handle)
+            if wait_ms > 0:
+                bridge.loading_ring_wait(handle, int(wait_ms))
+            bridge.loading_ring_free(handle)
+        except Exception as exc:  # noqa: BLE001
+            warning(f"原生启动圆环释放失败: {exc}")
+
+    def _shutdown_startup_native_ring(self) -> None:
+        """窗口真正关闭时回收线程，避免原生线程在解释器退出后写宿主。"""
+        self._startup_native_ring_hiding = True
+        self._stop_startup_native_ring_poll()
+        self._release_startup_native_ring(wait_ms=250)
+
+    def _suspend_startup_background_animations(self) -> None:
+        """加载遮罩期暂停隐藏内容的动态背景，避免争抢合成/主线程。"""
+        try:
+            minimalist = self._minimalist_background
+            if minimalist is not None:
+                minimalist.set_ambient_enabled(False)
+            from components.styled_fluid_background import StyledFluidBackground
+
+            StyledFluidBackground.suspend_all()
+        except Exception:  # noqa: BLE001 - 背景暂停失败不影响启动
+            pass
+
+    def _resume_startup_background_animations(self) -> None:
+        """遮罩淡出后按用户设置恢复动态背景。"""
+        try:
+            minimalist = self._minimalist_background
+            if minimalist is not None:
+                minimalist.set_ambient_enabled(self._background_ambient)
+            from components.styled_fluid_background import StyledFluidBackground
+
+            StyledFluidBackground.resume_all()
+        except Exception:  # noqa: BLE001 - 背景恢复失败不影响主界面
+            pass
+
+    def _reveal_startup_content_then_dismiss(self) -> None:
+        """恢复启动内容绘制，等一次真实 Paint 后再撤遮罩。
+
+        构建期 ``_splitter_container`` 处于 ``updatesEnabled=False``，样式与
+        几何调整只在状态层完成；若此时直接淡出遮罩，用户会看到未绘制的白帧。
+        这里先解冻并请求重绘，由 ``eventFilter`` 捕获一次 Paint 后结算；窗口
+        被最小化等情况下可能永远收不到 Paint，故用短超时兜底。
+        """
+        widget = self._splitter_container
+        if widget is not None:
+            try:
+                widget.setUpdatesEnabled(True)
+                widget.update()
+            except RuntimeError:
+                widget = None
+        if self._startup_overlay is None or widget is None:
+            self._dismiss_startup_overlay()
+            return
+        if self._startup_paint_gate_armed:
+            return
+        self._startup_paint_gate_armed = True
+        self._startup_paint_gate_widget = widget
+        widget.installEventFilter(self)
+        if self._startup_paint_gate_timer is None:
+            self._startup_paint_gate_timer = QTimer(self)
+            self._startup_paint_gate_timer.setSingleShot(True)
+            self._startup_paint_gate_timer.timeout.connect(
+                self._complete_startup_paint_gate
+            )
+        self._startup_paint_gate_timer.start(self.STARTUP_PAINT_GATE_TIMEOUT_MS)
+
+    def _complete_startup_paint_gate(self) -> None:
+        """内容已实际绘制（或兜底超时）：允许遮罩淡出。"""
+        if not self._startup_paint_gate_armed:
+            return
+        self._startup_paint_gate_armed = False
+        widget = self._startup_paint_gate_widget
+        self._startup_paint_gate_widget = None
+        if self._startup_paint_gate_timer is not None:
+            self._startup_paint_gate_timer.stop()
+        if widget is not None:
+            try:
+                widget.removeEventFilter(self)
+            except RuntimeError:
+                pass
+        # 当前可能正处在 Paint 事件分发中，推迟到本次绘制完成后再撤遮罩。
+        QTimer.singleShot(0, self._dismiss_startup_overlay)
+
+    def _cancel_startup_paint_gate(self) -> None:
+        """遮罩已提前撤下/关闭：取消尚未完成的绘制闸门。"""
+        self._startup_paint_gate_armed = False
+        widget = self._startup_paint_gate_widget
+        self._startup_paint_gate_widget = None
+        if self._startup_paint_gate_timer is not None:
+            self._startup_paint_gate_timer.stop()
+        if widget is not None:
+            try:
+                widget.removeEventFilter(self)
+            except RuntimeError:
+                pass
 
     def _start_post_startup_chain(self) -> None:
         """遮罩淡出完成后启动收尾链（幂等）。
@@ -2005,26 +2332,19 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         # 兜底：遮罩创建失败 / 被提前移除时淡出动画不会发出 finished，
         # 收尾链（Mica、浮窗、设置预热）就永远不会启动。这里补一个延时兜底，
         # `_start_post_startup_chain` 幂等，正常情况下不会重复执行。
-        # **必须在任何可能抛异常的步骤之前挂上**：此前一次改动漏了方法定义，
-        # `_preload_mica_chain_during_overlay` 抛 AttributeError 直接跳过了
-        # 兜底与撤遮罩，加载圈只能等 8 秒超时，表现为「转圈近 10 秒」。
+        # **必须在任何可能抛异常的步骤之前挂上**：否则一旦后面的步骤抛错，
+        # 兜底与撤遮罩会被一起跳过，加载圈只能等 8 秒超时。
         QTimer.singleShot(
             self.STARTUP_OVERLAY_MIN_MS + self.STARTUP_OVERLAY_FADE_MS + 100,
             self._start_post_startup_chain,
         )
-        # 遮罩仍在屏上时先做 Mica 依赖链的**导入**（主线程约 70~90ms）：
-        # 用户此时本来就在看转圈的加载动画，这段成本被自然吸收；烘焙提交与
-        # 浮窗/预热仍等淡出动画真正结束（见 _start_post_startup_chain）。
-        try:
-            self._preload_mica_chain_during_overlay()
-        except Exception as exc:  # noqa: BLE001 - 预导入失败不得阻断收尾
-            warning(f"Mica 依赖链预调度失败（不阻断启动收尾）: {exc}")
-        # 全部真实布局已就绪：撤下启动加载覆盖层。
-        # 收尾链（Mica 烘焙 / 浮窗 / 设置预热）由淡出动画的 finished 触发：
-        # 遮罩仍在屏上时跑这些同步成本会冻结转圈的加载动画。
+        # 全部真实布局已就绪：恢复内容绘制并等一次真实 Paint 后再撤下启动
+        # 加载覆盖层（见 _reveal_startup_content_then_dismiss）。
+        # 收尾链（Mica 烘焙 / 浮窗 / 设置预热）全部由淡出动画的 finished
+        # 触发；遮罩仍在屏上时不安排 Mica 导入等主线程重活。
         _t0 = time.perf_counter()
         try:
-            self._dismiss_startup_overlay()
+            self._reveal_startup_content_then_dismiss()
         except Exception as exc:  # noqa: BLE001 - 撤遮罩失败也要收尾
             warning(f"撤下加载遮罩失败（改由兜底定时器收尾）: {exc}")
         debug(f"[启动耗时] 撤下加载遮罩: {(time.perf_counter() - _t0) * 1000:.0f}ms")
@@ -2043,8 +2363,8 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
 
         1. **Mica 烘焙**最先且不等：它是主窗口**自身**的视觉。遮罩淡出后
            用户看到的是主题 G1 纯色底，云母层烘焙完才会渐显；越早提交烘焙，
-           纯色期越短。依赖链导入已在遮罩期完成（见
-           ``_preload_mica_chain_during_overlay``），这里只付提交成本。
+           纯色期越短。依赖链导入也一并在此时才启动（见
+           ``_schedule_mica_startup_refresh``），遮罩期不承担任何 Mica 重活。
         2. **全局浮窗**次之，延到 1800ms：它创建时会阻塞 60~70ms，若与
            Mica 层交付/揭示动画重叠，会把渐变打断成「闪一下变过去」。让到
            揭示动画（烘焙交付后 900ms 渐入）结束之后再建。
@@ -2065,27 +2385,6 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         QTimer.singleShot(
             self.POST_STARTUP_PREWARM_DELAY_MS,
             self._prewarm_settings_window,
-        )
-
-    def _preload_mica_chain_during_overlay(self) -> None:
-        """加载遮罩仍在屏上时只做 Mica 依赖链导入（不提交烘焙）。
-
-        烘焙耗时实测 700ms 量级（后台线程），越早起跑越好；但主线程侧的
-        numpy 导入约 70~90ms，不能落在遮罩淡出之后——那时用户已看到主界面，
-        会被感知为一次卡顿。这里把**导入**安排在遮罩仍在转圈的阶段（用户
-        本来就在等），烘焙提交仍由遮罩淡出后的收尾链触发。
-
-        幂等：``_start_mica_chain_preload`` 自身带 ``_mica_preload_started``
-        守卫；重复调用零成本。
-        """
-        if self._mica_background is None or self._background_mode != "mica":
-            return
-        _t0 = time.perf_counter()
-        self._start_mica_chain_preload()
-        # 真实导入耗时由 _preload_mica_chain 自己的日志给出；这里只记录调度成本。
-        debug(
-            f"[启动耗时] Mica 依赖链预调度（遮罩期）: "
-            f"{(time.perf_counter() - _t0) * 1000:.0f}ms"
         )
 
     def _schedule_mica_startup_refresh(self) -> None:
@@ -3382,6 +3681,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                     root.setUpdatesEnabled(True)
                 except Exception:  # noqa: BLE001 - 解冻失败不影响已应用的主题
                     pass
+        self._sync_startup_native_ring_color()
 
     def _refresh_panel_styles(self, full_refresh: bool = True) -> None:
         """刷新各区域组件的 styleSheet（主题切换 / 延迟构建逐区就绪时调用）。
@@ -3611,6 +3911,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         minimalist = getattr(self, "_minimalist_background", None)
         if minimalist is not None:
             minimalist.sync_theme()
+        self._sync_startup_native_ring_color()
 
     # ──── 信号处理 ─────────────────────────────────────────────────────
 
@@ -3886,11 +4187,16 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             and self._background_mode == "mica"
         ):
             self._mica_refresh_started = True
-            # 依赖链预导入此刻才安排：窗口已经显示，导入排到首帧事件之后
-            # （主线程延迟执行，见 _start_mica_chain_preload），随后的刷新
-            # 请求若早于链就绪则记账等待。
-            self._start_mica_chain_preload()
-            QTimer.singleShot(0, self._start_mica_refresh)
+            if self._startup_overlay is not None:
+                # 加载遮罩仍在：Mica 依赖导入（numpy 约 70~90ms）会与启动
+                # 内容构建争抢主线程，统一推迟到遮罩淡出后的收尾链。
+                self._mica_refresh_pending = True
+            else:
+                # 依赖链预导入此刻才安排：窗口已经显示，导入排到首帧事件之后
+                # （主线程延迟执行，见 _start_mica_chain_preload），随后的刷新
+                # 请求若早于链就绪则记账等待。
+                self._start_mica_chain_preload()
+                QTimer.singleShot(0, self._start_mica_refresh)
 
         # 启动加载覆盖层：显示时同步一次几何（构造期布局尚未跑过，容器尺寸还是
         # 默认值），并启动最长存活兜底（三栏构建异常时遮罩仍会撤下）
@@ -4075,6 +4381,9 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                 else:
                     self._force_quit = True
         self._close_in_progress = True
+        # 先回收独立圆环线程，再继续销毁宿主窗口（线程会写宿主，不能留到
+        # 宿主 HWND 销毁之后）。托盘挂起路径已在上面 return，不受影响。
+        self._shutdown_startup_native_ring()
         # 真正退出前先销毁托盘图标，避免退出后桌面残留托盘项。
         self._dispose_tray()
         # 先回收所有浮动弹窗（筛选/收藏夹/提示/更新等）：它们是独立顶层
@@ -4495,6 +4804,10 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         Returns:
             bool: True 表示事件已被本过滤器消费。
         """
+        if event.type() == QEvent.Type.Paint and self._startup_paint_gate_armed:
+            if obj is self._startup_paint_gate_widget:
+                self._complete_startup_paint_gate()
+            return False
         # ---- 鼠标 / 标题栏拖拽逻辑 ----
         # 应用级过滤下 obj 可能是非 QWidget（如 QApplication）：负向守卫兜底，
         # 且本方法任何路径都必须显式返回 bool（返回 None 会让 PySide6 对每个

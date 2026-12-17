@@ -14,6 +14,50 @@ from theme import tm
 from sopeek.core.managers.frame_scheduler import frame_scheduler
 
 
+_CYCLE_MS = 1400.0
+_MIN_SWEEP_DEG = 40.0
+_MAX_SWEEP_DEG = 200.0
+
+
+def sweep_state_at(phase: float) -> tuple[float, float]:
+    """按 0..1 的周期相位计算 ``(头部角度, 扫角)``。
+
+    头部角度使用 Qt 约定（0° 在 3 点钟、逆时针为正）；扫角为沿顺时针方向的
+    弧长。该函数是 Qt 绘制与原生相位采样表共用的唯一公式来源。
+
+    Args:
+        phase: 周期相位，任意实数，内部按 1 取模。
+
+    Returns:
+        tuple[float, float]: 头部角度与扫角（度）。
+    """
+    phase = phase % 1.0
+    wave = math.sin(2.0 * math.pi * phase)
+    mid = (_MIN_SWEEP_DEG + _MAX_SWEEP_DEG) / 2.0
+    amplitude = (_MAX_SWEEP_DEG - _MIN_SWEEP_DEG) / 4.0
+    head_travel = 360.0 * phase + mid - amplitude * wave
+    tail_travel = 360.0 * phase + amplitude * wave
+    head_deg = (90.0 - head_travel) % 360.0
+    return head_deg, head_travel - tail_travel
+
+
+def sample_spinner_phase_samples(sample_count: int = 512) -> list[float]:
+    """采样一个周期的 ``[头部角度, 扫角, ...]`` 扁平数组供原生层插值。
+
+    Args:
+        sample_count: 采样点数，至少 2。
+
+    Returns:
+        list[float]: 长度为 ``sample_count * 2`` 的角度数组。
+    """
+    count = max(2, int(sample_count))
+    values: list[float] = []
+    for index in range(count):
+        head, sweep = sweep_state_at(index / count)
+        values.extend((head, sweep))
+    return values
+
+
 class StyledLoading(QWidget):
     """Windows 11 风格的圆圈旋转加载动画（纯色圆角弧，弧长呼吸式伸缩 + 整体旋转）。
 
@@ -45,13 +89,13 @@ class StyledLoading(QWidget):
     }
 
     # 弧长伸缩（呼吸）周期，毫秒；一个周期内圆环平均转过一圈
-    CYCLE_MS = 1400
+    CYCLE_MS = int(_CYCLE_MS)
     # 已废弃：旋转现由帧调度器逐帧驱动（见 ``_start_timer``），仅保留常量
     # 供历史引用；实际节拍跟随显示器刷新率。
     TICK_INTERVAL_MS = 16
     # 弧长伸缩的上下限（角度）；振幅受正弦调制约束，MAX-MIN 需小于 229°
-    MIN_SWEEP_DEG = 40.0
-    MAX_SWEEP_DEG = 200.0
+    MIN_SWEEP_DEG = _MIN_SWEEP_DEG
+    MAX_SWEEP_DEG = _MAX_SWEEP_DEG
     # 遮罩覆盖层压暗强度（0-255，深色口径）；浅色走主题浅色 scrim（见 _backdrop_color）
     OVERLAY_ALPHA = 128
     #: 遮罩样式：dim = 半透明压暗（深色黑 / 浅色浅色 scrim）；opaque = 主题表面色实色（启动屏）
@@ -64,6 +108,7 @@ class StyledLoading(QWidget):
         overlay: bool = False,
         backdrop: str = "dim",
         auto_start: bool = True,
+        spinner: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         """初始化加载动画。
@@ -76,6 +121,9 @@ class StyledLoading(QWidget):
             backdrop: 遮罩样式，``"dim"`` / ``"opaque"``（仅 overlay 模式生效），
                 非法值回落 ``"dim"``。
             auto_start: 是否自动开始旋转（隐藏时自动暂停以省电）。
+            spinner: 是否由本控件自行绘制/驱动圆环。``False`` 时仅保留遮罩
+                底色，供启动覆盖层把圆环交给独立的原生线程；默认 ``True``，
+                既有调用行为不变。
             parent: 父控件。
         """
         super().__init__(parent)
@@ -84,6 +132,7 @@ class StyledLoading(QWidget):
         self._overlay = bool(overlay)
         self._backdrop = backdrop if backdrop in self.BACKDROPS else "dim"
         self._auto_start = bool(auto_start)
+        self._spinner_enabled = bool(spinner)
         self._user_stopped = not self._auto_start
         self._phase_ms = 0.0
         self._last_tick = time.perf_counter()
@@ -97,7 +146,7 @@ class StyledLoading(QWidget):
         tm.theme_changed.connect(self._on_theme_changed)
 
         # 构造期尚未显示：真正的启动交给 showEvent，避免不可见时白烧 CPU
-        if self._auto_start and self.isVisible():
+        if self._spinner_enabled and self._auto_start and self.isVisible():
             self._start_timer()
 
     # ------------------------------------------------------------------
@@ -161,6 +210,33 @@ class StyledLoading(QWidget):
         """是否正在旋转（只读）。"""
         return self._timer_active
 
+    @property
+    def spinner_enabled(self) -> bool:
+        """是否由本控件自行绘制/驱动圆环（只读）。"""
+        return self._spinner_enabled
+
+    def set_spinner_enabled(self, enabled: bool) -> None:
+        """启用或停用本控件的圆环（保留遮罩底色）。
+
+        停用时立即取消帧订阅并整窗重绘一次以擦除残留圆弧；重新启用时若控件
+        可见且未被 ``stop()`` 停止则恢复订阅。幂等。
+
+        Args:
+            enabled: ``True`` 自行绘制圆环，``False`` 只保留遮罩。
+        """
+        enabled = bool(enabled)
+        if enabled == self._spinner_enabled:
+            return
+        self._spinner_enabled = enabled
+        if not enabled:
+            self._stop_timer()
+            self.update()
+            return
+        self._user_stopped = False
+        if self._auto_start and self.isVisible():
+            self._start_timer()
+        self.update()
+
     def start(self) -> None:
         """开始（或恢复）旋转，幂等。"""
         self._user_stopped = False
@@ -190,7 +266,7 @@ class StyledLoading(QWidget):
         屏幕上会明显滞后；改为跟随面板刷新率，相位仍按真实时间推进，因此任意
         刷新率下转速一致。空闲时调度器会自动降到 30 Hz 省电。
         """
-        if self._timer_active:
+        if not self._spinner_enabled or self._timer_active:
             return
         self._timer_active = True
         self._last_tick = time.perf_counter()
@@ -230,7 +306,7 @@ class StyledLoading(QWidget):
     def showEvent(self, event) -> None:
         """显示时按需恢复旋转。"""
         super().showEvent(event)
-        if self._auto_start and not self._user_stopped:
+        if self._spinner_enabled and self._auto_start and not self._user_stopped:
             self._start_timer()
 
     def hideEvent(self, event) -> None:
@@ -322,14 +398,7 @@ class StyledLoading(QWidget):
             tuple[float, float]: ``(头部角度, 扫角)``。头部角度为 Qt 角度
             （0° 在 3 点钟、逆时针为正），扫角为沿顺时针方向的弧长（度）。
         """
-        phase = (self._phase_ms / self.CYCLE_MS) % 1.0
-        wave = math.sin(2.0 * math.pi * phase)
-        mid = (self.MIN_SWEEP_DEG + self.MAX_SWEEP_DEG) / 2.0
-        amplitude = (self.MAX_SWEEP_DEG - self.MIN_SWEEP_DEG) / 4.0
-        head_travel = 360.0 * phase + mid - amplitude * wave
-        tail_travel = 360.0 * phase + amplitude * wave
-        head_deg = (90.0 - head_travel) % 360.0
-        return head_deg, head_travel - tail_travel
+        return sweep_state_at(self._phase_ms / self.CYCLE_MS)
 
     def _spinner_geometry(self) -> tuple[QRectF, float]:
         """返回圆环的绘制矩形与笔宽（``_paint_spinner`` 与脏区计算共用）。
@@ -397,7 +466,8 @@ class StyledLoading(QWidget):
                 # 这里的全窗 fillRect 实际成本与脏区面积成正比。
                 painter.fillRect(self.rect(), self._backdrop_color())
 
-            self._paint_spinner(painter)
+            if self._spinner_enabled:
+                self._paint_spinner(painter)
         finally:
             if painter.isActive():
                 painter.end()

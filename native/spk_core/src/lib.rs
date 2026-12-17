@@ -1,8 +1,8 @@
 //! `spk_core` —— Sopeek 原生性能库（Rust `cdylib`，与缩略图引擎并列）。
 //!
-//! 本文件为 FFI 根模块：crate 共 21 个 `#[no_mangle]` 业务导出（目录扫描/排序/高亮/
+//! 本文件为 FFI 根模块：crate 共 28 个 `#[no_mangle]` 业务导出（目录扫描/排序/高亮/
 //! Markdown/字体/哈希/编码探测/批量复制/目录大小聚合，及 EXIF/SVG 换色/
-//! PSD 与流体（DROP 终态）/缓冲释放/7z 解析/PDF 选区；其中模块内 6 个、本文件 15 个）与共享
+//! PSD 与流体（DROP 终态）/缓冲释放/7z 解析/PDF 选区/启动加载环；其中模块内 13 个、本文件 15 个）与共享
 //! 基础设施（状态码、JSON 输出 helper、`catch_unwind` 兜底、裸指针入参守卫）。
 //!
 //! FFI 范式镜像 `thumbnail_rust`（`src/lib.rs`）：
@@ -74,6 +74,9 @@ mod scanstream;
 
 /// vsync 相位对齐帧时钟（R7/P4：`spk_frameclock_*`，见 [`frameclock`] 模块文档）。
 mod frameclock;
+
+/// 启动加载圆环（独立 Win32 线程 + GDI+，见 [`loading_ring`] 模块文档）。
+mod loading_ring;
 
 // ---------------------------------------------------------------------------
 // 状态码（与 thumbnail_rust 语义对齐）
@@ -252,7 +255,7 @@ pub extern "C" fn spk_free_message(msg: *mut c_char) {
 pub extern "C" fn spk_abi_version() -> *mut c_char {
     catch_to_ptr(|| {
         let payload = format!(
-            "{{\"abi\":1,\"version\":\"{}\",\"max_json_bytes\":{},\"handles\":true,\"handle_cap\":{},\"scan_stream\":true,\"scan_stream_cap\":{},\"frame_clock\":{}}}",
+            "{{\"abi\":1,\"version\":\"{}\",\"max_json_bytes\":{},\"handles\":true,\"handle_cap\":{},\"scan_stream\":true,\"scan_stream_cap\":{},\"frame_clock\":{},\"loading_ring\":true}}",
             SPK_CORE_VERSION,
             MAX_JSON_BYTES,
             dirhandle::MAX_HANDLES,

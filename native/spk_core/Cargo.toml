@@ -43,6 +43,17 @@ kamadak-exif = "0.6"
 # 2 处 lookahead（_RE_PATH_NO_FILL、re.split(r'\n(?=Path = )')）用手工移植
 # 或 fancy-regex（已是 syntect regex-fancy 传递依赖）；aho-corasick 可选不引入。
 regex = "1"
+# 原生启动加载环（独立 Win32 线程 + GDI+/UpdateLayeredWindow）。
+# windows-sys 仅 MIT OR Apache-2.0，且只链接系统 DLL（user32/gdi32/gdiplus/dwmapi），
+# 不新增随包分发的运行时 DLL。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 lto = true
