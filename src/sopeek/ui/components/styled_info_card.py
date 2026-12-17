@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import (
     Qt, Signal, QRectF, QPropertyAnimation, QEasingCurve, QTimer,
-    Property, QParallelAnimationGroup,
+    Property, QParallelAnimationGroup, QVariantAnimation, QEvent,
 )
 from PySide6.QtGui import (
     QPainter, QColor, QPaintEvent, QFont, QFontMetrics,
@@ -22,11 +22,23 @@ from theme import tm
 from components.styled_button import StyledButton
 
 from sopeek.core.managers.frame_scheduler import frame_scheduler
+from components.file_card_core import (
+    MEDIA_ICON_SCALE,
+    PREVIEW_EDGE_FADE_MS,
+    PREVIEW_FPS,
+    PreviewEffectRenderer,
+    build_preview_palette,
+    clear_card_text_caches,
+    get_card_font,
+    get_card_font_metrics,
+    layout_card_title,
+    make_preview_gradient,
+    paint_two_line_title,
+)
 
 
-# 图标相对 media 区域的放大系数：>1 时图标超出 media 区域边界绘制，视觉更大。
-# 当前试探值 1.10 = 放大 10%，后续可按需调整。
-_MEDIA_ICON_SCALE: float = 1.10
+# 图标相对 media 区域的放大系数（与文件选择器卡片共用 card_core 参数）。
+_MEDIA_ICON_SCALE: float = MEDIA_ICON_SCALE
 
 # hover 图标缩放动画总开关已于 2026-10 审查后移除（此前的实现为 hover 时驱动
 # media_scale 进度）：相关动画对象、Property 与绘制分支一并删除，卡片 hover
@@ -36,12 +48,16 @@ _MEDIA_ICON_SCALE: float = 1.10
 # 配置缓存按 (layout_mode, size_overrides) 失效。
 _INFO_CARD_COLORS_CACHE: dict = {}
 _CARD_CONFIG_CACHE: dict = {}
+# 安全预览色板缓存：按暗色/浅色分别对应 tm.is_dark_theme()，仅主题/强调色
+# 信号路径重建；绘制帧只读。只用于储存池卡片的预览态流光/扫光/底色。
+_INFO_PREVIEW_PALETTE_CACHE: dict = {}
 
 
 def _clear_info_card_color_cache(*_args) -> None:
     """主题/配色变化时清空配色缓存（兜底覆盖同主题重设、热更新）。"""
     global _THEME_EPOCH
     _INFO_CARD_COLORS_CACHE.clear()
+    _INFO_PREVIEW_PALETTE_CACHE.clear()
     _THEME_EPOCH += 1
 
 
@@ -49,15 +65,31 @@ tm.theme_changed.connect(_clear_info_card_color_cache)
 tm.colors_updated.connect(_clear_info_card_color_cache)
 
 
+def _get_preview_palette() -> dict:
+    """读取当前明暗模式的安全预览色板（miss 时构建一次并缓存）。"""
+    dark = bool(tm.is_dark_theme())
+    palette = _INFO_PREVIEW_PALETTE_CACHE.get(dark)
+    if palette is None:
+        palette = build_preview_palette(QColor(tm.accent), dark)
+        _INFO_PREVIEW_PALETTE_CACHE[dark] = palette
+    return palette
+
+
+def _blend_card_colors(start: QColor, end: QColor, amount: float) -> QColor:
+    """按 RGBA 线性插值两张卡片底色（淡入/淡出与选中叠加用，不修改入参）。"""
+    t = max(0.0, min(1.0, float(amount)))
+    return QColor(
+        int(round(start.red() + (end.red() - start.red()) * t)),
+        int(round(start.green() + (end.green() - start.green()) * t)),
+        int(round(start.blue() + (end.blue() - start.blue()) * t)),
+        int(round(start.alpha() + (end.alpha() - start.alpha()) * t)),
+    )
+
+
 # ── 绘制热路径缓存（全部有界 LRU / 固定小表，均有明确失效路径）─────────────
 # 主题色代次：tm.theme_changed / colors_updated 时自增，用于让依赖主题色的
 # 缓存（hover 渐变）整体失效，避免强调色/深色模式切换后串色。
 _THEME_EPOCH: int = 0
-
-# (family, point_size, weight) → QFont；字号/字重档位有限，LRU 上限 32。
-_FONT_CACHE: "OrderedDict[tuple, QFont]" = OrderedDict()
-_FONT_METRICS_CACHE: "OrderedDict[tuple, QFontMetrics]" = OrderedDict()
-_FONT_CACHE_CAP: int = 32
 
 # (icon cacheKey, 源宽, 源高, 目标逻辑尺寸, dpr) → 已平滑缩放 QPixmap；
 # 键含原图标识与源尺寸，图标替换即 miss；LRU 上限 128。
@@ -72,10 +104,6 @@ _HOVER_CLIP_CACHE_CAP: int = 64
 _HOVER_GRAD_CACHE: "OrderedDict[tuple, QLinearGradient]" = OrderedDict()
 _HOVER_GRAD_CACHE_CAP: int = 64
 
-# (title, max_w, size, weight) → (单行?, 行高, 首行, 次行)；平铺标题断行结果。
-_TILE_TITLE_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
-_TILE_TITLE_CACHE_CAP: int = 256
-
 # (text, max_w, size, weight) → 单行省略文本；标题/副标题每帧 elidedText 度量缓存。
 _ELIDE_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
 _ELIDE_CACHE_CAP: int = 256
@@ -86,7 +114,7 @@ _TEXT_HEIGHT_CACHE_CAP: int = 64
 
 
 def _get_font(family: str, point_size: int, weight: int) -> QFont:
-    """获取缓存的 QFont（绘制热路径避免每帧构造）。
+    """获取缓存的 QFont（与文件选择器同源的共享有界 LRU）。
 
     Args:
         family: 字体族名。
@@ -96,20 +124,11 @@ def _get_font(family: str, point_size: int, weight: int) -> QFont:
     Returns:
         缓存的 QFont（调用方不得修改其属性）。
     """
-    key = (family, int(point_size), int(weight))
-    font = _FONT_CACHE.get(key)
-    if font is None:
-        font = QFont(family, int(point_size), int(weight))
-        _FONT_CACHE[key] = font
-        if len(_FONT_CACHE) > _FONT_CACHE_CAP:
-            _FONT_CACHE.popitem(last=False)
-    else:
-        _FONT_CACHE.move_to_end(key)
-    return font
+    return get_card_font(family, point_size, weight)
 
 
 def _get_font_metrics(family: str, point_size: int, weight: int) -> QFontMetrics:
-    """获取缓存的 QFontMetrics（与 QFont 同键）。
+    """获取缓存的 QFontMetrics（与文件选择器共用 card_core 的字体缓存）。
 
     Args:
         family: 字体族名。
@@ -119,16 +138,7 @@ def _get_font_metrics(family: str, point_size: int, weight: int) -> QFontMetrics
     Returns:
         缓存的 QFontMetrics。
     """
-    key = (family, int(point_size), int(weight))
-    fm = _FONT_METRICS_CACHE.get(key)
-    if fm is None:
-        fm = QFontMetrics(_get_font(family, point_size, weight))
-        _FONT_METRICS_CACHE[key] = fm
-        if len(_FONT_METRICS_CACHE) > _FONT_CACHE_CAP:
-            _FONT_METRICS_CACHE.popitem(last=False)
-    else:
-        _FONT_METRICS_CACHE.move_to_end(key)
-    return fm
+    return get_card_font_metrics(family, point_size, weight)
 
 
 def _get_elided_text(text: str, max_w: int, point_size: int, weight: int) -> str:
@@ -159,7 +169,7 @@ def _get_elided_text(text: str, max_w: int, point_size: int, weight: int) -> str
 def _get_tile_title_layout(
     title: str, max_w: int, point_size: int, weight: int
 ) -> tuple:
-    """计算平铺标题的断行/省略结果（按 (标题, 宽度, 字号, 字重) 缓存）。
+    """计算平铺标题的断行/省略结果（与选择器委托共用共享断行算法和缓存）。
 
     与 ``FileCardDelegate._draw_text`` 的断行算法逐字一致：整名放得下 → 单行；
     否则二分查找首行最大可容纳字符数，余下部分省略。
@@ -173,33 +183,9 @@ def _get_tile_title_layout(
     Returns:
         ``(单行?, 行高, 首行文本, 次行文本)``；次行为空串表示无第二行。
     """
-    key = (title, int(max_w), int(point_size), int(weight))
-    cached = _TILE_TITLE_CACHE.get(key)
-    if cached is not None:
-        _TILE_TITLE_CACHE.move_to_end(key)
-        return cached
-    fm = _get_font_metrics("Microsoft YaHei UI", point_size, weight)
-    line_height = fm.height()
-    if fm.horizontalAdvance(title) <= max_w:
-        result = (True, line_height, title, "")
-    else:
-        lo, hi = 0, len(title)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if fm.horizontalAdvance(title[:mid]) <= max_w:
-                lo = mid
-            else:
-                hi = mid - 1
-        first_line = title[:lo]
-        remaining = title[len(first_line):].strip()
-        second_line = (
-            fm.elidedText(remaining, Qt.ElideRight, max_w) if remaining else ""
-        )
-        result = (False, line_height, first_line, second_line)
-    _TILE_TITLE_CACHE[key] = result
-    if len(_TILE_TITLE_CACHE) > _TILE_TITLE_CACHE_CAP:
-        _TILE_TITLE_CACHE.popitem(last=False)
-    return result
+    return layout_card_title(
+        title, int(max_w), point_size, weight, "Microsoft YaHei UI"
+    )
 
 
 def _get_scaled_icon(pix: QPixmap, display_size: int) -> QPixmap:
@@ -309,12 +295,10 @@ def clear_info_card_paint_cache() -> None:
 
     主题色依赖项（hover 渐变）由 ``_THEME_EPOCH`` 自动失效，无需在此处理。
     """
-    _FONT_CACHE.clear()
-    _FONT_METRICS_CACHE.clear()
+    clear_card_text_caches()
     _ICON_SCALE_CACHE.clear()
     _HOVER_CLIP_CACHE.clear()
     _HOVER_GRAD_CACHE.clear()
-    _TILE_TITLE_CACHE.clear()
     _ELIDE_CACHE.clear()
     _TEXT_HEIGHT_CACHE.clear()
 
@@ -516,10 +500,21 @@ class StyledInfoCard(QWidget):
         self._card_scale_anim.setDuration(120)
         self._card_scale_anim.setEasingCurve(QEasingCurve.OutBack)
 
-        # 预览态渐变边框旋转动画：焦点绕卡片中心旋转（逐帧，角度按墙钟推进）
-        self._preview_angle: float = 0.0
+        # 预览态流光/扫光：与文件选择器共用 PreviewEffectRenderer，
+        # widget 只负责按可见性开关自己的 60Hz 帧订阅与淡入淡出。
+        self._preview_effect = PreviewEffectRenderer(_get_preview_palette)
         self._preview_anim_active: bool = False
-        self._preview_anim_started: float = 0.0
+        self._preview_opacity: float = 0.0
+        self._preview_fade_target: float = 0.0
+        self._preview_clock_origin: float = 0.0
+        self._preview_elapsed_s: float = 0.0
+        self._preview_watched_window = None
+        self._preview_sync_queued: bool = False
+        # OutCubic 300ms 淡入/淡出（最短 50ms，与储存池其它过渡手感一致）
+        self._preview_fade = QVariantAnimation(self)
+        self._preview_fade.setEasingCurve(QEasingCurve(QEasingCurve.OutCubic))
+        self._preview_fade.valueChanged.connect(self._on_preview_fade_value)
+        self._preview_fade.finished.connect(self._on_preview_fade_finished)
 
         # Overlay buttons (created as child widgets, hidden by default)
         self._overlay_widget = None
@@ -551,7 +546,8 @@ class StyledInfoCard(QWidget):
     @overlay_slide.setter
     def overlay_slide(self, value: float):
         self._overlay_slide = value
-        self._update_overlay_geometry()
+        # 滑入/滑出只是覆盖层内部的自绘进度：不移动任何控件、不激活布局。
+        self._sync_overlay_fade()
         self.update()
 
     @Property(float)
@@ -632,6 +628,8 @@ class StyledInfoCard(QWidget):
     def _on_theme_changed(self, _colors: dict) -> None:
         """Slot for ThemeManager.colors_updated: repaint with new theme colors."""
         self._init_style_colors()
+        # 主题切换后预计算双环路径；隔离环宽度纳入缓存键，调整环宽会自动重建。
+        self._precache_preview_paths()
         # 如果当前处于选中/预览态，重新应用状态样式
         if self._is_selected:
             self._anim_bg_color = self._style_colors["selected_bg"]
@@ -643,6 +641,15 @@ class StyledInfoCard(QWidget):
         if self._overlay_widget:
             self._overlay_widget.update()
         self.update()
+
+    def _precache_preview_paths(self) -> None:
+        """resizeEvent/主题变化时按当前几何预计算圆角、外环与隔离环路径。"""
+        config = self._get_config()
+        self._preview_effect.ensure_paths(
+            float(max(1, self.width())),
+            float(max(1, self.height())),
+            float(config["radius"]),
+        )
 
     # ── Config ────────────────────────────────────────────────
 
@@ -722,60 +729,169 @@ class StyledInfoCard(QWidget):
         return QColor(self._secondary_color)
 
     def _start_preview_anim(self) -> None:
-        """启动预览态边框渐变旋转（每显示帧一次，角度按墙钟推进）。"""
+        """启动预览态共享时钟（仅可见且仍有预览光效时调用）。"""
         if self._preview_anim_active:
             return
         self._preview_anim_active = True
-        self._preview_anim_started = time.perf_counter()
+        self._preview_clock_origin = time.perf_counter() - self._preview_elapsed_s
         frame_scheduler().subscribe(
             f"info_card.preview:{id(self)}",
             self._advance_preview_gradient,
-            hz=None,
+            hz=PREVIEW_FPS,
             priority=4,
             owner=self,
         )
 
     def _stop_preview_anim(self) -> None:
-        """停止预览态边框渐变旋转。"""
+        """停止预览态帧订阅（淡出完成、退出预览或隐藏时调用）。"""
         if not self._preview_anim_active:
             return
         self._preview_anim_active = False
         frame_scheduler().unsubscribe(f"info_card.preview:{id(self)}")
 
+    @property
+    def _preview_angle(self) -> float:
+        return self._preview_effect.angle
+
+    @_preview_angle.setter
+    def _preview_angle(self, value: float) -> None:
+        self._preview_effect.angle = float(value)
+
     def _advance_preview_gradient(self) -> None:
-        """推进预览态边框渐变焦点旋转（每秒 62.5°，与刷新率无关）。"""
-        elapsed = time.perf_counter() - self._preview_anim_started
-        self._preview_angle = (elapsed * 62.5) % 360.0
+        """共享时钟推进长尾流光与表面扫光（单帧一次 update）。"""
+        if not self._preview_anim_active:
+            return
+        elapsed = time.perf_counter() - self._preview_clock_origin
+        self._preview_elapsed_s = elapsed
+        self._preview_effect.set_motion(elapsed)
         self.update()
 
-    def _make_preview_gradient(self, rect: QRectF, angle_deg: float) -> QConicalGradient:
-        """构建预览态边框流光渐变（角锥渐变，光斑沿圆周旋转）。
+    def _make_preview_gradient(
+        self, rect: QRectF, angle_deg: float, opacity: float = 1.0
+    ) -> QConicalGradient:
+        """构建共享长尾锥形渐变（安全色板读缓存，淡入淡出乘整体透明度）。"""
+        return make_preview_gradient(
+            rect,
+            angle_deg,
+            opacity,
+            _get_preview_palette(),
+        )
 
-        角锥渐变颜色只与角度相关：沿边框一周颜色从主题色 30% 透明度 →
-        峰值色 → 主题色 30% 透明度平滑过渡，两道光斑位于对侧并随
-        start_angle 递增沿边框流动。峰值色主题感知：深色模式为白色，
-        浅色模式为实色主题色（浅色卡底上此前用黑色会形成突兀黑弧）。
+    def _preview_window_ready(self) -> bool:
+        """卡片所属顶层窗口是否真实可见且未最小化。"""
+        window = self.window()
+        handle = window.windowHandle()
+        return bool(
+            handle is not None
+            and handle.isVisible()
+            and not window.isMinimized()
+        )
 
-        Args:
-            rect: 卡片矩形（逻辑坐标）。
-            angle_deg: 渐变起始角度（度），动画每帧递增实现旋转。
+    def _preview_target_opacity(self) -> float:
+        return (
+            1.0
+            if self._is_previewing
+            and not self._is_rename_mode
+            and self.isVisible()
+            and self._preview_window_ready()
+            else 0.0
+        )
 
-        Returns:
-            可用于 QPen 笔刷的角锥渐变。
-        """
-        cx = rect.center().x()
-        cy = rect.center().y()
+    def _sync_preview_lifecycle(self) -> None:
+        """按预览态与真实可见性启停时钟，并驱动 OutCubic 透明度淡入淡出。"""
+        self._watch_preview_window()
+        if not hasattr(self, "_preview_fade"):
+            return
+        if not (self.isVisible() and self._preview_window_ready()):
+            # 隐藏页面/最小化窗口：不淡出、不等下一帧，立即 stop 并清理时钟。
+            self._preview_fade_target = 0.0
+            self._stop_preview_immediately()
+            return
+        target = self._preview_target_opacity()
+        if target <= 0.0:
+            # 退出预览：淡出期间仍用同一时钟，淡到 0 后才 unsubscribe。
+            self._preview_fade_target = 0.0
+            if self._preview_opacity <= 0.002:
+                self._stop_preview_immediately()
+            else:
+                self._start_preview_fade(0.0)
+            return
+        if not self._preview_anim_active:
+            self._start_preview_anim()
+        if self._preview_opacity < 0.998:
+            self._start_preview_fade(1.0)
 
-        accent_30 = tm.alpha_of(tm.accent, 30)  # 主题色 30% 透明度
-        peak = QColor(tm.white) if tm.is_dark_theme() else QColor(tm.accent)
+    def _queue_preview_lifecycle_sync(self) -> None:
+        """把可见性复核排到本轮 Show/WindowStateChange 事件完成之后（仅一次性）。"""
+        if self._preview_sync_queued:
+            return
+        self._preview_sync_queued = True
+        QTimer.singleShot(0, self, self._run_queued_preview_sync)
 
-        gradient = QConicalGradient(cx, cy, angle_deg)
-        gradient.setColorAt(0.0, accent_30)
-        gradient.setColorAt(0.25, peak)         # 光斑 1 峰值（深色=白/浅色=实色主题色）
-        gradient.setColorAt(0.5, accent_30)
-        gradient.setColorAt(0.75, peak)         # 光斑 2 峰值（对侧）
-        gradient.setColorAt(1.0, accent_30)
-        return gradient
+    def _run_queued_preview_sync(self) -> None:
+        self._preview_sync_queued = False
+        self._sync_preview_lifecycle()
+
+    def _start_preview_fade(self, target: float) -> None:
+        """以 OutCubic 在最多 300ms 内过渡整体透明度（淡入与淡出共用）。"""
+        current = max(0.0, min(1.0, self._preview_opacity))
+        target = max(0.0, min(1.0, target))
+        self._preview_fade_target = target
+        self._preview_fade.stop()
+        delta = abs(target - current)
+        if delta <= 0.002:
+            self._on_preview_fade_value(target)
+            self._on_preview_fade_finished()
+            return
+        if not self._preview_anim_active:
+            self._start_preview_anim()
+        duration = max(1, int(round(PREVIEW_EDGE_FADE_MS * delta)))
+        self._preview_fade.setDuration(duration)
+        self._preview_fade.setStartValue(current)
+        self._preview_fade.setEndValue(target)
+        self._preview_fade.start()
+
+    def _on_preview_fade_value(self, value) -> None:
+        self._preview_opacity = max(0.0, min(1.0, float(value)))
+        if self._preview_anim_active:
+            now = time.perf_counter()
+            self._preview_elapsed_s = max(0.0, now - self._preview_clock_origin)
+            self._preview_effect.set_motion(self._preview_elapsed_s)
+            self.update()
+
+    def _on_preview_fade_finished(self) -> None:
+        if self._preview_fade_target <= 0.0:
+            self._stop_preview_immediately()
+        else:
+            self._preview_opacity = 1.0
+            if self._preview_anim_active:
+                self._preview_effect.set_motion(
+                    max(0.0, time.perf_counter() - self._preview_clock_origin)
+                )
+                self.update()
+
+    def _stop_preview_immediately(self) -> None:
+        """无残留时钟、无斜率残留的立即停机（隐藏/最小化/淡出完成）。"""
+        self._preview_fade.stop()
+        self._stop_preview_anim()
+        self._preview_opacity = 0.0
+        self._preview_elapsed_s = 0.0
+        self._preview_effect.reset_motion()
+
+    def _watch_preview_window(self) -> None:
+        """跟踪顶层窗口事件（最小化/恢复/关闭），子卡片 show/hide 由自身事件覆盖。"""
+        window = self.window()
+        watched = getattr(self, "_preview_watched_window", None)
+        if watched is window:
+            return
+        if watched is not None:
+            try:
+                watched.removeEventFilter(self)
+            except RuntimeError:
+                pass
+        self._preview_watched_window = window
+        if window is not None:
+            window.installEventFilter(self)
 
     def set_selected(self, selected: bool) -> None:
         """设置选中状态。
@@ -805,6 +921,8 @@ class StyledInfoCard(QWidget):
         if self._is_rename_mode == enabled:
             return
         self._is_rename_mode = enabled
+        if hasattr(self, "_preview_fade"):
+            self._sync_preview_lifecycle()
         self.update()
 
     def is_rename_mode(self) -> bool:
@@ -838,12 +956,11 @@ class StyledInfoCard(QWidget):
             if previewing:
                 # 保留当前 hover 状态：新规范下预览态 hover 仍叠加 25% 主题色覆盖层
                 self._trigger_preview_animation()
-                # 预览态启动渐变边框旋转动画（循环，退出预览时停止）
-                if not self._preview_anim_active:
-                    self._start_preview_anim()
+                # 预览光效由共享 renderer 绘制；先按可见性/最小化状态决定是否订阅时钟。
+                self._sync_preview_lifecycle()
             else:
-                self._stop_preview_anim()
-                self._preview_angle = 0.0
+                # 退出预览先 OutCubic 淡出 300ms，透明到 0 才停止帧订阅。
+                self._sync_preview_lifecycle()
                 self._trigger_unpreview_animation()
             self.preview_state_changed.emit(previewing, self._file_path)
 
@@ -1338,29 +1455,40 @@ class StyledInfoCard(QWidget):
     def _update_overlay_geometry(self):
         """保持 hover overlay 与绘制内容同步，支持 x/y_offset 位移动画。
 
-        滑入/滑出动画通过自绘渐变窗口起点（随 slide 变化）实现，widget
-        始终占满整卡几何，进入侧边缘（横向右缘 / 纵向下缘）固定于卡片
-        对应边缘，四角由圆角约束——动画期间不会以矩形边缘遮挡卡片圆角。
+        仅在卡片尺寸或绘制偏移真正变化时更新子控件几何。滑入/滑出动画由
+        ``set_fade`` 驱动自绘渐变，绝不逐帧调用 ``setGeometry`` / 布局激活，
+        因而不会产生内部控制按钮或卡片内容的重复布局。平移整张覆盖层时
+        其内部布局保持原尺寸，无需重排。
         """
-        if not self._overlay_widget:
+        widget = self._overlay_widget
+        if not widget:
             return
         rect = self.rect()
         if self._x_offset or self._y_offset:
             rect.translate(self._x_offset, self._y_offset)
-        self._overlay_widget.setGeometry(rect)
-        # 渐变窗口起点随 slide 变化（右缘固定于卡片右缘），直接推送自绘状态
+        size_changed = widget.size() != rect.size()
+        if widget.geometry() != rect:
+            widget.setGeometry(rect)
+        # 只有覆盖层尺寸实际变化才同步按钮布局；平移和动画进度均不触发 relayout。
+        if size_changed:
+            overlay_layout = widget.layout()
+            if overlay_layout is not None:
+                overlay_layout.activate()
+        self._sync_overlay_fade()
+
+    def _sync_overlay_fade(self):
+        """只推送覆盖层自绘进度（透明度和滑入位置），不触碰任何布局。"""
+        widget = self._overlay_widget
+        if not widget:
+            return
         if self._overlay_enabled and self._actions:
-            self._overlay_widget.set_fade(self._overlay_opacity, self._overlay_slide)
-        # 自绘接管背景后不再有按帧 setStyleSheet 的隐式 relayout，
-        # 几何变化后显式激活按钮布局，防止收缩后按钮停留在旧坐标。
-        overlay_layout = self._overlay_widget.layout()
-        if overlay_layout is not None:
-            overlay_layout.activate()
+            widget.set_fade(self._overlay_opacity, self._overlay_slide)
 
     # ── Event handling ────────────────────────────────────────
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._precache_preview_paths()
         self._update_overlay_geometry()
 
     def mousePressEvent(self, event: QMouseEvent):
@@ -1399,6 +1527,35 @@ class StyledInfoCard(QWidget):
             self._animate_overlay(0.0)
         self._animate_card_scale(1.0)
         super().leaveEvent(event)
+
+    def showEvent(self, event):
+        """卡片重新显示：仅当仍处预览态且窗口可见时重新入场，避免后台空转。"""
+        super().showEvent(event)
+        self._sync_preview_lifecycle()
+        # 子控件 showEvent 可能先于顶层 windowHandle 变为 Visible。
+        if self._is_previewing:
+            self._queue_preview_lifecycle_sync()
+
+    def hideEvent(self, event):
+        """失焦/隐藏页切换立即释放订阅；保留 _is_previewing 供重新显示时恢复。"""
+        self._stop_preview_immediately()
+        super().hideEvent(event)
+
+    def eventFilter(self, watched, event):
+        """监听顶层窗口最小化/恢复/隐藏，不安装全局轮询定时器。"""
+        if watched is getattr(self, "_preview_watched_window", None) and event.type() in (
+            QEvent.Show,
+            QEvent.Hide,
+            QEvent.WindowStateChange,
+            QEvent.Close,
+        ):
+            if event.type() == QEvent.Close:
+                self._stop_preview_immediately()
+            else:
+                self._sync_preview_lifecycle()
+                if event.type() in (QEvent.Show, QEvent.WindowStateChange):
+                    self._queue_preview_lifecycle_sync()
+        return super().eventFilter(watched, event)
 
     # ── Animations ────────────────────────────────────────────
 
@@ -1462,40 +1619,34 @@ class StyledInfoCard(QWidget):
                 painter.scale(self._card_shrink, self._card_shrink)
                 painter.translate(-w / 2.0, -h / 2.0)
 
-            # Card background and border - 考虑选中态、预览态与重命名编辑态
-            # 边框宽度：预览态 2px，框选选中/重命名编辑态 1.5px，其他状态 1px
-            if self._is_previewing and not self._is_rename_mode:
-                border_width = 2
-            elif self._is_selected or self._is_rename_mode:
-                border_width = 1.5
-            else:
-                border_width = 1
-
-            # 背景：框选选中态 = accent 25% 覆盖层；重命名编辑态 = 更淡的
-            # 强调色底；其余 = 默认背景
-            if self._is_selected:
-                bg_color = self._anim_bg_color
-            elif self._is_rename_mode:
-                bg_color = self._style_colors["selected_bg"]
-            else:
-                bg_color = colors["bg"]
-
-            # 边框：预览态 = 主题色→G1 径向渐变（焦点旋转动画）；
-            # 框选选中态 = accent 虚线边框；重命名编辑态 = accent 实线；
-            # 其余按状态
-            if self._is_previewing and not self._is_rename_mode:
-                border_brush = QBrush(
-                    self._make_preview_gradient(QRectF(0, 0, w, h), self._preview_angle)
-                )
-            elif self._is_rename_mode:
-                border_brush = QBrush(self._style_colors["selected_border"])
+            # ── 卡片底色与状态边框 ──
+            # 预览安全色板：底色只用微染主题色相的锁定 S/L（不直接铺 accent），
+            # 淡入淡出期间与普通底/选中底按透明度插值，不改任何几何与布局。
+            preview_t = max(0.0, min(1.0, float(self._preview_opacity)))
+            preview_visual = preview_t > 0.002 and not self._is_rename_mode
+            palette = _get_preview_palette()
+            border_width = (
+                1.5
+                if self._is_rename_mode or self._is_selected
+                else (2.0 if preview_visual else 1.0)
+            )
+            if self._is_rename_mode:
+                bg_color = QColor(self._style_colors["selected_bg"])
+            elif preview_visual:
+                # 框选/池中选中沿用既有 accent 覆盖底（保留状态辨识，不重复叠加）；
+                # 普通预览卡在浅色下淡入安全微染底色，暗色保持主题卡底。
+                if self._is_selected:
+                    bg_color = QColor(self._anim_bg_color)
+                elif palette["preview_bg"] is not None:
+                    bg_color = _blend_card_colors(
+                        colors["bg"], palette["preview_bg"], preview_t
+                    )
+                else:
+                    bg_color = QColor(colors["bg"])
             elif self._is_selected:
-                # 选中态使用动画边框色（虚线在 setPen 处设置）
-                border_brush = QBrush(self._anim_border_color)
-            elif self._hovered and not self._disabled:
-                border_brush = QBrush(colors["border"])
+                bg_color = QColor(self._anim_bg_color)
             else:
-                border_brush = QBrush(self._anim_border_color)
+                bg_color = QColor(colors["bg"])
 
             # 使用内缩绘制方式，确保边框不被裁切（参考 file_horizontal_card._paint_card_surface）
             # drawRect 从 (0,0) 开始绘制，边框宽度的一半会超出控件边界被裁切
@@ -1508,15 +1659,39 @@ class StyledInfoCard(QWidget):
                 -border_width / 2.0,
             )
 
-            # 同时设置画笔和画刷，一次调用绘制背景和边框
-            border_pen = QPen(border_brush, border_width)
-            if (
-                self._is_selected
-                and not self._is_previewing
-                and not self._is_rename_mode
-            ):
-                # 框选选中态：虚线边框（与预览流光、正常态实线区分）
-                border_pen.setStyle(Qt.DashLine)
+            # 基础圆角填充；预览流光稍后统一在内容层之上用共享 renderer 绘制。
+            if self._is_rename_mode:
+                border_pen = QPen(self._style_colors["selected_border"], 1.5)
+            elif preview_visual:
+                # 预览态：底层描边随流光淡入消退；选中态虚线在淡入期平滑让位，
+                # 预览满强度时不与流光叠成双重边框。
+                legacy_border = None
+                if self._is_selected and preview_t < 0.998:
+                    legacy_border = (QColor(self._anim_border_color), Qt.DashLine)
+                elif not self._is_selected and preview_t < 0.998:
+                    legacy_border = (
+                        QColor(
+                            colors["border"]
+                            if self._hovered and not self._disabled
+                            else self._anim_border_color
+                        ),
+                        Qt.SolidLine,
+                    )
+                if legacy_border is not None:
+                    edge_color, edge_style = legacy_border
+                    edge_color.setAlpha(int(round(edge_color.alpha() * (1.0 - preview_t))))
+                    border_pen = QPen(edge_color, border_width, edge_style)
+                else:
+                    border_pen = QPen(Qt.NoPen)
+            elif self._is_selected:
+                border_pen = QPen(self._anim_border_color, border_width, Qt.DashLine)
+            else:
+                edge_color = (
+                    colors["border"]
+                    if self._hovered and not self._disabled
+                    else self._anim_border_color
+                )
+                border_pen = QPen(edge_color, border_width)
             painter.setPen(border_pen)
             painter.setBrush(bg_color)
             painter.drawRoundedRect(draw_rect, radius, radius)
@@ -1651,6 +1826,17 @@ class StyledInfoCard(QWidget):
             text_rect = QRectF(text_x, text_y, text_w, text_h)
             self._draw_text(painter, text_rect, config, colors)
 
+            # 共享预览层：先表面扫光（静默期跳过）再 80~85% 长尾锥形描边；
+            # 全部为 QPainter 矢量/渐变，无模糊/阴影特效，不参与几何或布局。
+            if preview_visual:
+                self._preview_effect.paint(
+                    painter,
+                    QRectF(0.0, 0.0, w, h),
+                    radius,
+                    preview_t,
+                    gradient_factory=self._make_preview_gradient,
+                )
+
             # Grayscale filter for disabled
             if self._disabled:
                 painter.setOpacity(0.5)
@@ -1731,39 +1917,12 @@ class StyledInfoCard(QWidget):
             return
         size = config["title_size"]
         weight = config["title_weight"]
-        painter.setFont(_get_font("Microsoft YaHei UI", size, weight))
         if self._disabled:
             painter.setPen(tm.alpha_of(tm.mid, 60))
         else:
             painter.setPen(colors["title"])
-        max_w = int(rect.width())
-        is_single, line_height, first_line, second_line = _get_tile_title_layout(
-            self._title, max_w, size, weight
+        # 字体、断行、省略与单双行坐标全部复用 card_core；池卡固定居中，
+        # 文件选择器列表卡则按列表形态左对齐。
+        paint_two_line_title(
+            painter, rect, self._title, size, weight, Qt.AlignHCenter
         )
-        spacing = 2  # 行间距
-        two_line_h = line_height * 2 + spacing
-
-        # 文本块（单行/双行）整体在 rect 内垂直居中
-        block_h = line_height if is_single else two_line_h
-        block_y = rect.y() + max(0, int((rect.height() - block_h) / 2))
-
-        if is_single:
-            painter.drawText(
-                QRectF(rect.x(), block_y, max_w, line_height),
-                Qt.AlignHCenter | Qt.AlignVCenter,
-                first_line,
-            )
-            return
-
-        painter.drawText(
-            QRectF(rect.x(), block_y, max_w, line_height),
-            Qt.AlignHCenter | Qt.AlignTop,
-            first_line,
-        )
-
-        if second_line:
-            painter.drawText(
-                QRectF(rect.x(), block_y + line_height + spacing, max_w, line_height),
-                Qt.AlignHCenter | Qt.AlignTop,
-                second_line,
-            )

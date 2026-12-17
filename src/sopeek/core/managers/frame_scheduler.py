@@ -586,7 +586,7 @@ class FrameScheduler(QObject):
                 self._timer.setInterval(ms)
         if force:
             return
-        info(
+        debug(
             "FrameScheduler: cadence "
             f"{effective:.1f}Hz (panel {self._panel_hz:.1f}Hz, "
             f"idle={self._idle}, penalty={self._penalty})"

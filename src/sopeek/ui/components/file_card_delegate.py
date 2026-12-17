@@ -7,7 +7,7 @@ FileCardDelegate — 文件卡片委托，视觉风格精确匹配 StyledInfoCar
 - card (grid): 宽>高，icon 在上，文字在下
 - list (horizontal): 高<宽，icon 在左，文字在右
 
-所有颜色从 tm 获取，零硬编码。
+常规状态颜色从 tm 获取；预览态光效使用独立的安全色板（只继承强调色色相）。
 """
 
 import math
@@ -18,12 +18,15 @@ from typing import Any, Dict, Optional
 from sopeek.utils.app_logger import debug
 
 from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
     QModelIndex,
     QPointF,
     QRect,
     QRectF,
     QSize,
     Qt,
+    QVariantAnimation,
 )
 from PySide6.QtGui import (
     QBrush,
@@ -31,7 +34,9 @@ from PySide6.QtGui import (
     QConicalGradient,
     QFont,
     QFontMetrics,
+    QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
 )
@@ -59,10 +64,37 @@ from components.file_list_model import (
     DriveUsageRole,
 )
 from sopeek.ui.components.styled_progress_circle import StyledProgressCircle
+from components.file_card_core import (
+    MEDIA_ICON_SCALE,
+    PREVIEW_EDGE_FADE_MS,
+    PREVIEW_EDGE_PERIOD_S,
+    PREVIEW_EDGE_WIDTH,
+    PREVIEW_FPS,
+    PREVIEW_ISOLATION_RING_ALPHA_DARK,
+    PREVIEW_ISOLATION_RING_ALPHA_LIGHT,
+    PREVIEW_ISOLATION_RING_WIDTH_DARK,
+    PREVIEW_ISOLATION_RING_WIDTH_LIGHT,
+    PREVIEW_SHEEN_ALPHA_PEAK_DARK,
+    PREVIEW_SHEEN_ALPHA_PEAK_LIGHT,
+    PREVIEW_SHEEN_ANGLE_DEG,
+    PREVIEW_SHEEN_BAND_RATIO,
+    PREVIEW_SHEEN_EASING,
+    PREVIEW_SHEEN_PERIOD_S,
+    PREVIEW_SHEEN_SWEEP_S,
+    PreviewEffectRenderer,
+    build_preview_palette,
+    clear_card_text_caches,
+    get_card_font,
+    get_card_font_metrics,
+    layout_card_title,
+    make_preview_gradient,
+    make_preview_sheen,
+    paint_two_line_title,
+)
 
 # 图标相对 media 区域的放大系数：>1 时图标超出 media 区域边界绘制，视觉更大。
-# 当前试探值 1.10 = 放大 10%，后续可按需调整（与 StyledInfoCard 保持一致）。
-_MEDIA_ICON_SCALE: float = 1.10
+# 现与 StyledInfoCard 共用 components.file_card_core 中的单一参数。
+_MEDIA_ICON_SCALE: float = MEDIA_ICON_SCALE
 
 # hover 图标缩放动画总开关已于 2026-10 审查后移除（此前的实现为 hover 时按行
 # 驱动 media_scale 进度、每帧重绘）：相关动画对象、Property 与绘制参数一并删除，
@@ -83,6 +115,30 @@ _HOVER_ANIM_DURATION_MS: int = 120   # hover 覆盖层过渡时长（比状态�
 _HOVER_FPS: float = 60.0
 #: 预览态渐变边框旋转的目标帧率（视觉上是缓慢旋转，60Hz 足够）。
 _DECOR_FPS: float = 60.0
+#: hover 覆盖层动画中间帧的行缓存进度量化级数（1/64 步长，覆盖层最大 alpha
+#: 仅约 0.247，量化误差不可见）。
+_HOVER_CACHE_STEPS: int = 64
+#: `_paint_row_cached` 行缓存键中 hover 覆盖层进度的下标（供中间帧清理使用）。
+_ROW_KEY_HOVER_PROGRESS_INDEX: int = 17
+
+# ── 预览态动效参数：唯一来源是 components.file_card_core，此处保留旧导入名兼容 ──
+# 选择器委托与储存池 StyledInfoCard 共用同一组旋转周期、淡变时长、双环描边
+# 宽度/隔离环颜色、扫光周期/时长/角度/带宽/峰值以及 InOutSine 缓动，避免漂移。
+_PREVIEW_EDGE_PERIOD_S: float = PREVIEW_EDGE_PERIOD_S
+_PREVIEW_EDGE_FADE_MS: int = PREVIEW_EDGE_FADE_MS
+_PREVIEW_EDGE_WIDTH: float = PREVIEW_EDGE_WIDTH
+_PREVIEW_ISOLATION_RING_WIDTH_LIGHT: float = PREVIEW_ISOLATION_RING_WIDTH_LIGHT
+_PREVIEW_ISOLATION_RING_WIDTH_DARK: float = PREVIEW_ISOLATION_RING_WIDTH_DARK
+_PREVIEW_ISOLATION_RING_ALPHA_LIGHT: int = PREVIEW_ISOLATION_RING_ALPHA_LIGHT
+_PREVIEW_ISOLATION_RING_ALPHA_DARK: int = PREVIEW_ISOLATION_RING_ALPHA_DARK
+_PREVIEW_SHEEN_PERIOD_S: float = PREVIEW_SHEEN_PERIOD_S
+_PREVIEW_SHEEN_SWEEP_S: float = PREVIEW_SHEEN_SWEEP_S
+_PREVIEW_SHEEN_ANGLE_DEG: float = PREVIEW_SHEEN_ANGLE_DEG
+_PREVIEW_SHEEN_BAND_RATIO: float = PREVIEW_SHEEN_BAND_RATIO
+_PREVIEW_SHEEN_ALPHA_PEAK_DARK: int = PREVIEW_SHEEN_ALPHA_PEAK_DARK
+_PREVIEW_SHEEN_ALPHA_PEAK_LIGHT: int = PREVIEW_SHEEN_ALPHA_PEAK_LIGHT
+_PREVIEW_FPS: float = PREVIEW_FPS
+_PREVIEW_SHEEN_EASING: QEasingCurve = PREVIEW_SHEEN_EASING
 
 
 class _VisualState:
@@ -222,11 +278,15 @@ def _get_file_type_display(suffix: str, is_dir: bool = False) -> str:
 _ROW_PIXMAP_LIMIT = 512
 
 _COLORS_CACHE: Dict[bool, Dict[str, Any]] = {}
+# 预览色板只在初始化/主题或强调色变更时构建；绘制热路径只读，不调用 fromHslF。
+_PREVIEW_PALETTE_CACHE: Dict[bool, Dict[str, Any]] = {}
 
 
 def _clear_colors_cache(*_args) -> None:
-    """主题/配色变化时清空配色缓存（兜底覆盖同主题重设、强调色单独变化）。"""
+    """主题/配色信号到达时清空并重算安全预览色板（每轮变化仅构建一次）。"""
     _COLORS_CACHE.clear()
+    _PREVIEW_PALETTE_CACHE.clear()
+    _refresh_preview_palette()
 
 
 tm.theme_changed.connect(_clear_colors_cache)
@@ -240,15 +300,8 @@ _SCALED_CONFIG_CACHE: Dict[tuple, Dict[str, Any]] = {}
 _CARD_SIZE_CACHE: Dict[tuple, tuple] = {}
 _LIST_SIZE_CACHE: Dict[tuple, tuple] = {}
 
-# QFont / QFontMetrics 缓存：(point_size, weight) → 对象（绘制热路径复用）
-_FONT_CACHE: Dict[tuple, "QFont"] = {}
-_FONT_METRICS_CACHE: Dict[tuple, "QFontMetrics"] = {}
-
-# 文本布局缓存：(name, max_w, title_size, title_weight) → (单行?, 行高, 首行, 次行)。
-# 键完整覆盖断行结果的全部输入（字体族固定为 "Microsoft YaHei UI"），同键结果
-# 恒定；LRU 上限 512 防大目录滚动后无界常驻。
-_TEXT_LAYOUT_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
-_TEXT_LAYOUT_CACHE_CAP: int = 512
+# QFont / QFontMetrics / 文本断行缓存由 components.file_card_core 统一持有，
+# 与储存池 StyledInfoCard 共用同一算法与有界 LRU。
 
 # sizeHint 行级缓存上限：只保留最近绘制的行，避免万级目录下无界常驻。
 _SIZE_HINT_CACHE_CAP: int = 256
@@ -257,7 +310,7 @@ _POOL_ROW_CACHE_CAP: int = 1024
 
 
 def _get_title_font(config: Dict[str, Any]) -> "QFont":
-    """获取标题字体（按 (point_size, weight) 缓存，绘制热路径复用）。
+    """获取标题字体（委托共享的 (family, point_size, weight) LRU 缓存）。
 
     Args:
         config: 当前卡片/列表配置（含 title_size / title_weight）。
@@ -265,12 +318,9 @@ def _get_title_font(config: Dict[str, Any]) -> "QFont":
     Returns:
         缓存的标题 QFont（调用方不得修改其属性）。
     """
-    font_key = (config["title_size"], config["title_weight"])
-    font = _FONT_CACHE.get(font_key)
-    if font is None:
-        font = QFont("Microsoft YaHei UI", config["title_size"], config["title_weight"])
-        _FONT_CACHE[font_key] = font
-    return font
+    return get_card_font(
+        "Microsoft YaHei UI", config["title_size"], config["title_weight"]
+    )
 
 
 def _get_title_metrics(config: Dict[str, Any]) -> "QFontMetrics":
@@ -282,12 +332,9 @@ def _get_title_metrics(config: Dict[str, Any]) -> "QFontMetrics":
     Returns:
         缓存的标题 QFontMetrics。
     """
-    font_key = (config["title_size"], config["title_weight"])
-    fm = _FONT_METRICS_CACHE.get(font_key)
-    if fm is None:
-        fm = QFontMetrics(_get_title_font(config))
-        _FONT_METRICS_CACHE[font_key] = fm
-    return fm
+    return get_card_font_metrics(
+        "Microsoft YaHei UI", config["title_size"], config["title_weight"]
+    )
 
 
 def _get_text_layout(name: str, max_w: int, config: Dict[str, Any]) -> tuple:
@@ -304,39 +351,18 @@ def _get_text_layout(name: str, max_w: int, config: Dict[str, Any]) -> tuple:
     Returns:
         ``(单行?, 行高, 首行文本, 次行文本)``；次行为空串表示无第二行。
     """
-    font_key = (config["title_size"], config["title_weight"])
-    key = (name, int(max_w), font_key[0], font_key[1])
-    cached = _TEXT_LAYOUT_CACHE.get(key)
-    if cached is not None:
-        _TEXT_LAYOUT_CACHE.move_to_end(key)
-        return cached
-    fm = _get_title_metrics(config)
-    line_height = fm.height()
-    if fm.horizontalAdvance(name) <= max_w:
-        result = (True, line_height, name, "")
-    else:
-        lo, hi = 0, len(name)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if fm.horizontalAdvance(name[:mid]) <= max_w:
-                lo = mid
-            else:
-                hi = mid - 1
-        first_line = name[:lo]
-        remaining = name[len(first_line):].strip()
-        second_line = (
-            fm.elidedText(remaining, Qt.ElideRight, max_w) if remaining else ""
-        )
-        result = (False, line_height, first_line, second_line)
-    _TEXT_LAYOUT_CACHE[key] = result
-    if len(_TEXT_LAYOUT_CACHE) > _TEXT_LAYOUT_CACHE_CAP:
-        _TEXT_LAYOUT_CACHE.popitem(last=False)
-    return result
+    return layout_card_title(
+        name,
+        int(max_w),
+        config["title_size"],
+        config["title_weight"],
+        "Microsoft YaHei UI",
+    )
 
 
 def clear_text_layout_cache() -> None:
     """清空文本布局缓存（单测隔离/字体环境变化兜底）。"""
-    _TEXT_LAYOUT_CACHE.clear()
+    clear_card_text_caches()
 
 
 # ── 图标缩放阶梯缓存（A3：消除 _draw_icon_pixmap 每帧 SmoothTransformation 重缩放）──
@@ -493,6 +519,33 @@ def _get_colors() -> Dict[str, Any]:
     return cached
 
 
+def _get_preview_palette() -> Dict[str, Any]:
+    """读取当前明暗模式的已缓存安全预览色板（不在此处计算颜色）。
+
+    Returns:
+        ``build_preview_palette`` 生成的色板字典；调用方不得原地修改其中的
+        QColor（``edge_stops`` / ``sheen_stops`` 中的颜色由绘制函数先拷贝）。
+    """
+    dark = bool(tm.is_dark_theme())
+    palette = _PREVIEW_PALETTE_CACHE.get(dark)
+    if palette is None:
+        # 正常路径由组件 __init__ 或主题/强调色信号预先填充；仅无信号环境下
+        # （直接调用静态绘制函数的测试）会走到这里，同样只构建一次并缓存。
+        _refresh_preview_palette()
+        palette = _PREVIEW_PALETTE_CACHE[dark]
+    return palette
+
+
+# ``build_preview_palette`` 由 components.file_card_core 提供并在上方导入；
+# 保留为 delegate 模块属性，现有测试/诊断的 monkeypatch 与导入保持兼容。
+
+
+def _refresh_preview_palette() -> None:
+    """按当前主题重新构建并缓存安全预览色板（只由初始化/主题信号路径调用）。"""
+    dark = bool(tm.is_dark_theme())
+    _PREVIEW_PALETTE_CACHE[dark] = build_preview_palette(QColor(tm.accent), dark)
+
+
 CARD_CONFIG: Dict[str, Any] = {
     "padding": 8,
     "gap": 6,
@@ -579,6 +632,9 @@ class FileCardDelegate(QStyledItemDelegate):
 
     def __init__(self, parent: Optional[object] = None) -> None:
         super().__init__(parent)
+        # 预览色板在组件初始化时备好；后续仅由主题/强调色信号刷新，帧内只读缓存。
+        if not _PREVIEW_PALETTE_CACHE:
+            _refresh_preview_palette()
         self._layout_mode: str = "card"
         self._card_scale: float = 1.0
         self._pool_file_set: set[str] = set()  # 已存在于文件池中的文件路径集合
@@ -595,11 +651,28 @@ class FileCardDelegate(QStyledItemDelegate):
 
         self._view: Optional[object] = None  # 关联视图（局部失效重绘用）
 
-        # 预览态渐变边框旋转动画：焦点绕卡片中心旋转（逐帧，角度按墙钟推进）
-        self._preview_angle: float = 0.0          # 渐变焦点当前角度（度）
-        self._preview_painted: bool = False        # 最近一帧是否有预览态卡片被绘制
-        self._preview_anim_active: bool = False
-        self._preview_anim_started: float = 0.0
+        # 预览态动效：锥形流光旋转 + 表面定期扫光共享同一墙钟与帧回调。
+        # 相位与几何路径由共享渲染器持有，本委托保留旧属性名作为代理，
+        # 供现有诊断/测试读取；不参与生命周期的部分仍由逐行淡变表管理。
+        self._preview_effect = PreviewEffectRenderer(_get_preview_palette)
+        # 主题/配色信号到达时重建双环缓存；路径按当前卡片几何预计算，
+        # 不等到 paint 热路径才创建 QPainterPath。
+        for signal_name in ("theme_changed", "colors_updated"):
+            signal = getattr(tm, signal_name, None)
+            if signal is not None:
+                try:
+                    signal.connect(self._on_preview_colors_changed)
+                except (AttributeError, RuntimeError, TypeError):
+                    pass
+        self._preview_anim_active: bool = False   # 预览动效逻辑开关（可见才为 True）
+        self._preview_clock_origin: float = 0.0   # 当前墙钟基准 = perf_counter - elapsed
+        self._preview_elapsed_s: float = 0.0      # 暂停时保留的已播放时长（秒）
+        # 每行流光亮灭（进入 0→1 / 退出 1→0），由 QVariantAnimation 驱动。
+        self._preview_opacity: Dict[int, float] = {}
+        self._preview_fades: Dict[int, QVariantAnimation] = {}
+        self._preview_fade_targets: Dict[int, float] = {}
+        # 已安装可见性事件过滤器的对象：视图、viewport、顶层窗口。
+        self._view_watch: list = []
 
         # 卡片状态过渡动画（默认 ↔ 池中 ↔ 预览中：背景/边框颜色插值 + 交叉淡化）
         self._last_state: Dict[int, int] = {}       # row → 最近一次绘制时的状态位
@@ -620,13 +693,164 @@ class FileCardDelegate(QStyledItemDelegate):
         self._state_anim_active: bool = False
         self._state_anim_last: float = 0.0
 
+    # ── 预览渲染状态代理（兼容既有属性名；真实状态在共享渲染器内）──────
+    @property
+    def _preview_angle(self) -> float:
+        return self._preview_effect.angle
+
+    @_preview_angle.setter
+    def _preview_angle(self, value: float) -> None:
+        self._preview_effect.angle = float(value)
+
+    @property
+    def _preview_sheen_active(self) -> bool:
+        return self._preview_effect.sheen_active
+
+    @_preview_sheen_active.setter
+    def _preview_sheen_active(self, value: bool) -> None:
+        self._preview_effect.sheen_active = bool(value)
+
+    @property
+    def _preview_sheen_progress(self) -> float:
+        return self._preview_effect.sheen_progress
+
+    @_preview_sheen_progress.setter
+    def _preview_sheen_progress(self, value: float) -> None:
+        self._preview_effect.sheen_progress = float(value)
+
+    @property
+    def _preview_path_key(self) -> Optional[tuple]:
+        return self._preview_effect._path_key
+
+    @_preview_path_key.setter
+    def _preview_path_key(self, value: Optional[tuple]) -> None:
+        self._preview_effect._path_key = value
+
+    @property
+    def _preview_clip_path(self) -> Optional[QPainterPath]:
+        return self._preview_effect.clip_path
+
+    @_preview_clip_path.setter
+    def _preview_clip_path(self, value: Optional[QPainterPath]) -> None:
+        self._preview_effect.clip_path = value
+
+    @property
+    def _preview_edge_path(self) -> Optional[QPainterPath]:
+        return self._preview_effect.outer_ring_path
+
+    @_preview_edge_path.setter
+    def _preview_edge_path(self, value: Optional[QPainterPath]) -> None:
+        self._preview_effect.outer_ring_path = value
+
+    @property
+    def _preview_isolation_ring_path(self) -> Optional[QPainterPath]:
+        return self._preview_effect.isolation_ring_path
+
+    @_preview_isolation_ring_path.setter
+    def _preview_isolation_ring_path(self, value: Optional[QPainterPath]) -> None:
+        self._preview_effect.isolation_ring_path = value
+
     def set_view(self, view) -> None:
-        """设置关联视图：局部失效重绘（_invalidate_rows）经由其 viewport。
+        """设置关联视图，并挂接 Show/Hide/最小化事件以启停预览动效。
+
+        生命周期约束：仅当预览卡片可见时运行；视图隐藏、所在页面切换、
+        顶层窗口最小化时立即停表并停止淡入淡出动画，重新可见后恢复。
+        这里安装的是事件过滤器而非轮询定时器，隐藏时零唤醒。
 
         Args:
             view: 使用本 delegate 的 QListView 实例。
         """
+        if self._view is view and self._view_watch:
+            return
+        for watched in self._view_watch:
+            try:
+                watched.removeEventFilter(self)
+            except (RuntimeError, TypeError):
+                pass
+        self._view_watch = []
+        if self._view is not None and self._view is not view:
+            self._suspend_preview_anim()
         self._view = view
+        if view is None:
+            return
+        viewport = None
+        top_window = None
+        try:
+            viewport = view.viewport()
+            top_window = view.window()
+        except (RuntimeError, AttributeError):
+            pass
+        for watched in (view, viewport, top_window):
+            if watched is None or any(watched is item for item in self._view_watch):
+                continue
+            watched.installEventFilter(self)
+            self._view_watch.append(watched)
+        # 绑定即按当前卡片配置预热；之后 view/viewport 的每次 resize 与
+        # 主题/强调色信号只重建缓存路径，paint 热路径不构造 QPainterPath。
+        self._precache_preview_paths()
+
+    def eventFilter(self, watched, event) -> bool:
+        """监听视图尺寸与可见性变化：预计算路径、启停预览动效。
+
+        不拦截事件（始终返回 False），只做动效生命周期同步。
+        """
+        event_type = event.type()
+        if event_type == QEvent.Resize and self._view is not None:
+            try:
+                is_view = watched is self._view
+                is_viewport = watched is self._view.viewport()
+            except (RuntimeError, AttributeError):
+                is_view = is_viewport = False
+            if is_view or is_viewport:
+                self._precache_preview_paths()
+        if event_type in (
+            QEvent.Show,
+            QEvent.Hide,
+            QEvent.ShowToParent,
+            QEvent.HideToParent,
+            QEvent.WindowStateChange,
+            QEvent.Close,
+        ):
+            self._sync_preview_runtime()
+        # 不要转发给 QStyledItemDelegate.eventFilter：它把 FocusOut / Enter
+        # 当作“代理编辑器失焦”，会以 view/viewport/top_window 充当 editor 发出
+        # commitData/closeEditor，触发 Qt 警告
+        # "QAbstractItemView::commitData called with an editor that does not
+        # belong to this view"。本 delegate 仅挂在 NoEditTriggers 且条目不可编辑
+        # 的视图上，从不创建编辑器，因此始终返回 False。
+        return False
+
+    def _on_preview_colors_changed(self, *_args) -> None:
+        """主题/强调色变化：按当前几何重建双环与裁剪路径缓存。"""
+        self._precache_preview_paths()
+
+    def _precache_preview_paths(self) -> None:
+        """在视图尺寸变化/主题切换时预先缓存卡片圆角、外环与隔离环路径。
+
+        委托不是 QWidget，由关联 QListView 的 resizeEvent（事件过滤器）
+        与主题信号驱动；paint 只复用缓存。无法确定几何时静默跳过。
+        """
+        if self._layout_mode == "card":
+            config = self._get_scaled_config(CARD_CONFIG)
+            width, height = self._calc_card_size(CARD_CONFIG, self._card_scale)
+        else:
+            config = self._get_scaled_config(LIST_CONFIG)
+            width, height = self._calc_list_size(LIST_CONFIG, self._card_scale)
+        # 模型可覆盖单个卡片宽度（CardWidthRole）；以首行有效宽度为准，
+        # 与 _resolve_card_rect 的宽度计算一致。
+        view = self._view
+        if view is not None:
+            try:
+                model = view.model()
+                if model is not None and model.rowCount() > 0:
+                    card_width = model.data(model.index(0, 0), CardWidthRole)
+                    if card_width is not None and int(card_width) > 0:
+                        width = int(card_width)
+            except (RuntimeError, AttributeError, TypeError, ValueError):
+                pass
+        self._ensure_preview_paths(
+            float(width), float(height), float(config["radius"])
+        )
 
     def _invalidate_rows(self, rows) -> None:
         """按行矩形局部失效 viewport（A4 局部重绘纪律）。
@@ -666,49 +890,280 @@ class FileCardDelegate(QStyledItemDelegate):
         except Exception as exc:
             debug(f"卡片视口局部重绘失败：{exc}")
 
-    # ── 预览态渐变边框旋转（跟随显示帧率）──────────────────────────────────
+    # ── 预览态动效生命周期（共享帧时钟 + 可见性门控）────────────────────────
+
+    def _preview_can_animate(self) -> bool:
+        """预览动效是否允许运行：卡片所属视图、viewport、顶层窗口均可见且未最小化。"""
+        view = self._view
+        if view is None:
+            return False
+        try:
+            if not view.isVisible():
+                return False
+            viewport = view.viewport()
+            if viewport is not None and not viewport.isVisible():
+                return False
+            top_window = view.window()
+            if top_window is not None:
+                if not top_window.isVisible():
+                    return False
+                state = getattr(top_window, "windowState", None)
+                if state is not None and bool(state() & Qt.WindowMinimized):
+                    return False
+            return True
+        except (RuntimeError, AttributeError):
+            return False
+
+    def _is_row_visible(self, row: int) -> bool:
+        """该行当前是否位于视口可见区域内（滚动出视口即不参与动画重绘）。"""
+        view = self._view
+        if view is None:
+            return False
+        try:
+            viewport = view.viewport()
+            model = view.model()
+            if viewport is None or model is None:
+                return False
+            index = model.index(row, 0)
+            if not index.isValid():
+                return False
+            rect = view.visualRect(index)
+            return rect.isValid() and not rect.isEmpty() and rect.intersects(viewport.rect())
+        except (RuntimeError, AttributeError):
+            return False
 
     def _start_preview_anim(self) -> None:
-        """启动预览态渐变旋转（每显示帧一次，角度按墙钟推进）。"""
+        """启动预览动效时钟（仅可见时）；流光与扫光共用 ``_advance_state_transitions``。"""
         if self._preview_anim_active:
             return
+        if not self._preview_can_animate():
+            return
         self._preview_anim_active = True
-        if self._preview_anim_started <= 0.0:
-            self._preview_anim_started = time.perf_counter()
-        frame_scheduler().subscribe(
-            f"delegate.preview:{id(self)}",
-            self._advance_preview_gradient,
-            hz=_DECOR_FPS,
-            priority=4,
-            owner=self,
-        )
+        self._preview_clock_origin = time.perf_counter() - self._preview_elapsed_s
+        # 与 hover/状态过渡共用同一个帧订阅，单帧只做一次 viewport 局部失效。
+        self._start_state_anim()
 
-    def _stop_preview_anim(self) -> None:
-        """停止预览态渐变旋转（不再重绘）。"""
-        if not self._preview_anim_active:
-            return
-        self._preview_anim_active = False
-        frame_scheduler().unsubscribe(f"delegate.preview:{id(self)}")
+    def _stop_preview_anim(self, reset: bool = False) -> None:
+        """停止预览动效时钟；reset=True 时同时归零旋转/扫光相位（下次进入从头播放）。
 
-    def _advance_preview_gradient(self) -> None:
-        """推进预览态边框渐变焦点旋转（循环动画）。
-
-        仅当最近一帧有预览态卡片被绘制时保持运行；预览消失后自动停止，
-        避免持续重绘消耗。角度由墙钟时间换算（旧实现 16 ms 走 1°），
-        因此在任意刷新率下转速一致。
+        仅取消预览逻辑开关；若仍有 hover 或背景过渡，共享帧订阅交由它们继续持有。
         """
-        if not self._preview_painted:
-            self._stop_preview_anim()
+        if self._preview_anim_active:
+            self._preview_elapsed_s = max(
+                0.0, time.perf_counter() - self._preview_clock_origin
+            )
+        self._preview_anim_active = False
+        if reset:
+            self._preview_elapsed_s = 0.0
+            self._preview_angle = 0.0
+            self._preview_sheen_active = False
+            self._preview_sheen_progress = 0.0
+        if not self._transitions and not self._hover_targets:
+            self._stop_state_anim()
+
+    def _suspend_preview_anim(self) -> None:
+        """隐藏/最小化时立即停止预览时钟与所有透明度动画，不再派发任何重绘。"""
+        if (
+            not self._preview_anim_active
+            and not self._preview_fades
+            and not self._preview_opacity
+        ):
             return
-        self._preview_painted = False
-        elapsed = time.perf_counter() - self._preview_anim_started
-        self._preview_angle = (elapsed * 62.5) % 360.0
-        # A4 局部重绘：渐变焦点只影响预览态卡片行，按行矩形失效。
+        for anim in list(self._preview_fades.values()):
+            try:
+                anim.stop()
+                anim.deleteLater()
+            except RuntimeError:
+                pass
+        self._preview_fades.clear()
+        self._preview_fade_targets.clear()
+        preview_rows = {
+            row for row, mask in self._last_state.items()
+            if mask & _STATE_PREVIEWING
+        }
+        for row in list(self._preview_opacity):
+            if row not in preview_rows:
+                self._preview_opacity.pop(row, None)
+        # 仍在预览态的行在重新可见时直接满亮度显示，不补播隐藏期间的淡入。
+        for row in preview_rows:
+            self._preview_opacity[row] = 1.0
+        self._stop_preview_anim(reset=False)
+
+    def _resume_preview_anim(self) -> None:
+        """重新可见时恢复预览时钟（不重建布局，不触发整窗重绘）。"""
+        if not self._preview_can_animate():
+            return
         preview_rows = [
             row for row, mask in self._last_state.items()
             if mask & _STATE_PREVIEWING
         ]
-        self._invalidate_rows(preview_rows)
+        if not preview_rows:
+            return
+        changed = False
+        for row in preview_rows:
+            if row not in self._preview_opacity and row not in self._preview_fades:
+                self._preview_opacity[row] = 1.0
+                changed = True
+        if not self._preview_anim_active:
+            self._start_preview_anim()
+            changed = True
+        if changed:
+            self._invalidate_rows(
+                [row for row in preview_rows if self._is_row_visible(row)]
+            )
+
+    def _sync_preview_runtime(self) -> None:
+        """可见性事件入口：可见则续播，隐藏/最小化则立即停表。"""
+        if self._preview_can_animate():
+            self._resume_preview_anim()
+        else:
+            self._suspend_preview_anim()
+
+    def _reset_preview_row(self, row: int) -> None:
+        """行复用/切换文件时清理该行的预览亮度与进行中的淡变，避免串到新文件。"""
+        anim = self._preview_fades.pop(row, None)
+        if anim is not None:
+            try:
+                anim.stop()
+                anim.deleteLater()
+            except RuntimeError:
+                pass
+        self._preview_fade_targets.pop(row, None)
+        self._preview_opacity.pop(row, None)
+        if not self._preview_opacity and not self._preview_fades:
+            self._stop_preview_anim(reset=True)
+
+    def _animate_preview_opacity(self, row: int, target: float) -> None:
+        """用 QVariantAnimation + OutCubic 在 300ms 内淡入(0→1)/淡出(1→0)流光整体透明度。
+
+        值变化只写入标量；真正的行重绘由共享帧回调统一触发，避免动画定时器
+        与旋转时钟各发一次 paintEvent。
+        """
+        target = 1.0 if target >= 1.0 else 0.0
+        current = max(0.0, min(1.0, float(self._preview_opacity.get(row, 0.0))))
+        existing = self._preview_fades.get(row)
+        if existing is not None and self._preview_fade_targets.get(row) == target:
+            return
+        if existing is not None:
+            try:
+                existing.stop()
+                existing.deleteLater()
+            except RuntimeError:
+                pass
+        self._preview_fades.pop(row, None)
+        self._preview_fade_targets.pop(row, None)
+        if not self._preview_can_animate():
+            self._preview_opacity.pop(row, None) if target <= 0.0 else (
+                self._preview_opacity.__setitem__(row, 1.0)
+            )
+            return
+        if abs(current - target) < 1e-4:
+            if target <= 0.0:
+                self._preview_opacity.pop(row, None)
+            else:
+                self._preview_opacity[row] = 1.0
+            return
+        anim = QVariantAnimation(self)
+        anim.setStartValue(current)
+        anim.setEndValue(target)
+        # 淡入淡出时长 300ms（250~350ms 区间内）；OutCubic 先快后缓，收尾柔和。
+        anim.setDuration(_PREVIEW_EDGE_FADE_MS)
+        anim.setEasingCurve(QEasingCurve(QEasingCurve.OutCubic))
+        anim.valueChanged.connect(
+            lambda value, r=row: self._on_preview_fade_value(r, value)
+        )
+        anim.finished.connect(
+            lambda a=anim, r=row: self._on_preview_fade_finished(r, a)
+        )
+        self._preview_opacity[row] = current
+        self._preview_fade_targets[row] = target
+        self._preview_fades[row] = anim
+        anim.start()
+
+    def _on_preview_fade_value(self, row: int, value: object) -> None:
+        """QVariantAnimation 帧回调：仅更新标量透明度，不直接触发绘制。"""
+        if row not in self._preview_fades:
+            return
+        try:
+            self._preview_opacity[row] = max(0.0, min(1.0, float(value)))
+        except (TypeError, ValueError):
+            pass
+
+    def _on_preview_fade_finished(
+        self, row: int, anim: QVariantAnimation
+    ) -> None:
+        """淡变结束：收敛到端点透明度，重绘最终帧并按需停表。"""
+        if self._preview_fades.get(row) is not anim:
+            return
+        self._preview_fades.pop(row, None)
+        target = self._preview_fade_targets.pop(row, 0.0)
+        if target >= 1.0:
+            self._preview_opacity[row] = 1.0
+        else:
+            self._preview_opacity.pop(row, None)
+        try:
+            anim.deleteLater()
+        except RuntimeError:
+            pass
+        if self._preview_can_animate() and self._is_row_visible(row):
+            self._invalidate_rows([row])
+        if not self._preview_fades and not self._preview_opacity:
+            self._stop_preview_anim(reset=True)
+
+    def _sync_preview_glow(self, row: int, is_previewing: bool) -> None:
+        """在每次绘制前同步该行流光亮灭目标，并维护共享帧时钟。
+
+        Args:
+            row: 模型行号。
+            is_previewing: 该行当前是否处于预览态。
+        """
+        if is_previewing:
+            if row not in self._preview_opacity and row not in self._preview_fades:
+                current = 0.0
+                if not self._preview_can_animate():
+                    self._preview_opacity[row] = 1.0
+                else:
+                    self._preview_opacity[row] = current
+                    self._animate_preview_opacity(row, 1.0)
+            elif self._preview_fade_targets.get(row) == 0.0:
+                self._animate_preview_opacity(row, 1.0)
+            if self._preview_can_animate():
+                self._start_preview_anim()
+            return
+        if row in self._preview_opacity or row in self._preview_fades:
+            self._animate_preview_opacity(row, 0.0)
+            if row in self._preview_opacity and self._preview_can_animate():
+                self._start_preview_anim()
+
+    def _set_preview_motion(self, elapsed_s: float) -> None:
+        """按已播放墙钟秒数更新锥形渐变角度与扫光进度（两者同一时基）。
+
+        边缘流光 5s 匀速转一周；表面扫光 5.5s 一个周期，其中前 1.35s 用
+        InOutSine 缓动扫过，其余 4.15s 为静默期（不计算/不绘制扫光渐变）。
+        """
+        elapsed = max(0.0, float(elapsed_s))
+        self._preview_effect.set_motion(elapsed)
+
+    def _advance_preview_gradient(self) -> None:
+        """兼容旧调用名：推进一帧预览动效并局部失效可见行。
+
+        实际帧订阅已统一到 ``_advance_state_transitions``（同一时钟驱动
+        流光旋转、表面扫光与背景过渡）；此方法仅保留给直接调用方/诊断。
+        """
+        if not self._preview_anim_active:
+            return
+        if not self._preview_can_animate():
+            self._suspend_preview_anim()
+            return
+        elapsed = time.perf_counter() - self._preview_clock_origin
+        self._preview_elapsed_s = elapsed
+        self._set_preview_motion(elapsed)
+        rows = [
+            row for row in (set(self._preview_opacity) | set(self._preview_fades))
+            if self._is_row_visible(row)
+        ]
+        if rows:
+            self._invalidate_rows(rows)
 
     # ── 卡片状态过渡动画（默认 ↔ 池中 ↔ 预览中）─────────────────────────────
 
@@ -721,7 +1176,7 @@ class FileCardDelegate(QStyledItemDelegate):
         frame_scheduler().subscribe(
             f"delegate.state:{id(self)}",
             self._advance_state_transitions,
-            hz=_HOVER_FPS,
+            hz=max(_HOVER_FPS, _PREVIEW_FPS),
             priority=4,
             owner=self,
         )
@@ -734,13 +1189,34 @@ class FileCardDelegate(QStyledItemDelegate):
         frame_scheduler().unsubscribe(f"delegate.state:{id(self)}")
 
     def _advance_state_transitions(self) -> None:
-        """推进所有进行中的卡片状态过渡与 hover 覆盖层过渡；无动画时停止订阅。"""
+        """单帧时钟：同一次回调推进预览流光/扫光、状态过渡与 hover 覆盖层。
+
+        预览动效仅在可见时推进；所有重绘按行矩形合并为一次局部失效。
+        """
         now = time.perf_counter()
         dt_ms = max(0.0, (now - self._state_anim_last) * 1000.0)
         self._state_anim_last = now
         # A4 局部重绘：本帧变化的行（含刚收敛的行）按行矩形失效。
         dirty_rows: set = set()
         settled: list = []
+        # 预览态：边缘流光旋转 + 表面扫光（两者共用 `_preview_elapsed` 时基）。
+        if self._preview_anim_active:
+            if not self._preview_can_animate():
+                self._suspend_preview_anim()
+            else:
+                visible_preview_rows = {
+                    row
+                    for row in set(self._preview_opacity) | set(self._preview_fades)
+                    if self._is_row_visible(row)
+                }
+                if visible_preview_rows:
+                    elapsed = max(0.0, now - self._preview_clock_origin)
+                    self._preview_elapsed_s = elapsed
+                    self._set_preview_motion(elapsed)
+                    dirty_rows.update(visible_preview_rows)
+                else:
+                    # 所有预览行都滚出视口：暂停时钟，等某行重新绘制时再续播。
+                    self._stop_preview_anim(reset=False)
         # 推进卡片状态过渡（默认 ↔ 池中 ↔ 预览中）
         if self._transitions and dt_ms > 0.0:
             step = dt_ms / float(_STATE_ANIM_DURATION_MS)
@@ -768,15 +1244,23 @@ class FileCardDelegate(QStyledItemDelegate):
                     settled.append(row)
                     if cur <= 0.0:
                         self._hover_overlay_progress.pop(row, None)
+                    # 动画收敛：中间帧缓存不再有用，只保留 0.0/1.0 端点帧。
+                    self._drop_hover_pixmaps(row)
 
-        if not self._transitions and not self._hover_targets:
+        if not self._transitions and not self._hover_targets and not self._preview_anim_active:
             self._stop_state_anim()
-            # 收敛帧仍需重绘最终态行（不能直接 return 不画）。
-            self._invalidate_rows(dirty_rows | set(settled))
+            # 收敛帧仍需重绘最终态行（不能直接 return 不画）；本帧没有任何
+            # 脏行时（例如预览行全部滚出视口后停表）不触发整视口重绘。
+            final_rows = dirty_rows | set(settled)
+            if final_rows:
+                self._invalidate_rows(final_rows)
             return
-        self._invalidate_rows(
+        frame_rows = (
             dirty_rows | set(settled) | set(self._transitions) | set(self._hover_targets)
         )
+        if frame_rows:
+            # 整帧只提交一次局部失效（流光、扫光、过渡、hover 均合并到此）。
+            self._invalidate_rows(frame_rows)
 
     def _sync_hover_overlay(self, index: QModelIndex, is_hovered: bool) -> None:
         """检测 hover 状态变化，驱动覆盖层透明度过渡（淡入/淡出）。
@@ -789,12 +1273,14 @@ class FileCardDelegate(QStyledItemDelegate):
         current = self._hover_overlay_progress.get(row, 0.0)
         if is_hovered:
             if current >= 1.0:
-                self._hover_targets.pop(row, None)
+                if self._hover_targets.pop(row, None) is not None:
+                    self._drop_hover_pixmaps(row)
                 return
             self._hover_targets[row] = True
         else:
             if current <= 0.0:
-                self._hover_targets.pop(row, None)
+                if self._hover_targets.pop(row, None) is not None:
+                    self._drop_hover_pixmaps(row)
                 return
             self._hover_targets[row] = False
         if not self._state_anim_active:
@@ -838,6 +1324,8 @@ class FileCardDelegate(QStyledItemDelegate):
             self._transitions.pop(row, None)
             self._hover_overlay_progress.pop(row, None)
             self._hover_targets.pop(row, None)
+            self._drop_hover_pixmaps(row)
+            self._reset_preview_row(row)
             return
 
         last = self._last_state.get(row)
@@ -862,7 +1350,8 @@ class FileCardDelegate(QStyledItemDelegate):
         """根据状态位解析卡片的静态视觉参数。
 
         优先级：预览流光边框 > 框选虚线边框 > 池中实线边框 > 默认边框；
-        填充优先级：池中(40% accent) > 框选(25% accent) > 默认背景。
+        填充优先级：池中(40% accent) > 框选(25% accent) > 默认背景；
+        预览叠加池中/框选时，底色 alpha 再按共享安全系数降低以凸显双环。
 
         Args:
             mask: 状态位组合（_STATE_IN_POOL | _STATE_PREVIEWING | _STATE_BOX_SELECTED）。
@@ -875,10 +1364,13 @@ class FileCardDelegate(QStyledItemDelegate):
         previewing = bool(mask & _STATE_PREVIEWING)
         selected = bool(mask & _STATE_BOX_SELECTED)
         if previewing:
+            palette = _get_preview_palette()
+            preview_bg = palette["preview_bg"]
             return _VisualState(
                 bg=(
-                    colors["selected_bg"] if in_pool
-                    else colors["box_selected_bg"] if selected
+                    palette["preview_selected_bg"] if in_pool
+                    else palette["preview_box_selected_bg"] if selected
+                    else preview_bg if preview_bg is not None
                     else colors["bg"]
                 ),
                 border_kind="gradient",
@@ -929,7 +1421,7 @@ class FileCardDelegate(QStyledItemDelegate):
                 width=tr.from_v.width + (tr.to_v.width - tr.from_v.width) * t,
                 dashed=tr.to_v.dashed if t >= 0.5 else tr.from_v.dashed,
             )
-        # 涉及预览渐变：渐变无法插值，取目标视觉（绘制阶段交叉淡化）
+        # 涉及预览流光：纯色边框按目标视觉绘制，旋转流光由独立的叠加层负责。
         return tr.to_v
 
     @staticmethod
@@ -963,13 +1455,6 @@ class FileCardDelegate(QStyledItemDelegate):
         factor = min(1.0, max(0.0, factor))
         return tm.with_alpha(color, int(color.alpha() * factor))
 
-    def _scaled_gradient(self, gradient: QConicalGradient, factor: float) -> QConicalGradient:
-        """按比例缩放渐变所有颜色带的透明度（用于交叉淡化）。"""
-        scaled = QConicalGradient(gradient.center(), gradient.angle())
-        for pos, color in gradient.stops():
-            scaled.setColorAt(pos, self._scaled_color(color, factor))
-        return scaled
-
     def _paint_state_surface(
         self,
         painter: QPainter,
@@ -986,7 +1471,9 @@ class FileCardDelegate(QStyledItemDelegate):
         实现 默认 ↔ 池中 ↔ 预览中 之间的平滑颜色混合过渡。
 
         优先级：预览流光 > 框选虚线 > 池中实线 > 默认；填充：池中 40%
-        accent > 框选 25% accent > 默认背景。
+        accent > 框选 25% accent > 默认背景。预览流光只是叠加光效，
+        不会抹掉池中/框选状态的底色与 accent 标记；预览叠加选中时
+        底色改用色板预计算的更通透 alpha，只降低透明度、不改色相。
 
         Args:
             painter: 已激活的 QPainter。
@@ -1001,15 +1488,27 @@ class FileCardDelegate(QStyledItemDelegate):
 
         if transition is None:
             if is_previewing:
-                border_width = 2
-                border_brush = QBrush(
-                    self._make_preview_gradient(draw_rect, self._preview_angle)
+                # 预览态底层保留池中/框选底色与 accent 标记，流光半透明叠在上方。
+                palette = _get_preview_palette()
+                preview_bg = palette["preview_bg"]
+                bg_color = (
+                    palette["preview_selected_bg"] if is_in_pool
+                    else palette["preview_box_selected_bg"] if is_selected
+                    else preview_bg if preview_bg is not None
+                    else colors["bg"]
                 )
-                pen = QPen(border_brush, border_width)
-                self._preview_painted = True
-                if not self._preview_anim_active:
-                    self._start_preview_anim()
-            elif is_selected:
+                if is_selected:
+                    pen = QPen(QBrush(colors["accent"]), 1.5)
+                    pen.setStyle(Qt.DashLine)
+                elif is_in_pool:
+                    pen = QPen(QBrush(colors["accent"]), 1.0)
+                else:
+                    pen = QPen(Qt.NoPen)
+                painter.setPen(pen)
+                painter.setBrush(bg_color)
+                painter.drawRoundedRect(draw_rect, radius, radius)
+                return
+            if is_selected:
                 # 框选选中态：accent 虚线边框（与预览流光/池中实线区分）
                 border_width = 1.5
                 pen = QPen(QBrush(colors["accent"]), border_width)
@@ -1049,7 +1548,8 @@ class FileCardDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(draw_rect, radius, radius)
             return
 
-        # 涉及预览渐变边框：背景 + 两层半透明边框交叉淡化（颜色混合过渡）
+        # 涉及预览态：背景插值；纯色边框层交叉淡化。流光层的淡入淡出由
+        # `_animate_preview_opacity`（QVariantAnimation + OutCubic）负责。
         painter.setPen(Qt.NoPen)
         painter.setBrush(bg)
         painter.drawRoundedRect(draw_rect, radius, radius)
@@ -1057,6 +1557,16 @@ class FileCardDelegate(QStyledItemDelegate):
             self._draw_border_layer(painter, draw_rect, radius, transition.from_v, 1.0 - t, width)
         if t > 0.0:
             self._draw_border_layer(painter, draw_rect, radius, transition.to_v, t, width)
+        if transition.to_v.border_kind == "gradient" and (is_in_pool or is_selected):
+            # 渐变边框本身不画静态线；池中/框选标记作为底纹保留在流光下方。
+            if is_selected:
+                marker_pen = QPen(QBrush(colors["accent"]), 1.5)
+                marker_pen.setStyle(Qt.DashLine)
+            else:
+                marker_pen = QPen(QBrush(colors["accent"]), 1.0)
+            painter.setPen(marker_pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(draw_rect, radius, radius)
 
     def _draw_border_layer(
         self,
@@ -1067,7 +1577,7 @@ class FileCardDelegate(QStyledItemDelegate):
         alpha_factor: float,
         width: float,
     ) -> None:
-        """以指定透明度绘制一层边框（纯色或预览流光渐变）。
+        """以指定透明度绘制一层纯色边框；流光渐变不是静态层，不在此绘制。
 
         Args:
             painter: 已激活的 QPainter。
@@ -1077,51 +1587,50 @@ class FileCardDelegate(QStyledItemDelegate):
             alpha_factor: 透明度缩放系数（0~1）。
             width: 边框宽度。
         """
-        if visual.border_kind == "gradient":
-            grad = self._make_preview_gradient(draw_rect, self._preview_angle)
-            brush = QBrush(self._scaled_gradient(grad, alpha_factor))
-            self._preview_painted = True
-            if not self._preview_anim_active:
-                self._start_preview_anim()
-        else:
-            brush = QBrush(self._scaled_color(visual.border_color, alpha_factor))
+        if visual.border_kind == "gradient" or visual.border_color is None:
+            return
+        brush = QBrush(self._scaled_color(visual.border_color, alpha_factor))
         pen = QPen(brush, width)
-        if visual.border_kind != "gradient" and visual.dashed:
+        if visual.dashed:
             pen.setStyle(Qt.DashLine)
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
         painter.drawRoundedRect(draw_rect, radius, radius)
 
     @staticmethod
-    def _make_preview_gradient(rect: QRectF, angle_deg: float) -> QConicalGradient:
-        """构建预览态边框流光渐变（角锥渐变，光斑沿圆周旋转）。
+    def _make_preview_gradient(
+        rect: QRectF, angle_deg: float, opacity: float = 1.0
+    ) -> QConicalGradient:
+        """构建预览态边缘流光（实现与储存池卡片共用 card_core，色板读委托缓存）。"""
+        return make_preview_gradient(
+            rect, angle_deg, opacity, _get_preview_palette()
+        )
 
-        角锥渐变颜色只与角度相关：沿边框一周颜色从主题色 30% 透明度 →
-        峰值色 → 主题色 30% 透明度平滑过渡，两道光斑位于对侧并随
-        start_angle 递增沿边框流动。峰值色主题感知：深色模式为白色
-        （在深色卡底上提亮），浅色模式为实色主题色（在浅色卡底上加深；
-        此前用黑色会在浅色卡片上形成突兀黑弧）。
+    @staticmethod
+    def _make_preview_sheen(rect: QRectF, progress: float) -> QLinearGradient:
+        """构建表面扫光的斜向纯白光带（实现与储存池卡片共用 card_core）。"""
+        return make_preview_sheen(rect, progress, _get_preview_palette())
 
-        Args:
-            rect: 卡片矩形（逻辑坐标）。
-            angle_deg: 渐变起始角度（度），动画每帧递增实现旋转。
+    def _ensure_preview_paths(self, width: float, height: float, radius: float) -> None:
+        """按 (宽, 高, 圆角) 委托共享渲染器预计算/复用裁剪与内外双环路径。"""
+        self._preview_effect.ensure_paths(width, height, radius)
 
-        Returns:
-            可用于 QPen 笔刷的角锥渐变。
-        """
-        cx = rect.center().x()
-        cy = rect.center().y()
-
-        accent_30 = tm.alpha_of(tm.accent, 30)  # 主题色 30% 透明度
-        peak = QColor(tm.white) if tm.is_dark_theme() else QColor(tm.accent)
-
-        gradient = QConicalGradient(cx, cy, angle_deg)
-        gradient.setColorAt(0.0, accent_30)
-        gradient.setColorAt(0.25, peak)         # 光斑 1 峰值（深色=白/浅色=实色主题色）
-        gradient.setColorAt(0.5, accent_30)
-        gradient.setColorAt(0.75, peak)         # 光斑 2 峰值（对侧）
-        gradient.setColorAt(1.0, accent_30)
-        return gradient
+    def _paint_preview_effects(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        radius: float,
+        opacity: float,
+    ) -> None:
+        """在内容层之上委托共享渲染器绘制表面扫光与边缘流光（不改布局）。"""
+        self._preview_effect.paint(
+            painter,
+            rect,
+            radius,
+            opacity,
+            gradient_factory=self._make_preview_gradient,
+            sheen_factory=self._make_preview_sheen,
+        )
 
     def set_pool_files(self, paths: set[str]) -> None:
         """设置当前文件池中的文件路径集合，用于绘制"已在池中"边框标记。
@@ -1175,12 +1684,15 @@ class FileCardDelegate(QStyledItemDelegate):
 
     def set_card_mode(self) -> None:
         self._layout_mode = "card"
+        self._precache_preview_paths()
 
     def set_list_mode(self) -> None:
         self._layout_mode = "list"
+        self._precache_preview_paths()
 
     def set_card_scale(self, scale: float) -> None:
         self._card_scale = scale
+        self._precache_preview_paths()
 
     # ── 图标绘制 ──────────────────────────────────────────────────────────
 
@@ -1513,10 +2025,16 @@ class FileCardDelegate(QStyledItemDelegate):
         # 框选选中态有独立的底色/虚线边框视觉，不再借用 hover 覆盖层。
         self._sync_hover_overlay(index, is_hovered)
         hover_overlay_progress = self._hover_overlay_progress.get(index.row(), 0.0)
+        # 预览态动效：同步流光淡入/淡出目标并维护共享时钟（非预览态无任何开销）。
+        self._sync_preview_glow(index.row(), is_previewing)
+        preview_opacity = self._preview_opacity.get(
+            index.row(), 1.0 if is_previewing else 0.0
+        )
 
         if self._paint_row_cached(
             painter, card_rect, index, file_info, is_hovered, is_selected,
             is_previewing, is_in_pool, transition, hover_overlay_progress,
+            preview_opacity,
         ):
             painter.restore()
             return
@@ -1526,12 +2044,14 @@ class FileCardDelegate(QStyledItemDelegate):
                 painter, card_rect, file_info, is_hovered, is_selected, is_previewing,
                 is_in_pool=is_in_pool, transition=transition,
                 hover_overlay_progress=hover_overlay_progress,
+                preview_opacity=preview_opacity,
             )
         else:
             self._paint_list(
                 painter, card_rect, file_info, is_hovered, is_selected, is_previewing,
                 is_in_pool=is_in_pool, transition=transition,
                 hover_overlay_progress=hover_overlay_progress,
+                preview_opacity=preview_opacity,
             )
 
         painter.restore()
@@ -1557,6 +2077,20 @@ class FileCardDelegate(QStyledItemDelegate):
         self._info_cache[row] = info
         return info
 
+    def _drop_hover_pixmaps(self, row: int) -> None:
+        """清理某一行 hover 过渡中间帧的行缓存，仅保留 0.0/1.0 端点帧。
+
+        Args:
+            row: 模型行号。
+        """
+        stale = [
+            key for key in self._row_pixmaps
+            if key[0] == row
+            and 0.0 < float(key[_ROW_KEY_HOVER_PROGRESS_INDEX]) < 1.0
+        ]
+        for key in stale:
+            self._row_pixmaps.pop(key, None)
+
     def _paint_row_cached(
         self,
         painter: QPainter,
@@ -1569,14 +2103,17 @@ class FileCardDelegate(QStyledItemDelegate):
         is_in_pool: bool,
         transition: Optional[_StateTransition],
         hover_overlay_progress: float,
+        preview_opacity: float = 0.0,
     ) -> bool:
         """用行级 pixmap 缓存绘制「静态行」，命中即返回 True。
 
         滚动一次会让 QListView 重绘整个视口（30+ 行 × ≈1.4ms），实测单次滚轮
-        就阻塞 ~40ms、帧率掉到 20~30fps。静态行的画面只取决于「文件信息 +
-        状态 + 尺寸 + 配色」，与绘制位置无关，因此可以缓存成 QPixmap 后直接
-        blit。动态状态（状态过渡、预览流光、hover 淡入淡出）不缓存，交回原
-        路径保证动画逐帧正确。
+        就阻塞 ~40ms、帧率掉到 20~30fps。静态行与 hover 覆盖层过渡帧的画面
+        只取决于「文件信息 + 状态 + 尺寸 + 配色 + 量化后的覆盖层进度」，与
+        绘制位置无关，因此统一缓存成 QPixmap 后直接 blit。hover 帧不能回退
+        viewport 直绘：直绘的不透明表面会启用 ClearType，而透明 pixmap 只能
+        走灰度抗锯齿，两条路径的字形度量/相位不同，动画首尾切换时会表现为
+        文字与缩略图的跳动。只有状态过渡与预览流光仍走原路径。
 
         Args:
             painter: 外层绘制器。
@@ -1589,15 +2126,17 @@ class FileCardDelegate(QStyledItemDelegate):
             is_in_pool: 是否已在文件池。
             transition: 进行中的状态过渡。
             hover_overlay_progress: hover 覆盖层透明度进度。
+            preview_opacity: 预览流光整体透明度（>0 说明有叠层或淡出尚未结束）。
 
         Returns:
             True 表示已用缓存画完，调用方不应再画；False 表示需要原路径绘制。
         """
-        if transition is not None or is_previewing:
+        if transition is not None or is_previewing or preview_opacity > 0.002:
             return False
-        if 0.003 < hover_overlay_progress < 0.997:
-            # hover 覆盖层正在淡入/淡出：每帧透明度都不同，缓存必然过期
-            return False
+        # 动画每帧透明度都不同，按 1/64 量化后逐帧缓存，使 hover 淡入淡出与
+        # 静止态共用同一套 pixmap 光栅化与 blit 落位。
+        clamped = max(0.0, min(1.0, float(hover_overlay_progress)))
+        hover_q = round(clamped * _HOVER_CACHE_STEPS) / _HOVER_CACHE_STEPS
         width = card_rect.width()
         height = card_rect.height()
         if width < 1.0 or height < 1.0:
@@ -1606,13 +2145,21 @@ class FileCardDelegate(QStyledItemDelegate):
         device = painter.device()
         dpr = float(device.devicePixelRatioF() or 1.0) if device is not None else 1.0
         # 落位点必须落在整数设备像素上：DPI 缩放 1.5 时，逻辑坐标 13 对应
-        # 设备像素 19.5，blit 会被重采样成模糊边。这里把落位点吸附到设备像素
-        # 网格，小数部分（<1 逻辑像素）留进 pixmap 内部，既避免重采样又保持
-        # 与直接绘制完全相同的亚像素相位。
-        origin_x = math.floor(card_rect.x())
-        origin_y = math.floor(card_rect.y())
-        offset_x = round(card_rect.x() - origin_x, 3)
-        offset_y = round(card_rect.y() - origin_y, 3)
+        # 设备像素 19.5，按整数逻辑像素取整仍会落在半物理像素上，blit 会被
+        # 重采样。这里先按设备像素取整再换算回逻辑坐标，小数部分（<1 逻辑
+        # 像素）留进 pixmap 内部，保持与直接绘制相同的亚像素相位。
+        origin_x_dev = math.floor(card_rect.x() * dpr + 1e-6)
+        origin_y_dev = math.floor(card_rect.y() * dpr + 1e-6)
+        origin_x = origin_x_dev / dpr
+        origin_y = origin_y_dev / dpr
+        # 缓存键可以用四位小数归并几乎相同的亚像素偏移；真正绘制必须用
+        # 未舍入的偏移：DPR=1.5 时偏移×1.5 常恰好落在 x.5 物理像素上，
+        # Qt 对半像素的取整会因 0.3333（12.49995→12）与 1/3（12.5→13）
+        # 不同，四舍五入后的偏移会把图标/文本整体错开 1 个物理像素。
+        offset_x = round(card_rect.x() - origin_x, 4)
+        offset_y = round(card_rect.y() - origin_y, 4)
+        paint_offset_x = card_rect.x() - origin_x
+        paint_offset_y = card_rect.y() - origin_y
         key = (
             index.row(),
             file_info.get("path", ""),
@@ -1632,14 +2179,14 @@ class FileCardDelegate(QStyledItemDelegate):
             is_hovered,
             is_selected,
             is_in_pool,
-            round(hover_overlay_progress, 2),
+            hover_q,
             id(_get_colors()),
             self._layout_mode,
         )
         pixmap = self._row_pixmaps.get(key)
         if pixmap is None:
-            phys_w = max(1, int(math.ceil((width + offset_x) * dpr)))
-            phys_h = max(1, int(math.ceil((height + offset_y) * dpr)))
+            phys_w = max(1, int(math.ceil((width + paint_offset_x) * dpr)))
+            phys_h = max(1, int(math.ceil((height + paint_offset_y) * dpr)))
             pixmap = QPixmap(phys_w, phys_h)
             if pixmap.isNull():
                 return False
@@ -1649,18 +2196,24 @@ class FileCardDelegate(QStyledItemDelegate):
             try:
                 row_painter.setRenderHint(QPainter.Antialiasing)
                 row_painter.setRenderHint(QPainter.TextAntialiasing)
-                row_rect = QRectF(offset_x, offset_y, width, height)
+                # 把亚像素偏移放在画笔平移里，而不是塞进绘制矩形坐标：
+                # `_draw_icon_pixmap` 等对落点做了 int() 取整（与直绘路径保持
+                # 逐像素一致），若把偏移写进 rect.x()，小数会被 int() 吞掉，
+                # 图标反而与直绘帧错开半个物理像素。平移后绘制矩形保持相对
+                # 整数起点，整张 pixmap 再落在整数设备像素网格上。
+                row_painter.translate(paint_offset_x, paint_offset_y)
+                row_rect = QRectF(0.0, 0.0, width, height)
                 if self._layout_mode == "card":
                     self._paint_card(
                         row_painter, row_rect, file_info, is_hovered, is_selected,
                         is_previewing, is_in_pool=is_in_pool, transition=None,
-                        hover_overlay_progress=hover_overlay_progress,
+                        hover_overlay_progress=hover_q,
                     )
                 else:
                     self._paint_list(
                         row_painter, row_rect, file_info, is_hovered, is_selected,
                         is_previewing, is_in_pool=is_in_pool, transition=None,
-                        hover_overlay_progress=hover_overlay_progress,
+                        hover_overlay_progress=hover_q,
                     )
             finally:
                 row_painter.end()
@@ -1765,6 +2318,7 @@ class FileCardDelegate(QStyledItemDelegate):
         is_in_pool: bool = False,
         transition: Optional[_StateTransition] = None,
         hover_overlay_progress: float = 1.0,
+        preview_opacity: float = 0.0,
     ) -> None:
         colors = _get_colors()
         config = self._get_scaled_config(CARD_CONFIG)
@@ -1828,6 +2382,8 @@ class FileCardDelegate(QStyledItemDelegate):
         text_w = w - padding * 2
         text_h = h - (text_y - ry) - padding
         self._draw_text(painter, QRectF(text_x, text_y, text_w, text_h), config, file_info, align=Qt.AlignCenter)
+        if preview_opacity > 0.002:
+            self._paint_preview_effects(painter, card_rect, radius, preview_opacity)
 
     def _paint_list(
         self,
@@ -1840,6 +2396,7 @@ class FileCardDelegate(QStyledItemDelegate):
         is_in_pool: bool = False,
         transition: Optional[_StateTransition] = None,
         hover_overlay_progress: float = 1.0,
+        preview_opacity: float = 0.0,
     ) -> None:
         colors = _get_colors()
         config = self._get_scaled_config(LIST_CONFIG)
@@ -1904,6 +2461,8 @@ class FileCardDelegate(QStyledItemDelegate):
         text_w = w - padding * 2 - media_size - gap
         text_h = h
         self._draw_text(painter, QRectF(text_x, text_y, text_w, text_h), config, file_info)
+        if preview_opacity > 0.002:
+            self._paint_preview_effects(painter, card_rect, radius, preview_opacity)
 
     # ── 文字绘制 ──────────────────────────────────────────────────────────
 
@@ -1929,42 +2488,14 @@ class FileCardDelegate(QStyledItemDelegate):
         """
         colors = _get_colors()
         name = file_info.get("name", "")
-
-        painter.setFont(_get_title_font(config))
         painter.setPen(colors["title"])
-
-        max_w = int(rect.width())
-        is_single, line_height, first_line, second_line = _get_text_layout(
-            name, max_w, config
+        # 字体、断行与双行文本坐标统一由 card_core 提供；align 保留各形态差异
+        # （网格居中 / 列表左对齐）。
+        paint_two_line_title(
+            painter,
+            rect,
+            name,
+            config["title_size"],
+            config["title_weight"],
+            align,
         )
-        spacing = 2  # 行间距
-        two_line_h = line_height * 2 + spacing
-
-        # 文本块（单行 = 一行高，双行 = 两行高）整体在 rect 内垂直居中。
-        # 不硬编码与 rect 顶部的间距：rect 高度随卡片缩放变化时，
-        # 文本始终保持在卡片垂直中部；rect 高度不足时贴顶，避免溢出卡片底部。
-        block_h = line_height if is_single else two_line_h
-        block_y = rect.y() + max(0, int((rect.height() - block_h) / 2))
-
-        # 单行能放下 → 在文本块区域内垂直居中
-        if is_single:
-            painter.drawText(
-                QRectF(rect.x(), block_y, max_w, line_height),
-                align | Qt.AlignVCenter,
-                first_line,
-            )
-            return
-
-        painter.drawText(
-            QRectF(rect.x(), block_y, max_w, line_height),
-            align | Qt.AlignTop,
-            first_line,
-        )
-
-        if second_line:
-            painter.drawText(
-                QRectF(rect.x(), block_y + line_height + spacing, max_w, line_height),
-                align | Qt.AlignTop,
-                second_line,
-            )
-

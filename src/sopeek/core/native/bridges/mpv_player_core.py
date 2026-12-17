@@ -750,7 +750,6 @@ class MPVPlayerCore(QObject):
             "audio-display": "no",
             "input-cursor": "no",
             "cursor-autohide": "no",
-            "osc": "no",
             "osd-level": "0",
             "terminal": "no",
             "msg-level": "all=no",
@@ -771,13 +770,12 @@ class MPVPlayerCore(QObject):
             "input-ar-rate": "1",  # 设置自动重复速率为最小
 
             # 脚本和配置安全：禁用所有外部脚本和配置文件
+            # （捆绑的 libmpv 构建不包含 osc / load-auto-profiles /
+            # load-osd-console / load-stats-overlay / ytdl 等选项，设置会报
+            # "option not found"，其对应能力在该构建中本就不存在，故不配置）
             "load-scripts": "no",  # 禁用脚本加载
-            "load-auto-profiles": "no",  # 禁用自动配置文件
-            "load-osd-console": "no",  # 禁用OSD控制台
-            "load-stats-overlay": "no",  # 禁用统计覆盖层
 
             # 网络和资源安全
-            "ytdl": "no",  # 禁用youtube-dl
             "stream-lavf-o": "",  # 禁用自定义流选项
 
             # 文件系统安全：限制文件访问
