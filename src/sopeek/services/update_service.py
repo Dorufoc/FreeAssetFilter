@@ -497,9 +497,10 @@ class UpdateService(QObject):
             self._download_counter = itertools.count(1)
             self._check_request_id: Optional[str] = None
             self._check_manual: set[bool] = set()
-            # 是否把 GitHub 预发布版（prerelease）纳入比较。默认 True 保持启动检查等
-            # 既有行为不变；关于页由用户勾选「获取测试版」后显式传入。
-            self._check_include_prerelease: bool = True
+            # 是否把 GitHub 预发布版（prerelease / nightly）纳入比较。默认 False：
+            # 未显式开启「获取测试版」时只查正式发布版；设置页由开关显式传入，
+            # 启动检查按已安装构建通道显式传入。
+            self._check_include_prerelease: bool = False
             # 本次检查使用的更新源（来自持久化的 update.source 设置）。
             self._check_source: UpdateSource = get_update_source(DEFAULT_UPDATE_SOURCE)
             self.check_finished.connect(self._on_check_finished)
@@ -522,15 +523,16 @@ class UpdateService(QObject):
     # ------------------------------------------------------------------
     # 公开入口
     # ------------------------------------------------------------------
-    def check(self, manual: bool = False, include_prerelease: bool = True) -> str:
+    def check(self, manual: bool = False, include_prerelease: bool = False) -> str:
         """发起或加入一次更新检查。
 
         Args:
             manual: ``True`` 表示用户手动检查，失败会通过 ``check_finished``
                 报告；``False`` 表示启动检查，失败只写日志。
-            include_prerelease: 是否把 GitHub 上的预发布版纳入比较。默认 ``True``
-                保持既有行为（启动检查照旧）；关于页由用户勾选「获取测试版」后
-                显式传入 ``False``／``True``。已有在途检查时以先发起者为准。
+            include_prerelease: 是否把 GitHub 上的预发布版（含 nightly 每日测试版）
+                纳入比较。默认 ``False`` 只查正式发布版；设置页由用户勾选
+                「获取测试版」后显式传入 ``True``，启动检查按已安装构建通道
+                显式传入。已有在途检查时以先发起者为准。
 
         Returns:
             str: 请求 id；同一在途检查返回同一 id。
@@ -926,8 +928,8 @@ class UpdateService(QObject):
             manuals = set(self._check_manual)
             self._check_request_id = None
             self._check_manual = set()
-            # 复位为默认值，避免影响下一次未显式传参的检查。
-            self._check_include_prerelease = True
+            # 复位为默认值（仅正式版），避免影响下一次未显式传参的检查。
+            self._check_include_prerelease = False
 
         if error is not None:
             if True in manuals:

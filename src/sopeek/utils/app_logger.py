@@ -409,16 +409,11 @@ def _get_app_info() -> Dict[str, Any]:
             info['install_path'] = "未知路径"
     
     try:
-        version_file = os.path.join(info['install_path'], 'SPKVERSION')
-        if os.path.exists(version_file):
-            with open(version_file, 'r', encoding='utf-8') as f:
-                lines = [line.strip() for line in f.readlines() if line.strip()]
-            if lines:
-                info['version'] = lines[0]
-            else:
-                info['version'] = "未知版本"
-        else:
-            info['version'] = "未知版本"
+        # 与设置页共用同一解析入口：源码态与冻结态都能定位到
+        # 仓库根 / ``_internal`` 下的 SPKVERSION，并完整保留夜间版后缀。
+        from sopeek.utils.version_info import get_local_version
+
+        info['version'] = get_local_version()
     except Exception:
         info['version'] = "未知版本"
     

@@ -2368,9 +2368,9 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         2. **全局浮窗**次之，延到 1800ms：它创建时会阻塞 60~70ms，若与
            Mica 层交付/揭示动画重叠，会把渐变打断成「闪一下变过去」。让到
            揭示动画（烘焙交付后 900ms 渐入）结束之后再建。
-        3. **设置窗口预热**最后：完整构造约 480ms，是三者中唯一可能被
-           用户感知的一次停顿，因此排在最后、且再等 2.6 秒，让用户先拿到
-           可操作的主界面。
+        3. **设置窗口预热**最后：设置页已改为打开后分帧构建，这里只预热
+           模块导入与空壳原生建窗（约 0.1s），因此排在最后、且再等 2.6 秒，
+           让用户先拿到可操作的主界面。
 
         三段之间用定时器串行排队而非同步连做：连做会叠加成一次长冻结。
         """
@@ -2720,10 +2720,9 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         PySide6 会在函数返回后因 Python GC 销毁无父窗口的顶层窗口，
         导致设置窗口闪现后立即消失；destroyed 后释放引用以便下次重建。
 
-        显示交给 :meth:`SettingsWindow.present`：透明显示完成首帧后抓取
-        最终内容快照，在固定几何的窗口内从 104% 轻微收缩归位，既避免原生
-        窗口先露出空白底，也不会在缩放中重排设置页；首次打开还会在启动
-        加载层期间预热一次设置窗口。
+        显示交给 :meth:`SettingsWindow.present`：先以轻量空壳（标题栏 +
+        加载动画）立即显示窗口，再在窗口可见后分帧构建设置页并淡出遮罩；
+        首次打开还会在启动加载层期间预热一次设置窗口壳与模块导入。
         """
         # 用户已经主动打开设置：不要再做启动期预热（若尚未开始）。
         self._settings_prewarm_done = True
@@ -2759,12 +2758,13 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         window.present()
 
     def _prewarm_settings_window(self) -> None:
-        """启动完成后预建一次设置窗口，摊薄首次点击的样式/布局成本。
+        """启动完成后预建一次设置窗口壳并预导入设置模块，摊薄首次点击成本。
 
-        设置窗口每次打开都会新建，首次构造 + 原生 show 需要一次性完成
-        Qt 样式 polish / 字体度量 / 原生窗口创建（实测 0.3~0.5s）。这段
-        成本无法在点击后拆开，故在启动遮罩撤下、主界面稳定后用**不映射**
-        的屏外窗口预热一次；预热结束后销毁，不参与真实设置窗口的生命周期。
+        设置窗口已改为「先显示空壳 + 加载动画，再分帧构建设置页」，点击到
+        窗口可见的路径不再包含重型页面构造。这里只预热两件仍留在关键路径上
+        的事：设置布局模块的首次导入（约 0.1s）与原生窗口/壳控件创建，
+        全程使用**不映射**的屏外窗口；预热结束后销毁，不参与真实设置窗口的
+        生命周期。设置页本身不再在启动期同步构建（用户未点击时零成本）。
 
         注意：本方法必须晚于启动遮罩淡出调用。同步构造会占满主线程，
         若在加载圈仍可见时执行，会让圆圈明显卡顿。
@@ -2786,7 +2786,10 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         prewarm = None
         prewarm_started = time.perf_counter()
         try:
-            prewarm = SettingsWindow(self)
+            # 预导入设置布局模块：这是延迟加载路径里唯一仍在点击关键路径上
+            # 的冷导入成本（页面构建已移到窗口可见后的异步阶段）。
+            import layout.settings_layout  # noqa: F401  # 预热模块导入
+            prewarm = SettingsWindow(self, prewarm=True)
             self._prepare_settings_prewarm_window(prewarm)
             prewarm.destroyed.connect(
                 lambda _obj=None: QTimer.singleShot(0, self._prune_qss_registrations)
@@ -6899,7 +6902,10 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
     窗口）——始终相对主窗口置顶，主窗口关闭时设置窗口一并关闭销毁。
     """
 
-    def __init__(self, parent=None):
+    #: 首帧揭开后到开始构建设置页之间的让出（ms）：确保加载动画先出第一帧。
+    CONTENT_LOAD_DELAY_MS = 16
+
+    def __init__(self, parent=None, prewarm: bool = False):
         # 先初始化属性，防止父类初始化期间触发的事件访问未定义属性
         self._mica_background = None  # 设置窗口自身不是主窗口；保留属性做鸭子类型防御
         self._mica_view = None  # 共享主窗口视口层的 CPU 背景（仅 mica 模式显示）
@@ -6910,6 +6916,27 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         self._overlay_layout = None
         self._title_label = None
         self._close_btn = None
+        self._title_bar_header = None
+        # ── 内容延迟加载状态（左侧栏+右侧占位先就绪，页面再分帧填充） ──
+        self._prewarm_only = bool(prewarm)
+        self._settings_layout = None
+        self._content_load_timer = None
+        self._content_load_started = False
+        self._content_loading = False
+        self._content_ready = False
+        self._content_load_started_at = 0.0
+        self._content_build_cancelled = False
+        # 右侧占位内的加载动画：Qt 圆环兜底 + 独立原生线程圆环（若可用）。
+        self._loading_spinner = None
+        self._loading_indicator_box = None
+        self._native_ring_anchor = None
+        self._native_ring_handle = 0
+        self._native_ring_attempted = False
+        self._native_ring_started_at = 0.0
+        self._native_ring_warmup_attempts = 0
+        self._native_ring_warmup_timer = None
+        self._native_ring_poll_timer = None
+        self._native_ring_active = False
         # ── 呈现/关闭过渡状态（见 present / closeEvent） ──
         self._presented = False  # present() 只执行一次（避免重复 show 重播动画）
         self._revealed = False  # 真实窗口是否已从透明态揭开
@@ -6932,10 +6959,6 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         self.setWindowTitle("设置")
         self.setMinimumSize(700, 400)
         self.resize(700, 500)
-
-        # 定位：owned 窗口不显式定位时由 Windows 级联放置（落在屏幕右下），
-        # 这里居中到宿主主窗口；无宿主时回退到鼠标所在屏幕中心。
-        self._center_on_host()
 
         # 顶层窗口自身的背景也必须设成主题色：Qt 在首次绘制完成前会用
         # 顶层窗口的 palette 兜底填充，若沿用系统默认 palette（深色下是
@@ -6975,11 +6998,27 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         # 标题栏（仅关闭按钮）
         self._create_title_bar(layout)
 
-        # 设置内容区
-        from layout.settings_layout import SettingsLayout  # 延迟导入（启动提速）
+        # 同步构建设置布局骨架：左侧栏（完整样式）+ 右侧占位卡片（内含加载
+        # 动画）。页面内容由延迟构建逐页填充到占位卡片下方；占位与终态卡片同
+        # 几何，保证标题栏/侧栏/窗口定位从首帧起就是终态、不发生偏移。
+        try:
+            from layout.settings_layout import SettingsLayout  # 延迟导入
 
-        self._settings_layout = SettingsLayout(self._content_container, host_window=self)
-        layout.addWidget(self._settings_layout)
+            self._settings_layout = SettingsLayout(
+                self._content_container, host_window=self, lazy=True
+            )
+            self._settings_layout.deferred_build_finished.connect(
+                self._on_content_ready
+            )
+            layout.addWidget(self._settings_layout)
+        except Exception as exc:  # noqa: BLE001 - 骨架失败给出告警并留空
+            warning(f"设置布局骨架创建失败：{exc}")
+            self._settings_layout = None
+        self._setup_content_loading_indicator()
+
+        # 布局骨架已就位后再居中：保证用于居中的外框几何与终态一致，
+        # 避免「标题栏先建、下方区域后补」时窗口位置发生偏移。
+        self._center_on_host()
 
         # 监听主题变化以刷新背景和按钮颜色
         tm.theme_changed.connect(self._on_theme_changed)
@@ -7015,6 +7054,367 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         x = geo.x() + (geo.width() - frame_w) // 2
         y = geo.y() + (geo.height() - frame_h) // 2
         self.move(x - off_x, y - off_y)
+
+    # ── 内容延迟加载（侧栏/占位先就绪 → 分帧构建页面 → 淡出占位） ──────
+
+    def _setup_content_loading_indicator(self) -> None:
+        """把加载圆环挂到右侧占位卡片的中央宿主内。
+
+        Qt 圆环 ``StyledLoading`` 常驻作为回退；窗口真实显示后若平台/原生
+        核心支持，会再创建独立原生线程圆环接管动画并隐藏 Qt 圆环，避免加载
+        动画与高开销的页面构建争抢主线程与绘制资源。
+        """
+        if self._prewarm_only:
+            return
+        layout = self._settings_layout
+        host = layout.loading_host if layout is not None else None
+        if host is None:
+            return
+        try:
+            # 固定 32×32 的透明承载盒：既让圆环在占位卡片内居中，也提供
+            # 一个 1×1 的定位锚点（仅它原生化给原生环当 owner）。锚点不参与
+            # 视觉绘制，因此不会在占位卡片上叠出任何矩形底色。
+            box = QWidget(host)
+            box.setObjectName("SettingsLoadingIndicatorBox")
+            box.setFixedSize(32, 32)
+            box_layout = QVBoxLayout(box)
+            box_layout.setContentsMargins(0, 0, 0, 0)
+            box_layout.setSpacing(0)
+            spinner = StyledLoading(size="lg", parent=box)
+            spinner.setObjectName("SettingsLoadingSpinner")
+            box_layout.addWidget(spinner, 0, Qt.AlignmentFlag.AlignCenter)
+            anchor = QWidget(box)
+            anchor.setObjectName("SettingsLoadingRingAnchor")
+            anchor.setFixedSize(1, 1)
+            anchor.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            anchor.move(16, 16)
+            layout.set_loading_widget(box)
+            self._loading_indicator_box = box
+            self._loading_spinner = spinner
+            self._native_ring_anchor = anchor
+        except Exception as exc:  # noqa: BLE001 - 圆环失败不影响内容加载
+            debug(f"设置窗口加载圆环创建失败（不影响页面加载）：{exc}")
+            self._loading_spinner = None
+            self._loading_indicator_box = None
+            self._native_ring_anchor = None
+
+    def _restore_qt_loading_spinner(self) -> None:
+        """恢复 Qt 圆环显示（原生环不可用/中途退出时回退）。"""
+        spinner = self._loading_spinner
+        if spinner is None:
+            return
+        try:
+            spinner.set_spinner_enabled(True)
+            spinner.show()
+            spinner.raise_()
+        except RuntimeError:
+            pass
+
+    @staticmethod
+    def _loading_ring_color_rgb() -> int:
+        """当前主题强调色的 ``0xRRGGBB``。"""
+        color = tm.accent
+        return (color.red() << 16) | (color.green() << 8) | color.blue()
+
+    @staticmethod
+    def _loading_ring_bridge():
+        """惰性取得 spk_core 桥。"""
+        from sopeek.core.native.bridges.spk_core_bridge import get_spk_core_bridge
+
+        return get_spk_core_bridge()
+
+    def _ensure_native_loading_ring(self) -> int:
+        """尝试创建独立原生线程圆环（owner=右侧占位宿主 HWND）。
+
+        原生环按宿主客户区中心定位，由独立 OS 线程 + 分层窗口渲染，主线程
+        忙于构建设置页时仍保持流畅。任何失败返回 0，由 Qt 圆环兜底。
+
+        Returns:
+            int: 原生环句柄；未创建/不支持/预热模式返回 0。
+        """
+        if self._native_ring_handle or self._native_ring_attempted:
+            return self._native_ring_handle
+        if self._prewarm_only or self._content_build_cancelled:
+            return 0
+        self._native_ring_attempted = True
+        if sys.platform != "win32" or not self._window_animation_supported():
+            return 0
+        if os.environ.get("SPK_DISABLE_NATIVE_LOADING_RING") == "1":
+            return 0
+        anchor = self._native_ring_anchor
+        if anchor is None:
+            return 0
+        try:
+            bridge = self._loading_ring_bridge()
+            if bridge is None or not bridge.supports_loading_ring:
+                return 0
+            # 原生环按 owner 客户区中心定位：只把 1×1 透明定位锚点原生化，
+            # 环自然居中在右侧设置项卡片内部（而非整窗中心），且不会在占位
+            # 卡片上引入任何可见的原生矩形底色。
+            anchor.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+            owner_hwnd = int(anchor.winId())
+            if not owner_hwnd:
+                return 0
+            config = StyledLoading.SIZE_CONFIG["lg"]
+            samples = sample_spinner_phase_samples(512)
+            handle = bridge.loading_ring_create(
+                owner_hwnd,
+                float(config["size"]),
+                float(config["stroke"]),
+                self._loading_ring_color_rgb(),
+                samples,
+                float(StyledLoading.CYCLE_MS),
+            )
+            if not handle:
+                return 0
+            self._native_ring_handle = handle
+            self._native_ring_started_at = time.perf_counter()
+            self._native_ring_warmup_attempts = 0
+            self._native_ring_active = False
+            return handle
+        except Exception as exc:  # noqa: BLE001 - 原生不可用回退 Qt 圆环
+            warning(f"设置窗口原生加载圆环创建失败（回退 Qt 圆环）：{exc}")
+            return 0
+
+    def _start_native_ring_warmup(self) -> None:
+        """等待原生环画出首帧后再接管动画（最多重试几次）。"""
+        timer = self._native_ring_warmup_timer
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._check_native_ring_warmup_started)
+            self._native_ring_warmup_timer = timer
+        timer.start(24)
+
+    def _check_native_ring_warmup_started(self) -> None:
+        """确认原生环是否已出帧；成功则隐藏 Qt 圆环并开始构建页面。"""
+        handle = self._native_ring_handle
+        if not handle or self._content_build_cancelled or self._content_ready:
+            return
+        try:
+            bridge = self._loading_ring_bridge()
+            alive = bool(bridge and bridge.loading_ring_is_alive(handle))
+        except Exception:  # noqa: BLE001 - 原生查询失败按未就绪处理
+            alive = False
+        if alive:
+            self._native_ring_active = True
+            spinner = self._loading_spinner
+            if spinner is not None:
+                try:
+                    spinner.set_spinner_enabled(False)
+                    spinner.hide()
+                except RuntimeError:
+                    pass
+            self._begin_deferred_page_build()
+            self._start_native_ring_poll()
+            return
+        self._native_ring_warmup_attempts += 1
+        if self._native_ring_warmup_attempts < 4:
+            self._start_native_ring_warmup()
+            return
+        warning("设置窗口原生加载圆环在宽限期内未出帧，恢复 Qt 圆环")
+        self._release_native_ring()
+        self._restore_qt_loading_spinner()
+        self._begin_deferred_page_build()
+
+    def _begin_deferred_page_build(self) -> None:
+        """真正启动设置页分帧构建（由原生环确认/回退后调用一次）。"""
+        if self._content_build_cancelled or self._content_ready:
+            return
+        layout = self._settings_layout
+        if layout is None:
+            self._on_content_load_failed()
+            return
+        try:
+            layout.start_deferred_build()
+        except Exception as exc:  # noqa: BLE001 - 失败必须撤下加载动画
+            warning(f"设置布局延迟构建失败：{exc}")
+            self._on_content_load_failed()
+
+    def _start_native_ring_poll(self) -> None:
+        """启动原生环存活轮询（淡出期间不介入）。"""
+        timer = self._native_ring_poll_timer
+        if timer is None:
+            timer = QTimer(self)
+            timer.setInterval(500)
+            timer.timeout.connect(self._check_native_ring_alive)
+            self._native_ring_poll_timer = timer
+        timer.start()
+
+    def _stop_native_ring_poll(self) -> None:
+        """停止原生环相关定时器（幂等）。"""
+        for attr in (
+            "_native_ring_poll_timer",
+            "_native_ring_warmup_timer",
+        ):
+            timer = getattr(self, attr, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except RuntimeError:
+                    pass
+
+    def _check_native_ring_alive(self) -> None:
+        """原生环意外退出时恢复 Qt 圆环，避免加载区空白。"""
+        handle = self._native_ring_handle
+        if not handle or self._content_ready or self._content_build_cancelled:
+            return
+        if (time.perf_counter() - self._native_ring_started_at) * 1000.0 < 500.0:
+            return
+        try:
+            bridge = self._loading_ring_bridge()
+            alive = bool(bridge and bridge.loading_ring_is_alive(handle))
+        except Exception:  # noqa: BLE001
+            alive = False
+        if alive:
+            return
+        warning("设置窗口原生加载圆环意外退出，恢复 Qt 圆环")
+        self._stop_native_ring_poll()
+        self._release_native_ring()
+        self._restore_qt_loading_spinner()
+
+    def _sync_native_ring_color(self) -> None:
+        """主题/强调色变化时同步原生环颜色；无圆环时零成本。"""
+        handle = self._native_ring_handle
+        if not handle:
+            return
+        try:
+            bridge = self._loading_ring_bridge()
+            if bridge is not None:
+                bridge.loading_ring_set_color(
+                    handle, self._loading_ring_color_rgb()
+                )
+        except Exception:  # noqa: BLE001 - 改色失败不影响加载
+            pass
+
+    def _release_native_ring(self, wait_ms: int = 0) -> None:
+        """停止并释放原生环句柄（幂等）。"""
+        handle = self._native_ring_handle
+        self._native_ring_handle = 0
+        self._native_ring_active = False
+        if not handle:
+            return
+        try:
+            bridge = self._loading_ring_bridge()
+            if bridge is None:
+                return
+            bridge.loading_ring_stop(handle)
+            if wait_ms > 0:
+                bridge.loading_ring_wait(handle, int(wait_ms))
+            bridge.loading_ring_free(handle)
+        except Exception as exc:  # noqa: BLE001
+            warning(f"设置窗口原生加载圆环释放失败：{exc}")
+
+    def _schedule_content_load(self, delay_ms: int = 0) -> None:
+        """安排延迟构造设置内容（幂等；预热窗口/已开始/关闭中不执行）。
+
+        Args:
+            delay_ms: 延迟毫秒数；缺省 0（下一事件循环拍立即开始）。
+        """
+        if (
+            self._prewarm_only
+            or self._content_load_started
+            or self._content_ready
+            or self._content_build_cancelled
+        ):
+            return
+        self._content_load_started = True
+        self._content_loading = True
+        self._content_load_started_at = time.perf_counter()
+        timer = self._content_load_timer
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._start_content_load)
+            self._content_load_timer = timer
+        timer.start(max(0, int(delay_ms)))
+
+    def _start_content_load(self) -> None:
+        """启动加载：先确保动画资源就位，再分帧构建设置页。"""
+        if self._content_build_cancelled or self._content_ready:
+            return
+        if self._settings_layout is None:
+            self._on_content_load_failed()
+            return
+        try:
+            handle = self._ensure_native_loading_ring()
+            if handle:
+                # 等原生环确认出帧（≤约 24ms，重试最多 4 次）再开始构建：
+                # 避免 Qt 圆环与页面创建/布局/样式同帧竞争主线程资源。
+                self._start_native_ring_warmup()
+            else:
+                self._begin_deferred_page_build()
+        except Exception as exc:  # noqa: BLE001 - 失败必须撤下加载动画
+            warning(f"设置布局延迟构建启动失败：{exc}")
+            self._on_content_load_failed()
+
+    def _on_content_load_failed(self) -> None:
+        """内容加载启动失败：停止加载动画并收起占位，避免卡死。"""
+        self._stop_native_ring_poll()
+        self._release_native_ring()
+        spinner = self._loading_spinner
+        if spinner is not None:
+            try:
+                spinner.set_spinner_enabled(False)
+            except RuntimeError:
+                pass
+        self._content_loading = False
+        self._content_ready = True
+        layout = self._settings_layout
+        if layout is not None:
+            reveal = getattr(layout, "_reveal_loading_placeholder", None)
+            if callable(reveal):
+                try:
+                    reveal()
+                except RuntimeError:
+                    pass
+
+    def _on_content_ready(self) -> None:
+        """全部设置页构建完成：立即收起原生环，随后占位卡片即时替换为页面。
+
+        不做叠层淡出：占位卡片与页面卡片均为半透明面板色，淡出期间两层
+        叠加会闪现一块更亮的矩形；直接同步移除占位与原生环避免过渡态。
+        """
+        if self._content_build_cancelled:
+            return
+        self._content_loading = False
+        self._content_ready = True
+        if self._content_load_started_at > 0.0:
+            debug(
+                "设置窗口内容加载完成: "
+                f"{(time.perf_counter() - self._content_load_started_at) * 1000:.0f}ms"
+            )
+        self._stop_native_ring_poll()
+        self._release_native_ring()
+
+    def _cancel_content_loading(self) -> None:
+        """窗口关闭时取消未完成的延迟加载与原生环（幂等）。"""
+        self._content_build_cancelled = True
+        self._content_load_started = True
+        timer = self._content_load_timer
+        self._content_load_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except RuntimeError:
+                pass
+        spinner = self._loading_spinner
+        if spinner is not None:
+            try:
+                spinner.set_spinner_enabled(False)
+            except RuntimeError:
+                pass
+        self._stop_native_ring_poll()
+        self._release_native_ring()
+        layout = self._settings_layout
+        if layout is not None:
+            cancel = getattr(layout, "cancel_deferred_build", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except RuntimeError:
+                    pass
 
     # ── 呈现 / 缩放淡入与关闭淡出 ────────────────────────────────────
 
@@ -7071,6 +7471,7 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
             self._center_on_host()
             self.show()
             self._revealed = True
+            self._schedule_content_load(self.CONTENT_LOAD_DELAY_MS)
             return
         self._open_animation_enabled = self._window_animation_enabled()
         try:
@@ -7131,7 +7532,14 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
                 return
         except RuntimeError:
             return
-        if self._open_animation_enabled and int(SETTINGS_WINDOW_OPEN_MS) > 0:
+        # 设置内容采用加载占位：快照缩放动画会把占位圆环冻结为静态图，
+        # 且推迟分帧构建起点。内容未就绪时直接揭开窗口，让加载圆环立刻
+        # 开始真实旋转并尽早启动后台构建（避免动画与构建争抢同一资源）。
+        if (
+            self._open_animation_enabled
+            and int(SETTINGS_WINDOW_OPEN_MS) > 0
+            and self._content_ready
+        ):
             self._schedule_open_animation()
             return
         try:
@@ -7139,6 +7547,7 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         except RuntimeError:
             pass
         self._revealed = True
+        self._schedule_content_load(self.CONTENT_LOAD_DELAY_MS)
 
     def _prime_first_frame(self) -> None:
         """（已废弃）保留入口以兼容旧调用，当前不做任何事。
@@ -7314,6 +7723,8 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         if self._open_snapshot_layer is not None:
             # 让窗口先绘制一帧（快照层仍盖着），下一拍再撤层。
             QTimer.singleShot(0, self._finish_reveal)
+        # 窗口已对用户可见（加载动画在转）：此时才异步导入并构建设置页。
+        self._schedule_content_load(self.CONTENT_LOAD_DELAY_MS)
 
     def _finish_reveal(self) -> None:
         """撤掉快照层（最终揭开；幂等）。
@@ -7449,6 +7860,7 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
     def _create_title_bar(self, parent_layout: QVBoxLayout) -> None:
         """创建标题栏（仅标题文字和关闭按钮）"""
         header = QFrame()
+        self._title_bar_header = header
         header.setObjectName("SettingsTitleBar")
         header.setFixedHeight(48)
         register_widget_qss(header,("""
@@ -7504,6 +7916,14 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         之前完成；这里只补发显示后才就绪的轻量项。
         """
         super().showEvent(event)
+        # 直接 show()（非 present 路径，如测试/调试）：在窗口可见后补启动
+        # 延迟内容加载；present() 会在首帧揭开后再安排，避免两处重复。
+        if (
+            not self._prewarm_only
+            and not self._presented
+            and not self._content_load_started
+        ):
+            self._schedule_content_load(self.CONTENT_LOAD_DELAY_MS)
         # 共享层取样几何需要窗口已显示（此前不取 winId，避免提前原生化）。
         view = getattr(self, "_mica_view", None)
         if view is not None and not view.isHidden():
@@ -7554,6 +7974,8 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         # 设置内容区（侧边栏 + 卡片）
         if hasattr(self, '_settings_layout') and self._settings_layout is not None:
             self._settings_layout.refresh_theme()
+        # 加载中的原生圆环颜色跟随强调色
+        self._sync_native_ring_color()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         """窗口缩放后让共享 Mica 背景按新客户区重新取样（不重烘焙）。"""
@@ -7621,6 +8043,8 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
 
         主窗口退出、offscreen/测试、动画关闭时仍走同步关闭，不拖慢退出。
         """
+        # 尚未完成的延迟加载随关闭一起取消：避免定时器在销毁边缘继续建页。
+        self._cancel_content_loading()
         # 设置窗口拥有的弹窗（危险确认等）随宿主一起关闭，避免残留顶层窗口。
         try:
             close_active_dialogs(self)

@@ -214,15 +214,34 @@ pub fn select_installer_asset(assets: &[Asset]) -> Option<&Asset> {
         .map(|(_, _, asset)| asset)
 }
 
+/// Detects explicit nightly markers on the release tag/name or assets.
+///
+/// Used as a fallback alongside the parsed version shape so a nightly can
+/// never leak into the stable channel even if its asset naming changes.
+fn has_nightly_marker(release: &Release) -> bool {
+    let marker = |text: Option<&str>| {
+        text.is_some_and(|value| value.to_ascii_lowercase().contains("nightly"))
+    };
+    marker(release.tag_name.as_deref())
+        || marker(release.name.as_deref())
+        || release
+            .assets
+            .iter()
+            .any(|asset| marker(asset.name.as_deref()))
+}
+
 /// Effective prerelease verdict for channel filtering.
 ///
 /// The API flag alone is not enough: GitCode's release mirror drops
 /// `prerelease` (it models the state as `release_status`), so a nightly
 /// published as prerelease on GitHub arrives with `prerelease: false`.
-/// A derived version in the nightly shape (`X.Y.Z.nightly-YYYYMMDD`) is
-/// therefore treated as a prerelease regardless of the flag.
+/// A derived version in the nightly shape (`X.Y.Z.nightly-YYYYMMDD`) or an
+/// explicit `nightly` marker on the tag/name/assets is therefore treated as a
+/// prerelease regardless of the flag.
 fn is_prerelease_release(release: &Release, version: &VersionKey) -> bool {
-    release.prerelease.unwrap_or(false) || matches!(version.stage, Stage::Nightly(_))
+    release.prerelease.unwrap_or(false)
+        || matches!(version.stage, Stage::Nightly(_))
+        || has_nightly_marker(release)
 }
 
 /// Selects the release to advertise to the UI (plan C2).
@@ -231,9 +250,10 @@ fn is_prerelease_release(release: &Release, version: &VersionKey) -> bool {
 /// shape, see [`is_prerelease_release`]) are filtered unless
 /// `include_prerelease` is set. Releases whose version cannot be derived from
 /// either the tag or the installer asset name are skipped. Among releases that
-/// contain a usable installer `.exe`, the highest version wins (same version ->
-/// later `published_at`). When the newest eligible release has no installer,
-/// the next usable release is chosen and the skipped tag is reported.
+/// contain a usable installer `.exe`, the latest `published_at` wins (actual
+/// publication time is authoritative; same timestamp -> higher version). When
+/// the newest eligible release has no installer, the next usable release is
+/// chosen and the skipped tag is reported.
 pub fn select_release(
     releases: &[Release],
     include_prerelease: bool,
@@ -262,9 +282,9 @@ pub fn select_release(
             Some((*release, version, asset))
         })
         .max_by(|left, right| {
-            left.1
-                .cmp(right.1)
-                .then_with(|| published_key(left.0).cmp(published_key(right.0)))
+            published_key(left.0)
+                .cmp(published_key(right.0))
+                .then_with(|| left.1.cmp(right.1))
         });
     let Some((chosen_release, chosen_version, chosen_asset)) = chosen else {
         return Err(no_installer_asset());
@@ -273,9 +293,9 @@ pub fn select_release(
     let newest = parsed
         .iter()
         .max_by(|left, right| {
-            left.1
-                .cmp(&right.1)
-                .then_with(|| published_key(left.0).cmp(published_key(right.0)))
+            published_key(left.0)
+                .cmp(published_key(right.0))
+                .then_with(|| left.1.cmp(&right.1))
         })
         .expect("parsed is non-empty");
 
@@ -697,9 +717,77 @@ mod tests {
             &subset(&releases, &["v1.0.0-alpha.6", "v1.0.0-alpha.10"]),
             true,
         )
-        .expect("alpha.10 is higher");
+        .expect("alpha.10 is later and higher");
         assert_eq!(selected.remote.version, "1.0.0-alpha.10");
         assert_eq!(selected.skipped_newer_tag, None);
+    }
+
+    #[test]
+    fn release_selection_filters_nightly_by_tag_marker_when_flag_is_lost() {
+        let json = r#"[
+            {"tag_name":"nightly-20261218","name":"Nightly 2026-12-18","prerelease":false,"draft":false,
+             "published_at":"2026-12-17T21:52:27Z",
+             "assets":[{"name":"Sopeek-2.0.0-windows-x64.exe","size":30,
+                        "browser_download_url":"https://github.com/Dorufoc/FreeAssetFilter/releases/download/nightly-20261218/setup.exe"}]},
+            {"tag_name":"v2.1.0","prerelease":false,"draft":false,
+             "published_at":"2026-12-01T00:00:00Z",
+             "assets":[{"name":"Sopeek-2.1.0-windows-x64.exe","size":40,
+                        "browser_download_url":"https://github.com/Dorufoc/FreeAssetFilter/releases/download/v2.1.0/setup.exe"}]}
+        ]"#;
+        let releases = parse_releases(json).expect("parse inline releases");
+
+        let stable = select_release(&releases, false).expect("stable selectable");
+        assert_eq!(stable.remote.version, "2.1.0");
+        assert!(!stable.remote.prerelease);
+
+        let nightly = select_release(&releases, true).expect("nightly selectable");
+        assert_eq!(nightly.remote.tag, "nightly-20261218");
+        assert!(nightly.remote.prerelease);
+    }
+
+    #[test]
+    fn release_selection_prefers_later_publish_time_over_higher_version() {
+        let json = r#"[
+            {"tag_name":"v2.0.0","draft":false,"prerelease":false,
+             "published_at":"2026-12-01T00:00:00Z",
+             "assets":[{"name":"Sopeek-2.0.0-windows-x64.exe","size":10,
+                        "browser_download_url":"https://github.com/Dorufoc/Sopeek/2.0.0.exe"}]},
+            {"tag_name":"v1.9.0","draft":false,"prerelease":false,
+             "published_at":"2026-12-05T00:00:00Z",
+             "assets":[{"name":"Sopeek-1.9.0-windows-x64.exe","size":20,
+                        "browser_download_url":"https://github.com/Dorufoc/Sopeek/1.9.0.exe"}]}
+        ]"#;
+        let releases = parse_releases(json).expect("parse inline releases");
+        let selected = select_release(&releases, true).expect("later publish selectable");
+        assert_eq!(selected.remote.version, "1.9.0");
+        assert_eq!(selected.asset.name, "Sopeek-1.9.0-windows-x64.exe");
+    }
+
+    #[test]
+    fn release_selection_includes_nightly_and_uses_its_full_version() {
+        let json = r#"[
+            {"tag_name":"nightly-20261218","prerelease":true,"draft":false,
+             "published_at":"2026-12-17T21:52:27Z",
+             "body":"| 构建日期 | `2026-12-18` |\n",
+             "assets":[{"name":"Sopeek-2.0.0.nightly-20261218-windows-x64-261217214703.exe","size":30,
+                        "browser_download_url":"https://github.com/Dorufoc/FreeAssetFilter/releases/download/nightly-20261218/setup.exe"}]},
+            {"tag_name":"v2.1.0","prerelease":false,"draft":false,
+             "published_at":"2026-12-01T00:00:00Z",
+             "assets":[{"name":"Sopeek-2.1.0-windows-x64.exe","size":40,
+                        "browser_download_url":"https://github.com/Dorufoc/FreeAssetFilter/releases/download/v2.1.0/setup.exe"}]}
+        ]"#;
+        let releases = parse_releases(json).expect("parse inline releases");
+
+        // Newer publication time wins and keeps the full nightly version.
+        let nightly = select_release(&releases, true).expect("nightly selectable");
+        assert_eq!(nightly.remote.version, "2.0.0.nightly-20261218");
+        assert_eq!(nightly.remote.tag, "nightly-20261218");
+        assert_eq!(nightly.remote.date.as_deref(), Some("2026-12-18"));
+        assert!(nightly.remote.prerelease);
+
+        // Stable channel still filters the nightly release out.
+        let stable = select_release(&releases, false).expect("stable selectable");
+        assert_eq!(stable.remote.version, "2.1.0");
     }
 
     #[test]

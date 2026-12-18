@@ -59,18 +59,24 @@ class UpdateEntryController(QObject):
         self._dialog: Any = None
         self._checking_shown_at = 0.0
         self._disposed = False
+        self._include_prerelease = False
         self._subscribe()
 
     # ------------------------------------------------------------------
     # 公开入口
     # ------------------------------------------------------------------
 
-    def request_check(self) -> None:
+    def request_check(self, include_prerelease: bool = False) -> None:
         """发起或加入一次手动检查，并在弹窗内展示检查状态。
 
         「关于」页检查更新动作的唯一调用点。重复调用只把已有弹窗前置，
         不会重复派发检查。
+
+        Args:
+            include_prerelease: 是否把测试版（含 nightly）纳入检查；默认
+                ``False`` 只查正式发布版。
         """
+        self._include_prerelease = bool(include_prerelease)
         if self._disposed:
             return
         if self._busy:
@@ -97,7 +103,9 @@ class UpdateEntryController(QObject):
         self._pending_claim = True
         self._show_checking()
         try:
-            request_id = service.check(manual=True)
+            request_id = service.check(
+                manual=True, include_prerelease=self._include_prerelease
+            )
         except Exception:  # noqa: BLE001 - 派发失败给出可重试错误
             self._finish()
             self._show_error(UpdateError("internal"))
@@ -270,7 +278,7 @@ class UpdateEntryController(QObject):
 
             dialog = UpdateCenterDialog(
                 on_download=self._on_download,
-                on_retry=self.request_check,
+                on_retry=lambda: self.request_check(self._include_prerelease),
             )
             dialog.finished.connect(self._on_dialog_finished)
         except Exception:  # noqa: BLE001 - 弹窗构建失败不应拖垮入口

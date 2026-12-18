@@ -161,9 +161,57 @@ def test_prerelease_detected_from_version_fallback(qapp: Any) -> None:
 
 
 def test_new_check_ignored_while_waiting(qapp: Any) -> None:
-    """等待确认期间不重复发起检查。"""
+    """等待确认期间同通道不重复发起检查。"""
     session, service = _session(qapp)
     _start_and_finish(session, service, _info(prerelease=True))
 
     session.start_check(include_prerelease=True)
     assert service.check_calls == [(True, True)]
+
+
+def test_prerelease_result_ignored_when_switch_off(qapp: Any) -> None:
+    """开关关闭时即使服务误回测试版也不展示、不下载。"""
+    session, service = _session(qapp)
+    available: list[object] = []
+    session.update_available.connect(available.append)
+    info = _info(prerelease=True)
+    service.check_finished.emit("req-1", True, info, None)
+    session.start_check(include_prerelease=False)
+    service.check_finished.emit("req-1", True, info, None)
+
+    assert service.check_calls == [(True, False)]
+    assert available == []
+    assert service.download_calls == []
+    assert session.snapshot()["state"] == "up_to_date"
+
+
+def test_channel_switch_rechecks_pending_prerelease(qapp: Any) -> None:
+    """关闭开关后，旧的待确认测试版结果被丢弃并按正式版通道重查。"""
+    session, service = _session(qapp)
+    info = _info(prerelease=True)
+    _start_and_finish(session, service, info)
+    assert session.snapshot()["state"] == STATE_UPDATE_AVAILABLE
+
+    session.start_check(include_prerelease=False)
+    assert service.check_calls == [(True, True), (True, False)]
+    assert session.snapshot()["state"] == "checking"
+    assert session.snapshot()["info"] is None
+
+    stable = _info(prerelease=False)
+    service.check_finished.emit("req-1", True, stable, None)
+    assert session.snapshot()["state"] == STATE_DOWNLOADING
+    assert service.download_calls == [stable]
+
+
+def test_dismiss_prerelease_result_clears_only_prerelease(qapp: Any) -> None:
+    """关闭开关时可清理等待确认的测试版结果，正式版结果不受影响。"""
+    session, service = _session(qapp)
+    _start_and_finish(session, service, _info(prerelease=True))
+
+    assert session.dismiss_prerelease_result() is True
+    assert session.snapshot()["state"] == "idle"
+
+    stable_session, stable_service = _session(qapp)
+    _start_and_finish(stable_session, stable_service, _info(prerelease=False))
+    assert stable_session.dismiss_prerelease_result() is False
+    assert stable_session.snapshot()["state"] == STATE_DOWNLOADING

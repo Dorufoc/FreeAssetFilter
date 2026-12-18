@@ -191,15 +191,15 @@ class TestIncludePrerelease:
         assert _pump_until(lambda: len(recorder.check_finished) == 1)
         assert bridge.check_calls[0]["include_prerelease"] is True
 
-    def test_default_keeps_startup_behaviour(
+    def test_default_only_checks_stable(
         self, service_factory: Callable[..., tuple[UpdateService, FakeBridge]]
     ) -> None:
-        """不传该参数时默认 True，保持启动检查的既有行为。"""
+        """不传该参数时默认 False，未显式开启测试版时只查正式发布版。"""
         service, bridge = service_factory()
         recorder = Recorder(service)
         service.check(False)
         assert _pump_until(lambda: len(recorder.check_finished) == 1)
-        assert bridge.check_calls[0]["include_prerelease"] is True
+        assert bridge.check_calls[0]["include_prerelease"] is False
 
 
 class TestStartupChannel:

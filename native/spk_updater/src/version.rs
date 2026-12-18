@@ -27,13 +27,15 @@ use crate::error::{AppError, ErrorCode};
 /// Update verdict carried by `check.result.reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateReason {
-    /// The remote semver is strictly newer than the local version.
+    /// The remote build is newer (later publication/build date, or a strictly
+    /// newer version when dates are unavailable/equal).
     NewerVersion,
-    /// Same semver but the remote build date is later (a rebuild).
+    /// Same version but the remote build date is later (a rebuild).
     Rebuild,
-    /// The local semver is strictly newer than the remote one.
+    /// The local build is newer (later local build date, or a strictly newer
+    /// local version when dates are unavailable/equal).
     LocalNewer,
-    /// Nothing to do: equal versions/dates or an incomparable local date.
+    /// Nothing to do: equal versions and dates.
     None,
 }
 
@@ -216,11 +218,13 @@ pub fn compare_tags(left: &str, right: &str) -> Result<Ordering, AppError> {
     Ok(parse_version(left)?.cmp(&parse_version(right)?))
 }
 
-/// Applies the plan's four-state update rule.
+/// Applies the four-state update rule with publication/build date as default.
 ///
-/// `remote > local` -> `newer_version`; equal versions with a later remote
-/// build date -> `rebuild`; `remote < local` -> `local_newer`; everything else
-/// (including a missing/invalid local date) -> `none`.
+/// Both dates available: a later remote date is always an update (same version
+/// -> `rebuild`, otherwise `newer_version`), and a later local date means
+/// `local_newer` regardless of version strings. When either date is missing or
+/// both dates are equal, version precedence decides. This keeps nightly builds
+/// comparable even if their version strings follow a different scheme.
 pub fn evaluate_update(
     local_version: &str,
     local_date: Option<&str>,
@@ -229,13 +233,23 @@ pub fn evaluate_update(
 ) -> Result<UpdateDecision, AppError> {
     let local = parse_version(local_version)?;
     let remote = parse_version(remote_version)?;
+    let version_order = remote.cmp(&local);
 
-    let reason = match remote.cmp(&local) {
-        Ordering::Greater => UpdateReason::NewerVersion,
-        Ordering::Less => UpdateReason::LocalNewer,
-        Ordering::Equal => match (parse_date(local_date), parse_date(remote_date)) {
-            (Some(local), Some(remote)) if remote > local => UpdateReason::Rebuild,
-            _ => UpdateReason::None,
+    let reason = match (parse_date(local_date), parse_date(remote_date)) {
+        (Some(local_day), Some(remote_day)) if remote_day > local_day => {
+            if version_order == Ordering::Equal {
+                UpdateReason::Rebuild
+            } else {
+                UpdateReason::NewerVersion
+            }
+        }
+        (Some(local_day), Some(remote_day)) if remote_day < local_day => {
+            UpdateReason::LocalNewer
+        }
+        _ => match version_order {
+            Ordering::Greater => UpdateReason::NewerVersion,
+            Ordering::Less => UpdateReason::LocalNewer,
+            Ordering::Equal => UpdateReason::None,
         },
     };
 
@@ -459,6 +473,42 @@ mod tests {
             .expect("decision");
         assert_eq!(decision.reason, UpdateReason::None);
         assert!(!decision.update_available);
+    }
+
+    #[test]
+    fn version_publish_date_takes_priority_over_version_strings() {
+        // A later remote build date wins even when its version string is lower.
+        let later_publish = evaluate_update(
+            "2.0.0",
+            Some("2026-12-10"),
+            "1.9.9",
+            Some("2026-12-11"),
+        )
+        .expect("decision");
+        assert_eq!(later_publish.reason, UpdateReason::NewerVersion);
+        assert!(later_publish.update_available);
+
+        // An older remote build is not newer even when its version string is higher.
+        let older_publish = evaluate_update(
+            "2.0.0",
+            Some("2026-12-10"),
+            "2.1.0",
+            Some("2026-12-09"),
+        )
+        .expect("decision");
+        assert_eq!(older_publish.reason, UpdateReason::LocalNewer);
+        assert!(!older_publish.update_available);
+
+        // Equal dates fall back to version precedence.
+        let same_date = evaluate_update(
+            "2.0.0",
+            Some("2026-12-10"),
+            "2.1.0",
+            Some("2026-12-10"),
+        )
+        .expect("decision");
+        assert_eq!(same_date.reason, UpdateReason::NewerVersion);
+        assert!(same_date.update_available);
     }
 
     #[test]

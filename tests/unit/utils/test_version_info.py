@@ -57,3 +57,32 @@ def test_missing_version_file_falls_back(monkeypatch: pytest.MonkeyPatch, tmp_pa
     )
     assert version_info.get_local_version() == "0.0.0"
     assert version_info.get_local_build_date() is None
+
+
+def test_frozen_layout_reads_full_nightly_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """打包态必须从 ``_internal`` 读取完整夜间版本号与构建日期。"""
+    import sys
+
+    from sopeek import _paths
+
+    bundle = tmp_path / "_internal"
+    bundle.mkdir()
+    (bundle / "SPKVERSION").write_text(
+        "v2.0.0.nightly-20261218\n2026-12-18\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "Sopeek.exe"))
+
+    assert version_info.get_local_version() == "2.0.0.nightly-20261218"
+    assert version_info.get_local_build_date() == "2026-12-18"
+    assert _paths.version_file() == bundle / "SPKVERSION"
+
+
+def test_app_logger_reports_full_local_version() -> None:
+    """启动日志中的版本必须与设置页同源，不能退化成未知或主版本号。"""
+    from sopeek.utils.app_logger import _get_app_info
+
+    assert _get_app_info()["version"] == version_info.get_local_version()

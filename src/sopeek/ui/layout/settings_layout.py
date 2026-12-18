@@ -3296,8 +3296,26 @@ class UpdateSettingsPage(QWidget):
         self.staged_changed.emit()
 
     def _on_prerelease_toggled(self, checked: bool) -> None:
-        """获取测试版开关：只影响本次会话后续的手动检查。"""
+        """获取测试版开关：影响本次会话后续的手动检查与当前测试版结果。
+
+        关闭开关时丢弃仍在等待确认/已跳过的测试版结果并恢复空闲态，
+        保证「没开开关只能看到正式发布版」。
+        """
         self._include_prerelease = bool(checked)
+        if self._include_prerelease:
+            return
+        session = self._update_session
+        if session is None:
+            return
+        dismiss = getattr(session, "dismiss_prerelease_result", None)
+        if not callable(dismiss):
+            return
+        try:
+            dismissed = bool(dismiss())
+        except Exception:  # noqa: BLE001 - 清理失败不应打断开关切换
+            dismissed = False
+        if dismissed:
+            self._render_idle()
 
     # ── 检查更新 session ─────────────────────────────────────────────
 
@@ -3425,6 +3443,18 @@ class UpdateSettingsPage(QWidget):
         state = str(snapshot.get("state") or "idle")
         info = snapshot.get("info")
         error = snapshot.get("error")
+
+        # 会话快照保留了上次检查的测试版通道：恢复展示时同步开关，
+        # 避免出现「开关关闭却展示测试版结果」的不一致。
+        if state != "idle" and "include_prerelease" in snapshot:
+            restored_include = bool(snapshot.get("include_prerelease"))
+            if restored_include != self._include_prerelease:
+                self._include_prerelease = restored_include
+                toggle = getattr(self, "_prerelease_toggle", None)
+                if toggle is not None:
+                    toggle.blockSignals(True)
+                    toggle.checked = restored_include
+                    toggle.blockSignals(False)
 
         if state == STATE_CHECKING:
             self._render_checking()
@@ -3780,6 +3810,7 @@ class ShortcutSettingsPage(QWidget):
         self,
         parent: QWidget | None = None,
         staging_cache: SettingsStagingCache | None = None,
+        lazy: bool = False,
     ) -> None:
         super().__init__(parent)
         self._staging_cache = staging_cache
@@ -3789,8 +3820,10 @@ class ShortcutSettingsPage(QWidget):
         self._buttons: dict[str, StyledButton] = {}
         self._value_labels: dict[str, QLabel] = {}
         self._filter_installed = False
+        self._lazy_build = bool(lazy)
 
         root = QVBoxLayout(self)
+        self._root_layout = root
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(SETTINGS_GROUP_GAP)
 
@@ -3816,9 +3849,33 @@ class ShortcutSettingsPage(QWidget):
         specs_by_group: dict[str, list] = {group: [] for group, _ in GROUP_ORDER}
         for spec in ACTION_SPECS:
             specs_by_group.setdefault(spec.group, []).append(spec)
+        self._specs_by_group = specs_by_group
+        self._pending_groups: list[tuple[str, str]] = list(GROUP_ORDER)
+        # 占位弹性空白保持在布局末尾：后续分组按 count()-1 插入其前，顺序与
+        # 同步构建完全一致。
+        root.addStretch(1)
 
-        for group, group_title in GROUP_ORDER:
-            specs = specs_by_group.get(group, [])
+        if not self._lazy_build:
+            while self._pending_groups:
+                self.build_next_group()
+        self.refresh_from_staging()
+
+    def has_pending_groups(self) -> bool:
+        """是否仍有未构建的快捷键分组（延迟构建用）。"""
+        return bool(self._pending_groups)
+
+    def build_next_group(self) -> bool:
+        """构建下一个快捷键分组；全部完成返回 True。
+
+        同步模式下构造期循环调用直到清空；延迟模式由宿主分帧调用，单次
+        只建一组，避免一次创建 63 行控件卡住加载动画。
+
+        Returns:
+            bool: 所有分组均已构建完成返回 True，否则 False。
+        """
+        while self._pending_groups:
+            group, group_title = self._pending_groups.pop(0)
+            specs = self._specs_by_group.get(group, [])
             if not specs:
                 continue
             block = SettingsBlock(title=group_title)
@@ -3843,9 +3900,13 @@ class ShortcutSettingsPage(QWidget):
                     self._value_labels[spec.action_id] = label
                     row.set_control(label)
                 block.body_layout.addWidget(row)
-            root.addWidget(block)
-        root.addStretch(1)
+            insert_at = max(0, self._root_layout.count() - 1)
+            self._root_layout.insertWidget(insert_at, block)
+            if not self._pending_groups:
+                self.refresh_from_staging()
+            return not self._pending_groups
         self.refresh_from_staging()
+        return True
 
     def _current_bindings(self) -> dict[str, str]:
         raw = self._staging_cache.get("shortcuts.bindings", {}) if self._staging_cache else {}
@@ -3969,7 +4030,21 @@ class SettingsLayout(QWidget):
     ``primary``，提交并关闭）。仅「确定」绑定提交事件（无「应用」按钮）。
     """
 
-    def __init__(self, parent=None, host_window: QWidget | None = None):
+    #: 延迟分阶段构建完成信号（仅 ``lazy=True`` 时在全部页就绪后发射一次）。
+    deferred_build_finished = Signal()
+
+    #: 固定设置页数量（通用 / 外观 / 快捷键 / 检查更新 / 关于）。
+    _PAGE_COUNT = 5
+
+    #: 延迟构建阶段之间的让出间隔（ms）：给加载动画留出绘制帧，避免长时间卡顿。
+    DEFERRED_STAGE_GAP_MS = 16
+
+    def __init__(
+        self,
+        parent=None,
+        host_window: QWidget | None = None,
+        lazy: bool = False,
+    ):
         """初始化设置布局。
 
         Args:
@@ -3977,9 +4052,31 @@ class SettingsLayout(QWidget):
             host_window: 宿主设置窗口（SettingsWindow）。设置窗口作为主窗口的
                 owned 子窗口时，QWidget.window() 返回的是主窗口而非设置窗口
                 本身，因此由创建方显式传入，供“应用”等需要整窗快照的逻辑使用。
+            lazy: 是否延迟分阶段构建五个设置页。默认 False 保持同步全量构建；
+                True 时构造函数只搭侧栏/内容区/底栏骨架与右侧占位卡片，页面由
+                :meth:`start_deferred_build` 在事件循环中逐页构建，供设置窗口
+                先显示「左侧栏 + 右侧加载占位」，再在后台补齐内容。
         """
         super().__init__(parent)
         self._host_window = host_window
+        self._lazy_build = bool(lazy)
+        self._deferred_build_started = False
+        self._deferred_build_done = not self._lazy_build
+        self._deferred_build_cancelled = False
+        self._deferred_build_index = 0
+        self._deferred_shortcut_filling = False
+        self._deferred_build_timer: QTimer | None = None
+        self._deferred_build_interval_ms = self.DEFERRED_STAGE_GAP_MS
+        self._pages_finalized = False
+        self._interaction_signals_connected = False
+        self._general_page = None
+        self._appearance_page = None
+        self._shortcut_page = None
+        self._update_page = None
+        self._about_page = None
+        # 延迟加载占位（右侧卡片 + 居中加载宿主），优先于页面构造显示。
+        self._loading_placeholder_card: QFrame | None = None
+        self._loading_host: QWidget | None = None
         # 暂存隔离层：快照 V2 全量，与主状态严格隔离
         self._staging_cache = SettingsStagingCache()
         _v2_boot = SettingsManagerV2()
@@ -4052,6 +4149,12 @@ class SettingsLayout(QWidget):
         self._sidebar.add_item("检查更新", icon_svg="check_update")
         self._sidebar.add_item("关于 Sopeek", icon_svg="about")
         self._sidebar.item_selected.connect(self._on_item_selected)
+        if self._lazy_build:
+            # 页面未就绪前侧栏保持完整外观但不响应点击：防止切到尚未构建的
+            # 页面，也让加载阶段事件循环只处理构建与动画所需的最小工作。
+            self._sidebar.setAttribute(
+                Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+            )
         main_layout.addWidget(self._sidebar)
 
         # ── 内容区（右侧） ──
@@ -4065,56 +4168,33 @@ class SettingsLayout(QWidget):
         # 使用 QStackedWidget 实现多页面切换
         self._stack = QStackedWidget()
         register_widget_qss(self._stack,("background: transparent; border: none;"))
+        if self._lazy_build:
+            # 构建期间只抑制右侧页面栈的绘制（占位卡片是 content_area 的独立
+            # 子控件，不受影响），避免半成品页面与加载动画争抢绘制/合成资源。
+            self._stack.setUpdatesEnabled(False)
+            self._stack.installEventFilter(self)
 
-        # 页面 0：通用（列表第一项；包进透明滚动区域，小窗口下可滚动访问）
-        self._general_page = GeneralSettingsPage(
-            staging_cache=self._staging_cache
-        )
-        general_scroll = self._wrap_page_in_scroll(self._general_page)
-        general_card = self._create_page_card(general_scroll)
-        general_scroll.attach_floating_bar_region(general_card)
-        self._stack.addWidget(general_card)
-
-        # 页面 1：外观（包进透明滚动区域，小窗口尺寸下内容可滚动访问）
-        self._appearance_page = AppearanceSettingsPage(staging_cache=self._staging_cache)
-        appearance_scroll = self._wrap_page_in_scroll(self._appearance_page)
-        appearance_card = self._create_page_card(appearance_scroll)
-        # 浮动滚动条锚定到外观卡片（#SettingsCard）右缘：右缘水平贴边、
-        # 上下内缩 10*dpi，与文件选择器/文件池浮动滚动条间距一致
-        appearance_scroll.attach_floating_bar_region(appearance_card)
-        self._stack.addWidget(appearance_card)
-
-        # 页面 2：快捷键（展示全部操作，仅组合键可改；写入暂存）
-        self._shortcut_page = ShortcutSettingsPage(
-            staging_cache=self._staging_cache
-        )
-        shortcut_scroll = self._wrap_page_in_scroll(self._shortcut_page)
-        shortcut_card = self._create_page_card(shortcut_scroll)
-        shortcut_scroll.attach_floating_bar_region(shortcut_card)
-        self._stack.addWidget(shortcut_card)
-
-        # 页面 3：检查更新（版本信息 + 手动检查 + 更新选项；包进滚动区）
-        self._update_page = UpdateSettingsPage(
-            staging_cache=self._staging_cache
-        )
-        update_scroll = self._wrap_page_in_scroll(self._update_page)
-        update_card = self._create_page_card(update_scroll)
-        update_scroll.attach_floating_bar_region(update_card)
-        self._stack.addWidget(update_card)
-
-        # 页面 4：关于Sopeek（居中身份区 + 外链；包进滚动区，
-        # 小窗口下可滚动访问，默认尺寸下内容居中且不出现滚动条）
-        self._about_page = AboutSettingsPage()
-        about_scroll = self._wrap_page_in_scroll(self._about_page)
-        about_card = self._create_page_card(about_scroll)
-        about_scroll.attach_floating_bar_region(about_card)
-        self._about_page_index = self._stack.addWidget(about_card)
+        # 页面 0-4：同步模式在构造期全部建好；延迟模式由
+        # start_deferred_build 在事件循环中逐页构建（每页一次让出）。
+        if not self._lazy_build:
+            for page_index in range(self._PAGE_COUNT):
+                self._build_page(page_index)
 
         content_layout.addWidget(self._stack, stretch=1)
 
         # ── 底部按钮栏（关于页无可提交项，选中该页时隐藏） ──
         self._bottom_bar = self._create_bottom_buttons()
+        if self._lazy_build:
+            # 页面未就绪时禁止误触底栏（尤其避免「保存/重置」访问尚未构建的页）。
+            self._bottom_bar.setAttribute(
+                Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+            )
         content_layout.addWidget(self._bottom_bar)
+
+        # 延迟模式先铺右侧加载占位卡片（布局与终态页面卡片完全一致，作为
+        # 「下面区域」的占位，保证窗口/标题栏/侧栏几何从一开始就稳定）。
+        if self._lazy_build:
+            self._build_loading_placeholder()
 
         # 应用初始样式
         self._refresh_styles()
@@ -4123,9 +4203,12 @@ class SettingsLayout(QWidget):
 
         self.setLayout(main_layout)
 
-        # 默认选中第一项（通用）
-        self._stack.setCurrentIndex(0)
-        self._sync_bottom_bar(0)
+        if not self._lazy_build:
+            self._finish_pages_build()
+        else:
+            # 空栈/页面陆续加入期间：保持底栏可见并预留内容区底边距。
+            self._sync_bottom_bar(0)
+            self._sync_loading_placeholder_geometry()
 
         # 主题切换时刷新内容区背景（生效值变化 + 偏好变化均需刷新，
         # 后者覆盖生效值不变但分段需切换的场景，如 白天→跟随系统且系统正为浅色）。
@@ -4138,24 +4221,328 @@ class SettingsLayout(QWidget):
         except Exception as exc:
             debug(f"主题模式信号连接失败（设置页可能不随系统主题刷新）：{exc}")
 
-        # 外观实时预览 + 「有更改未保存」提示连线（失败仅告警，不影响可用性）。
+    @property
+    def loading_host(self) -> QWidget | None:
+        """加载占位卡片内的宿主控件（加载动画/原生环挂载点）；就绪后为 None。"""
+        return self._loading_host
+
+    @property
+    def loading_placeholder_card(self) -> QFrame | None:
+        """右侧加载占位卡片；页面就绪并淡出后为 None。"""
+        return self._loading_placeholder_card
+
+    @property
+    def pages_ready(self) -> bool:
+        """五个设置页是否已全部构建并完成结算。"""
+        return self._pages_finalized
+
+    def _build_loading_placeholder(self) -> None:
+        """创建右侧加载占位卡片（与页面卡片同尺寸同圆角样式）。
+
+        占位卡片不加入 ``_stack``，而是作为 ``_content_area`` 的独立子控件
+        覆盖在栈区域上方：这样 ``_stack`` 的页面索引仍从 0 开始与侧栏一一
+        对应，页面在占位下方逐页加入也不会改变层叠关系。
+        """
+        card = QFrame(self._content_area)
+        card.setObjectName("SettingsCard")
+        card.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(20, 20, 20, 20)
+        card_layout.setSpacing(0)
+
+        host = QWidget(card)
+        host.setObjectName("SettingsLoadingHost")
+        host_layout = QVBoxLayout(host)
+        host_layout.setContentsMargins(0, 0, 0, 0)
+        host_layout.setSpacing(0)
+        # 上下等量弹性空白：外部用 insertWidget(1, widget, alignment=Center)
+        # 插入的加载控件天然水平/垂直居中。
+        host_layout.addStretch(1)
+        host_layout.addStretch(1)
+        card_layout.addWidget(host, stretch=1)
+
+        self._loading_placeholder_card = card
+        self._loading_host = host
         try:
-            # 即时项（深色模式 / 主题色 / 背景模式）：首击立即预览，
-            # 连点由去抖定时器合并成一次补发。
-            self._appearance_page.appearance_changed.connect(
-                self._request_appearance_preview
+            card.show()
+            card.raise_()
+        except RuntimeError:
+            pass
+
+    def set_loading_widget(self, widget: QWidget) -> None:
+        """把加载控件（如 ``StyledLoading``）放入占位卡片正中央。
+
+        Args:
+            widget: 要挂载到占位宿主的加载控件；调用方保留其引用。
+        """
+        host = self._loading_host
+        if host is None:
+            return
+        host_layout = host.layout()
+        if host_layout is None:
+            return
+        host_layout.insertWidget(
+            1, widget, 0, Qt.AlignmentFlag.AlignCenter
+        )
+
+    def _sync_loading_placeholder_geometry(self) -> None:
+        """让占位卡片始终精确覆盖右侧页面栈区域（不随内容加载跳动）。"""
+        card = self._loading_placeholder_card
+        if card is None:
+            return
+        try:
+            geo = self._stack.geometry()
+            if geo.width() > 0 and geo.height() > 0:
+                card.setGeometry(geo)
+                card.raise_()
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """跟踪右侧栈的尺寸/位置变化，保持加载占位与终态卡片完全重合。"""
+        if (
+            watched is getattr(self, "_stack", None)
+            and self._loading_placeholder_card is not None
+            and event.type()
+            in (
+                QEvent.Type.Resize,
+                QEvent.Type.Move,
+                QEvent.Type.Show,
             )
-            # 拖动类（模糊度 / 透明度滑块、色板拖动）：纯末尾合并，
-            # 拖动过程不逐帧重下发背景层。
-            self._appearance_page.appearance_params_changed.connect(
-                self._request_appearance_params_preview
+        ):
+            self._sync_loading_placeholder_geometry()
+        return super().eventFilter(watched, event)
+
+    def _reveal_loading_placeholder(self) -> None:
+        """页面就绪后立即移除加载占位。
+
+        不再对占位卡片做透明度淡出：占位卡片与下方页面卡片都是半透明
+        面板色（如 rgba(255,255,255,0.047)），淡出叠层期间两层半透明背景
+        会叠加成一块更亮的矩形并闪现；直接替换为完整页面更干净稳定。
+        """
+        self._remove_loading_placeholder()
+
+    def _remove_loading_placeholder(self) -> None:
+        """销毁加载占位卡片与宿主（幂等）。"""
+        card = self._loading_placeholder_card
+        self._loading_placeholder_card = None
+        self._loading_host = None
+        if card is None:
+            return
+        try:
+            card.hide()
+            card.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _build_page(self, index: int) -> None:
+        """构建指定索引的设置页并包进滚动区与卡片加入内容栈。
+
+        Args:
+            index: 页面索引（0 通用 / 1 外观 / 2 快捷键 / 3 检查更新 / 4 关于）。
+        """
+        if index == 0:
+            # 页面 0：通用（列表第一项；包进透明滚动区域，小窗口下可滚动访问）
+            self._general_page = GeneralSettingsPage(
+                staging_cache=self._staging_cache
             )
-            self._appearance_page.staged_changed.connect(self._update_dirty_hint)
-            self._general_page.staged_changed.connect(self._update_dirty_hint)
-            self._shortcut_page.staged_changed.connect(self._update_dirty_hint)
-            self._update_page.staged_changed.connect(self._update_dirty_hint)
-        except Exception as exc:
-            debug(f"设置页实时预览信号连接失败：{exc}")
+            general_scroll = self._wrap_page_in_scroll(self._general_page)
+            general_card = self._create_page_card(general_scroll)
+            general_scroll.attach_floating_bar_region(general_card)
+            self._stack.addWidget(general_card)
+        elif index == 1:
+            # 页面 1：外观（包进透明滚动区域，小窗口尺寸下内容可滚动访问）
+            self._appearance_page = AppearanceSettingsPage(
+                staging_cache=self._staging_cache
+            )
+            appearance_scroll = self._wrap_page_in_scroll(self._appearance_page)
+            appearance_card = self._create_page_card(appearance_scroll)
+            # 浮动滚动条锚定到外观卡片（#SettingsCard）右缘：右缘水平贴边、
+            # 上下内缩 10*dpi，与文件选择器/文件池浮动滚动条间距一致
+            appearance_scroll.attach_floating_bar_region(appearance_card)
+            self._stack.addWidget(appearance_card)
+        elif index == 2:
+            # 页面 2：快捷键（展示全部操作，仅组合键可改；写入暂存）
+            self._shortcut_page = ShortcutSettingsPage(
+                staging_cache=self._staging_cache,
+                lazy=self._lazy_build,
+            )
+            shortcut_scroll = self._wrap_page_in_scroll(self._shortcut_page)
+            shortcut_card = self._create_page_card(shortcut_scroll)
+            shortcut_scroll.attach_floating_bar_region(shortcut_card)
+            self._stack.addWidget(shortcut_card)
+        elif index == 3:
+            # 页面 3：检查更新（版本信息 + 手动检查 + 更新选项；包进滚动区）
+            self._update_page = UpdateSettingsPage(
+                staging_cache=self._staging_cache
+            )
+            update_scroll = self._wrap_page_in_scroll(self._update_page)
+            update_card = self._create_page_card(update_scroll)
+            update_scroll.attach_floating_bar_region(update_card)
+            self._stack.addWidget(update_card)
+        elif index == 4:
+            # 页面 4：关于Sopeek（居中身份区 + 外链；包进滚动区，
+            # 小窗口下可滚动访问，默认尺寸下内容居中且不出现滚动条）
+            self._about_page = AboutSettingsPage()
+            about_scroll = self._wrap_page_in_scroll(self._about_page)
+            about_card = self._create_page_card(about_scroll)
+            about_scroll.attach_floating_bar_region(about_card)
+            self._about_page_index = self._stack.addWidget(about_card)
+
+    def _finish_pages_build(self) -> None:
+        """页面全部就绪后结算首屏页、底栏与交互信号（幂等）。"""
+        if self._pages_finalized:
+            return
+        self._pages_finalized = True
+        self._deferred_build_done = True
+        if self._lazy_build:
+            # 延迟构建期间主题可能已切换：各页就绪后统一按当前主题刷新一次。
+            self._refresh_styles()
+            # 页面已全部就绪：放开右侧栈绘制与侧栏/底栏交互，再淡出占位。
+            self._stack.setUpdatesEnabled(True)
+            self._stack.update()
+            self._sidebar.setAttribute(
+                Qt.WidgetAttribute.WA_TransparentForMouseEvents, False
+            )
+            if self._bottom_bar is not None:
+                self._bottom_bar.setAttribute(
+                    Qt.WidgetAttribute.WA_TransparentForMouseEvents, False
+                )
+        # 默认选中第一项（通用）
+        self._stack.setCurrentIndex(0)
+        self._sync_bottom_bar(0)
+        if not self._interaction_signals_connected:
+            self._interaction_signals_connected = True
+            # 外观实时预览 + 「有更改未保存」提示连线（失败仅告警，不影响可用性）。
+            try:
+                appearance = getattr(self, "_appearance_page", None)
+                general = getattr(self, "_general_page", None)
+                shortcut = getattr(self, "_shortcut_page", None)
+                update = getattr(self, "_update_page", None)
+                if appearance is not None:
+                    # 即时项（深色模式 / 主题色 / 背景模式）：首击立即预览，
+                    # 连点由去抖定时器合并成一次补发。
+                    appearance.appearance_changed.connect(
+                        self._request_appearance_preview
+                    )
+                    # 拖动类（模糊度 / 透明度滑块、色板拖动）：纯末尾合并，
+                    # 拖动过程不逐帧重下发背景层。
+                    appearance.appearance_params_changed.connect(
+                        self._request_appearance_params_preview
+                    )
+                    appearance.staged_changed.connect(self._update_dirty_hint)
+                if general is not None:
+                    general.staged_changed.connect(self._update_dirty_hint)
+                if shortcut is not None:
+                    shortcut.staged_changed.connect(self._update_dirty_hint)
+                if update is not None:
+                    update.staged_changed.connect(self._update_dirty_hint)
+            except Exception as exc:
+                debug(f"设置页实时预览信号连接失败：{exc}")
+        if self._lazy_build:
+            # 先通知宿主（同步请求原生圆环淡出），再开始占位卡片淡出，
+            # 两条淡出同长同时起步，结束即露出完整首屏页面。
+            try:
+                self.deferred_build_finished.emit()
+            finally:
+                self._reveal_loading_placeholder()
+
+    def start_deferred_build(self, interval_ms: int | None = None) -> None:
+        """启动延迟逐页构建（仅 ``lazy=True``；幂等）。
+
+        Args:
+            interval_ms: 相邻两页之间的让出间隔（毫秒）；缺省用
+                :attr:`DEFERRED_STAGE_GAP_MS`。间隔用于让加载动画获得绘制帧。
+        """
+        if not self._lazy_build or self._deferred_build_done:
+            return
+        if self._deferred_build_started or self._deferred_build_cancelled:
+            return
+        self._deferred_build_started = True
+        if interval_ms is not None:
+            self._deferred_build_interval_ms = max(0, int(interval_ms))
+        if self._deferred_build_timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._run_next_deferred_page)
+            self._deferred_build_timer = timer
+        self._deferred_build_timer.start(0)
+
+    def cancel_deferred_build(self) -> None:
+        """取消尚未完成的延迟构建（窗口关闭时调用；幂等）。"""
+        self._deferred_build_cancelled = True
+        timer = self._deferred_build_timer
+        if timer is not None:
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
+
+    def _run_next_deferred_page(self) -> None:
+        """构建下一分片（设置页或快捷键分组）；全部完成后结算并通知宿主。"""
+        if self._deferred_build_done or self._deferred_build_cancelled:
+            return
+        # 快捷键页较重：按分组拆成多个分片，每片之间让出绘制帧。
+        if self._deferred_shortcut_filling:
+            page = self._shortcut_page
+            if page is None:
+                self._deferred_shortcut_filling = False
+            else:
+                started = time.perf_counter()
+                try:
+                    done = page.build_next_group()
+                except Exception as exc:  # noqa: BLE001 - 分组失败跳过剩余
+                    warning(f"快捷键页延迟构建失败：{exc}")
+                    done = True
+                debug(
+                    "[设置窗口] 快捷键分组构建: "
+                    f"{(time.perf_counter() - started) * 1000:.0f}ms"
+                )
+                if not done:
+                    self._schedule_next_deferred_stage()
+                    return
+                self._deferred_shortcut_filling = False
+            if self._deferred_build_index >= self._PAGE_COUNT:
+                self._finish_pages_build()
+            else:
+                self._schedule_next_deferred_stage()
+            return
+        index = self._deferred_build_index
+        if index >= self._PAGE_COUNT:
+            self._finish_pages_build()
+            return
+        started = time.perf_counter()
+        try:
+            self._build_page(index)
+        except Exception as exc:  # noqa: BLE001 - 单页失败不阻塞其余页面
+            warning(f"设置页延迟构建失败（page={index}）：{exc}")
+        debug(
+            f"[设置窗口] 设置页构建 page={index}: "
+            f"{(time.perf_counter() - started) * 1000:.0f}ms"
+        )
+        self._deferred_build_index = index + 1
+        if index == 2:
+            page = self._shortcut_page
+            pending = getattr(page, "has_pending_groups", None) if page is not None else None
+            if callable(pending) and pending():
+                self._deferred_shortcut_filling = True
+        if self._deferred_build_cancelled or self._deferred_build_done:
+            return
+        if (
+            not self._deferred_shortcut_filling
+            and self._deferred_build_index >= self._PAGE_COUNT
+        ):
+            self._finish_pages_build()
+            return
+        self._schedule_next_deferred_stage()
+
+    def _schedule_next_deferred_stage(self) -> None:
+        """排定下一个延迟构建分片（定时器缺失时直接收尾）。"""
+        timer = self._deferred_build_timer
+        if timer is not None:
+            timer.start(max(0, self._deferred_build_interval_ms))
+        else:
+            self._finish_pages_build()
 
     def _wrap_page_in_scroll(self, page: QWidget) -> _FloatingScrollArea:
         """将设置页包进浮动滚动条滚动区（styled 滚动条 + 丝滑滚动）。"""
@@ -4196,13 +4583,25 @@ class SettingsLayout(QWidget):
         fill_color = tm.qss_color(tm.panel_fill)
         border_color = tm.qss_color(tm.panel_border)
 
-        register_widget_qss(self._stack,(f"""
+        card_qss = f"""
             #SettingsCard {{
                 background-color: {fill_color};
                 border: 1px solid {border_color};
                 border-radius: 8px;
             }}
-        """))
+        """
+        register_widget_qss(self._stack, card_qss)
+        if self._loading_placeholder_card is not None:
+            # 占位卡片不在 _stack 内：单独注册同款卡片样式，保证外观与
+            # 终态页面卡片逐像素一致（加载完成替换时无边框/底色跳变）。
+            register_widget_qss(self._loading_placeholder_card, card_qss)
+        if self._loading_host is not None:
+            # 宿主必须完全透明：它叠在占位卡片（#SettingsCard）之上，若给
+            # 宿主再铺一层半透明面板色会与卡片底色叠加，出现可见的矩形色块。
+            register_widget_qss(
+                self._loading_host,
+                "background: transparent; border: none;",
+            )
         register_widget_qss(self._content_area,("background-color: transparent; border: none;"))
 
         # 底栏「有更改未保存」提示按语义 warning 色重注册（随主题变化）。
@@ -4233,6 +4632,9 @@ class SettingsLayout(QWidget):
 
     def _on_item_selected(self, index: int, label: str) -> None:
         """侧边栏导航项选中回调（按页序方向播放切页过渡）。"""
+        if self._lazy_build and not self._pages_finalized:
+            # 页面仍在后台构建：忽略切页请求，保持占位页与首项高亮一致。
+            return
         self._switch_page(index)
 
     def _switch_page(self, index: int) -> None:
@@ -4614,6 +5016,8 @@ class SettingsLayout(QWidget):
         外观项为实时项：重置后同步做一次实时预览，保持 ``tm`` 与暂存默认值
         一致（否则关闭时自动保存会把默认值写入磁盘而运行态仍是旧外观）。
         """
+        if not self._pages_finalized:
+            return
         self._staging_cache.reset_to_defaults(copy.deepcopy(DEFAULT_SETTINGS_V2))
         self._appearance_page.refresh_from_staging()
         self._general_page.refresh_from_staging()
@@ -4630,6 +5034,8 @@ class SettingsLayout(QWidget):
 
     def _on_cancel_clicked(self) -> None:
         """取消按钮 — 回滚实时预览的外观至打开时状态，丢弃暂存并关闭。"""
+        if not self._pages_finalized:
+            return
         self._flush_appearance_preview()
         try:
             # 以「本次是否下发过预览」判定，而非暂存脏标记：外观改回原值后
@@ -4652,6 +5058,8 @@ class SettingsLayout(QWidget):
 
     def _on_confirm_clicked(self) -> None:
         """确定按钮 — 提交事件（立即应用并关闭设置窗口）。"""
+        if not self._pages_finalized:
+            return
         if self._submit_settings(close_after=False):
             self._submitted = True
             self._close_host_window()
@@ -5025,6 +5433,8 @@ class SettingsLayout(QWidget):
         Returns:
             bool: 提交成功返回 True，失败返回 False。
         """
+        if not self._pages_finalized:
+            return False
         t0 = time.perf_counter()
         # 提交前先补发去抖窗口内未下发的最后外观状态，保证运行态 = 待落盘态。
         self._flush_appearance_preview()
@@ -5664,10 +6074,15 @@ class SettingsLayout(QWidget):
         if dirty:
             self._staging_cache.discard()
             try:
-                self._appearance_page.refresh_from_staging()
-                self._general_page.refresh_from_staging()
-                self._shortcut_page.refresh_from_staging()
-                self._update_page.refresh_from_staging()
+                for attr in (
+                    "_appearance_page",
+                    "_general_page",
+                    "_shortcut_page",
+                    "_update_page",
+                ):
+                    page = getattr(self, attr, None)
+                    if page is not None:
+                        page.refresh_from_staging()
             except Exception as exc:
                 debug(f"关闭钩子刷新页面失败：{exc}")
 

@@ -113,6 +113,8 @@ class InlineUpdateSession(QObject):
         self._pending_claim = False
         self._checking_shown_at = 0.0
         self._download_id: Optional[str] = None
+        # 最近一次检查是否纳入测试版；用于开关切换后清理/重查。
+        self._include_prerelease = False
 
     # ------------------------------------------------------------------
     # 公开入口
@@ -127,15 +129,21 @@ class InlineUpdateSession(QObject):
         """发起或加入一次手动检查；检查/下载在途时忽略重复调用。
 
         Args:
-            include_prerelease: 是否把 GitHub 预发布版纳入检查。默认 ``False``，
-                设置页「检查更新」页按「获取测试版」开关传入。
+            include_prerelease: 是否把 GitHub 预发布版（含 nightly）纳入检查。
+                默认 ``False``，设置页「检查更新」页按「获取测试版」开关传入。
+                开关关闭后若此前展示的是测试版结果，会丢弃旧结果并重新检查。
         """
         if self._disposed or self._state == STATE_CHECKING:
             return
-        if self._state == STATE_UPDATE_AVAILABLE:
-            return
         if self._download_id is not None:
             return
+        include = bool(include_prerelease)
+        if self._state == STATE_UPDATE_AVAILABLE:
+            if include == self._include_prerelease:
+                return
+            # 开关通道变化：丢弃旧结果后按新通道重新检查。
+            self._reset_check_state()
+        self._include_prerelease = include
 
         self._info = None
         self._error = None
@@ -162,7 +170,7 @@ class InlineUpdateSession(QObject):
 
         try:
             request_id = service.check(
-                manual=True, include_prerelease=bool(include_prerelease)
+                manual=True, include_prerelease=include
             )
         except Exception:  # noqa: BLE001 - 派发失败给出可重试错误
             self._schedule_check_error(UpdateError("internal"))
@@ -183,7 +191,32 @@ class InlineUpdateSession(QObject):
             "downloaded": self._downloaded,
             "total": self._total,
             "installer_path": self._installer_path,
+            "include_prerelease": self._include_prerelease,
         }
+
+    def _reset_check_state(self) -> None:
+        """清空检查结果状态（保留下载在途引用由调用方保证）。"""
+        self._state = STATE_IDLE
+        self._info = None
+        self._error = None
+        self._installer_path = ""
+        self._downloaded = 0
+        self._total = 0
+
+    def dismiss_prerelease_result(self) -> bool:
+        """丢弃等待确认/已跳过的测试版结果，返回是否发生了清理。
+
+        开关关闭时调用，确保页面上不会残留测试版的更新提示。
+        """
+        if self._disposed or self._state not in (
+            STATE_UPDATE_AVAILABLE,
+            STATE_UPDATE_SKIPPED,
+        ):
+            return False
+        if not _is_prerelease_update(self._info):
+            return False
+        self._reset_check_state()
+        return True
 
     def start_pending_download(self) -> bool:
         """下载当前等待确认的测试版更新。
@@ -371,6 +404,13 @@ class InlineUpdateSession(QObject):
             return
 
         if bool(getattr(info, "update_available", False)):
+            if not self._include_prerelease and _is_prerelease_update(info):
+                # 双保险：开关关闭时服务误回测试版也不展示、不下载。
+                self._state = STATE_UP_TO_DATE
+                self._info = None
+                self._error = None
+                self.up_to_date.emit(None)
+                return
             self._info = info
             self._error = None
             self._downloaded = 0

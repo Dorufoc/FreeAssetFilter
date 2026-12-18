@@ -128,6 +128,8 @@ class FakeInlineSession:
         self.pending_download_calls = 0
         self.skip_calls = 0
         self.disposed = False
+        self.dismiss_calls = 0
+        self.dismiss_result = False
 
     def start_check(self, include_prerelease: bool = False) -> None:
         self.start_calls.append(bool(include_prerelease))
@@ -139,6 +141,10 @@ class FakeInlineSession:
     def skip_pending_update(self) -> bool:
         self.skip_calls += 1
         return True
+
+    def dismiss_prerelease_result(self) -> bool:
+        self.dismiss_calls += 1
+        return self.dismiss_result
 
 
 def test_check_button_starts_session_directly(
@@ -152,12 +158,52 @@ def test_check_button_starts_session_directly(
         lambda self: session,
     )
 
+    page._prerelease_toggle.checked = False
     page._check_button.click()
     assert session.start_calls == [False]
 
     page._prerelease_toggle.checked = True
     page._check_button.click()
     assert session.start_calls == [False, True]
+
+
+def test_turning_prerelease_off_discards_pending_nightly_result(
+    page: sl_mod.UpdateSettingsPage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """关闭「获取测试版」后必须丢弃待确认的测试版结果并恢复空闲态。"""
+    session = FakeInlineSession()
+    session.dismiss_result = True
+    monkeypatch.setattr(
+        sl_mod.UpdateSettingsPage,
+        "_ensure_update_session",
+        lambda self: session,
+    )
+    page._prerelease_toggle.checked = True
+    page._update_session = session
+    page._prerelease_toggle.checked = False
+
+    assert session.dismiss_calls == 1
+    assert page._status_label.text() == sl_mod.UPDATE_STATUS_IDLE_TEXT
+    assert page._pending_actions.isVisible() is False
+
+
+def test_version_label_keeps_full_nightly_version(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """设置页必须完整显示含夜间后缀的真实版本号，而不是只显示主版本号。"""
+    monkeypatch.setattr(
+        sl_mod, "get_local_version", lambda: "2.0.0.nightly-20261218"
+    )
+    monkeypatch.setattr(sl_mod, "get_local_build_date", lambda: "2026-12-18")
+    widget = sl_mod.UpdateSettingsPage(staging_cache=_make_cache())
+    try:
+        assert widget._version_value_label.text() == "v2.0.0.nightly-20261218"
+        assert "2026-12-18" in widget._version_value_label.toolTip()
+        assert widget._prerelease_toggle.checked is True
+    finally:
+        widget.close()
+        widget.deleteLater()
+        qapp.processEvents()
 
 
 def test_check_button_unavailable_component(

@@ -147,9 +147,26 @@ def launcher_dir() -> Path:
 def version_file() -> Path:
     """返回版本号文件 ``SPKVERSION`` 的路径。
 
+    源码态位于仓库根；PyInstaller onedir 冻结态随包数据位于 ``_internal``，
+    因此按 ``_MEIPASS``、``_MEIPASS/_internal``、exe 所在目录依次探测，
+    找不到时回退到 ``repo_root()/SPKVERSION``。
+
     Returns:
-        Path: 仓库根（源码态）或 exe 所在目录（冻结态）下的 ``SPKVERSION``。
+        Path: 实际存在的 ``SPKVERSION`` 路径（或回退候选）。
     """
+    if getattr(os.sys, "frozen", False):
+        candidates: List[Path] = []
+        meipass = getattr(os.sys, "_MEIPASS", "")
+        if meipass:
+            bundle_root = Path(meipass)
+            candidates.extend(
+                [bundle_root / "SPKVERSION", bundle_root / "_internal" / "SPKVERSION"]
+            )
+        candidates.append(repo_root() / "SPKVERSION")
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return candidates[-1]
     return repo_root() / "SPKVERSION"
 
 
