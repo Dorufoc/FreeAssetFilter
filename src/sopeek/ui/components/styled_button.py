@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtWidgets import QPushButton, QSizePolicy
-from PySide6.QtCore import Qt, QRectF, QPropertyAnimation, QEasingCurve, Property
+from PySide6.QtCore import Qt, QRectF, QSize, QPropertyAnimation, QEasingCurve, Property
 from PySide6.QtGui import QPainter, QColor, QPaintEvent, QFont, QPen, QFontMetrics, QPainterPath
 from PySide6.QtSvg import QSvgRenderer
 from pathlib import Path
@@ -350,24 +350,61 @@ class StyledButton(QPushButton):
         else:
             base_h = 28 if self._size == "sm" else (40 if self._size == "lg" else 32)
             self.setMinimumHeight(int(base_h * 1.2))
-            # Set minimum width based on text + padding to prevent squeezing
-            text = self.text()
-            if text:
-                font = QFont("Microsoft YaHei UI", config["font_size"], QFont.Normal)
-                fm = QFontMetrics(font)
-                text_w = fm.horizontalAdvance(text)
-                padding = config["padding_h"] * 2
-                icon_extra = 0
-                if self._svg_icon_path:
-                    # SVG 图标 + 文字：图标与字号接近；锚点内嵌时左右各留 4px。
-                    icon_size = config["font_size"] + 1
-                    if self._icon_anchor and self._icon_anchor in text:
-                        icon_extra = icon_size + 8
-                    else:
-                        icon_extra = icon_size + 6
-                elif self._icon:
-                    icon_extra = max(config["font_size"], 14) + 8
-                self.setMinimumWidth(text_w + padding + icon_extra)
+            self._sync_text_minimum_width()
+
+    def _content_min_width(self, text: str) -> int:
+        """按 paintEvent 的实际绘制字体与内边距计算文本所需最小宽度。
+
+        绘制使用 ``SIZE_CONFIG`` 的字号（Microsoft YaHei UI），而非控件当前
+        字体（通常更小），尺寸约束必须对齐绘制字体，否则换成长文案（如快捷键
+        捕获提示）时按钮宽度会小于文字实际占用而被裁切。
+        """
+        config = self.SIZE_CONFIG[self._size]
+        font = QFont("Microsoft YaHei UI", config["font_size"], QFont.Normal)
+        fm = QFontMetrics(font)
+        lines = text.splitlines() or [text]
+        text_w = max(fm.horizontalAdvance(line) for line in lines)
+        padding = config["padding_h"] * 2
+        icon_extra = 0
+        if self._svg_icon_path and text:
+            # SVG 图标 + 文字：图标与字号接近；锚点内嵌时左右各留 4px。
+            icon_size = config["font_size"] + 1
+            if self._icon_anchor and self._icon_anchor in text:
+                icon_extra = icon_size + 8
+            else:
+                icon_extra = icon_size + 6
+        elif self._icon and text:
+            icon_extra = max(config["font_size"], 14) + 8
+        return text_w + padding + icon_extra
+
+    def _sync_text_minimum_width(self) -> None:
+        """文本变化时同步最小宽度，保证完整显示不被裁切。"""
+        text = self.text()
+        if text:
+            self.setMinimumWidth(self._content_min_width(text))
+        else:
+            self.setMinimumWidth(0)
+        self.updateGeometry()
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        # 图标独占/块级按钮的尺寸由 fixedSize 或 Expanding 策略决定，不参与文本宽度约束
+        if not hasattr(self, "_size"):
+            return
+        is_icon_only = (self._icon or self._svg_icon_path) and not text
+        if is_icon_only or self._block:
+            self.updateGeometry()
+            return
+        self._sync_text_minimum_width()
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if not hasattr(self, "_size"):
+            return hint
+        text = self.text()
+        if not text or self._block:
+            return hint
+        return QSize(max(hint.width(), self._content_min_width(text)), hint.height())
 
     def _get_colors(self) -> dict:
         color_map = self._get_color_map()
