@@ -1290,12 +1290,13 @@ class VideoPlayerLayout(QWidget):
         # 进度显示初始化的重试计数（每次文件加载重置，见 _on_file_loaded）
         self._progress_init_attempts = 0
 
-        # 进度条交互防抖动控制（参考旧 PlayerControlBar 模式）
+        # 进度条交互节流控制：拖动期间以 120ms 节流实时预览帧，松手时立即提交最终精准 seek
         self._user_interacting = False
         self._pending_seek_value: Optional[float] = None
+        self._last_seek_sent_pos: Optional[float] = None
         self._seek_debounce_timer = QTimer(self)
         self._seek_debounce_timer.setSingleShot(True)
-        self._seek_debounce_timer.setInterval(250)
+        self._seek_debounce_timer.setInterval(120)
         self._seek_debounce_timer.timeout.connect(self._flush_pending_seek)
 
         # 音量拖动合并控制：滑块 valueChanged 每一步都会让 UI 线程同步等待
@@ -1539,6 +1540,10 @@ class VideoPlayerLayout(QWidget):
         new_position = min(current_position + seconds, duration)
         result = self._mpv_manager.seek(new_position, component_id=self._component_id)
         if result:
+            self._current_position = new_position
+            if duration > 0:
+                self._player_bar.set_current_time(self._format_time(new_position))
+                self._player_bar.notify_seek_target(new_position, duration)
             self._player_bar.show_seek_osd(new_position, duration, "forward")
         return result
 
@@ -1558,6 +1563,10 @@ class VideoPlayerLayout(QWidget):
         new_position = max(current_position - seconds, 0.0)
         result = self._mpv_manager.seek(new_position, component_id=self._component_id)
         if result:
+            self._current_position = new_position
+            if duration > 0:
+                self._player_bar.set_current_time(self._format_time(new_position))
+                self._player_bar.notify_seek_target(new_position, duration)
             self._player_bar.show_seek_osd(new_position, duration, "backward")
         return result
 
@@ -1698,10 +1707,9 @@ class VideoPlayerLayout(QWidget):
     # ── Signal Handlers ──
 
     def _on_position_changed(self, position: float, duration: float) -> None:
-        """MPV 位置变化 → 更新进度条和时间显示
+        """MPV 位置变化 → 喂入平滑播放时钟并按需更新时间显示。
 
-        参考旧 PlayerControlBar 的模式：用户拖动进度条时不更新进度显示，
-        避免 MPV 信号与用户拖动手感冲突。
+        用户拖动进度条时不更新进度显示，避免 MPV 信号与拖动手感冲突。
         """
         self._current_position = position
         self._duration = duration
@@ -1709,7 +1717,7 @@ class VideoPlayerLayout(QWidget):
             self._player_bar.set_current_time(self._format_time(position))
             self._player_bar.set_total_time(self._format_time(duration))
             if duration > 0:
-                self._player_bar.set_progress(position / duration)
+                self._player_bar.sync_playback(position, duration)
 
     def _on_state_changed(self, state: MPVState) -> None:
         """MPV 状态变化 → 更新暂停/播放按钮"""
@@ -1754,15 +1762,14 @@ class VideoPlayerLayout(QWidget):
             self._mpv_manager.pause(component_id=self._component_id)
 
     def _on_progress_seek(self, value: float) -> None:
-        """进度条拖动 — 存储值并启动防抖
+        """进度条拖动 — 以 120ms 节流向 mpv 发送实时预览 seek。
 
-        参考旧 PlayerControlBar 的 debounce 模式：
-        - 拖动期间暂停最后的 seek（防抖 250ms）
-        - 释放时立即提交最终的 seek
+        拖动期间滑块位置完全跟随鼠标（平滑时钟暂停、忽略 mpv 位置回写），
+        同时每隔 120ms 仅提交一次**最新**拖动位置切换画面，兼顾实时预览与
+        mpv 内核保护。
         """
         self._pending_seek_value = value
         if self._user_interacting and self._duration > 0:
-            # 拖动时更新时间显示（进度条位置由 slider 本身控制，无需重复设置）
             position = value * self._duration
             self._player_bar.set_current_time(self._format_time(position))
             if not self._seek_debounce_timer.isActive():
@@ -1771,26 +1778,45 @@ class VideoPlayerLayout(QWidget):
     def _on_progress_pressed(self) -> None:
         """用户开始拖动进度条"""
         self._user_interacting = True
+        self._last_seek_sent_pos = None
+        self._seek_debounce_timer.stop()
 
     def _on_progress_released(self) -> None:
-        """用户结束拖动进度条 → 立即提交最终的 seek"""
+        """用户结束拖动进度条 → 立即提交最终精准 seek 并开启护城河"""
         self._user_interacting = False
-        self._flush_pending_seek()
+        self._seek_debounce_timer.stop()
+        self._flush_pending_seek(final=True)
 
-    def _flush_pending_seek(self) -> None:
-        """提交最后一次待处理的 seek"""
+    def _flush_pending_seek(self, final: bool = False) -> None:
+        """提交待处理的 seek（拖动中节流预览 / 松手时精准落位）。"""
         if (
             self._pending_seek_value is None
             or not self._mpv_manager
             or not self._mpv_manager.is_initialized()
         ):
+            if final and self._last_seek_sent_pos is not None and self._duration > 0:
+                self._player_bar.notify_seek_target(self._last_seek_sent_pos, self._duration)
             return
         if self._duration <= 0:
             return
 
         seek_pos = self._pending_seek_value * self._duration
-        self._mpv_manager.seek(seek_pos, component_id=self._component_id)
         self._pending_seek_value = None
+        # 去重：与上次已发送的预览位置极近时不重复打扰 mpv 内核
+        if (
+            self._last_seek_sent_pos is not None
+            and abs(seek_pos - self._last_seek_sent_pos) < (0.02 if final else 0.05)
+        ):
+            if final:
+                self._player_bar.notify_seek_target(seek_pos, self._duration)
+            return
+
+        self._last_seek_sent_pos = seek_pos
+        self._current_position = seek_pos
+        self._player_bar.set_current_time(self._format_time(seek_pos))
+        if final:
+            self._player_bar.notify_seek_target(seek_pos, self._duration)
+        self._mpv_manager.seek(seek_pos, component_id=self._component_id)
 
     def _on_volume_change(self, value: float) -> None:
         """音量调节（尾沿防抖合并，避免拖动期间每次事件一次 MPV 队列往返）。
@@ -2214,7 +2240,7 @@ class VideoPlayerLayout(QWidget):
             self._current_position = position or 0.0
             self._player_bar.set_current_time(self._format_time(position or 0.0))
             self._player_bar.set_total_time(self._format_time(duration))
-            self._player_bar.set_progress((position or 0.0) / duration)
+            self._player_bar.sync_playback(position or 0.0, duration)
 
     # ── 工具方法 ──
 
@@ -2244,7 +2270,7 @@ class VideoPlayerLayout(QWidget):
                 self._current_position = position or 0
                 self._player_bar.set_current_time(self._format_time(position or 0))
                 self._player_bar.set_total_time(self._format_time(duration))
-                self._player_bar.set_progress((position or 0) / duration)
+                self._player_bar.sync_playback(position or 0, duration)
                 debug(f"进度显示已初始化: position={position}, duration={duration}")
             elif attempts < self._PROGRESS_INIT_MAX_ATTEMPTS:
                 QTimer.singleShot(200, self._initialize_progress_display)

@@ -5,18 +5,21 @@ from PySide6.QtWidgets import (
     QApplication, QSizePolicy, QProgressBar, QLayout,
 )
 from PySide6.QtCore import (
-    Qt, Signal, QRect, QRectF, QPoint, QPropertyAnimation,
-    QEasingCurve, QTimer,
+    Qt, Signal, QRect, QRectF, QPoint, QPointF, QSize, QPropertyAnimation,
+    QVariantAnimation, QAbstractAnimation, QEasingCurve, QTimer, QEvent,
 )
 from PySide6.QtGui import (
-    QPainter, QPaintEvent, QFont, QMouseEvent,
-    QPen, QCursor,
+    QPainter, QPaintEvent, QFont, QFontMetrics, QMouseEvent, QKeyEvent,
+    QPen, QCursor, QColor, QPixmap, QPainterPath,
 )
+from dataclasses import dataclass
 from typing import Callable, Optional
 import time
 
 from components.styled_button import StyledButton
 from components.styled_floating_panel import FloatingPanel
+from components.paint_utils import render_soft_shadow, shadow_padding
+from sopeek.ui.components.icon_utils import render_svg_icon
 from components.styled_slider import StyledSlider
 from theme import tm
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
@@ -24,34 +27,628 @@ from sopeek._paths import icons_dir
 
 
 # ═══════════════════════════════════════════════════════════════
-#  Popup Helpers
+#  Popup Helpers — WinUI 3 Flyout 风格
 # ═══════════════════════════════════════════════════════════════
+#
+# 设计口径（对齐 WinUI 3 MenuFlyout / Flyout）：
+# - 卡片：8px 圆角（OverlayCornerRadius）+ 1px 卡片描边 + 预烘焙柔和阴影，
+#   背景与控制栏同为 surface 95%，浅深主题统一 alpha，仅反转亮度；
+# - 菜单项：4px 圆角（ControlCornerRadius），悬停/按下为淡入的轻量填充，
+#   选中项为「轻染底 + 左侧 3×16 强调色竖条」（WinUI ListView 选中态）；
+# - 动画：打开 = 位移 12px + 淡入，250ms 减速曲线 cubic-bezier(0,0,0,1)；
+#   关闭 = 回退 6px + 淡出，120ms 加速曲线 cubic-bezier(1,0,1,1)。
+#   只动窗口位置与不透明度，不再逐帧改变窗口尺寸，避免布局抖动；
+# - 行为：点击外部 / Esc 轻量关闭（light dismiss），菜单在按键释放时触发，
+#   支持 ↑↓ / Home / End / Enter / Space 键盘导航，选择后自动收起。
+
+_FONT_FAMILY = "Microsoft YaHei UI"
+_FLYOUT_RADIUS = 8          # WinUI OverlayCornerRadius
+_ITEM_RADIUS = 4            # WinUI ControlCornerRadius
+_FLYOUT_PADDING = 4         # MenuFlyoutPresenter 内边距
+_FLYOUT_GAP = 6             # 卡片与触发按钮的间距
+_SHADOW_BLUR = 12
+_SHADOW_OFFSET_Y = 2
+_OPEN_SLIDE_PX = 12
+_CLOSE_SLIDE_PX = 6
+_OPEN_MS = 250
+_FADE_IN_MS = 150
+_CLOSE_MS = 120
+_COLLAPSE_MS = 167
+_HOVER_FADE_MS = 100
+
+
+def _bezier_curve(x1: float, y1: float, x2: float, y2: float) -> QEasingCurve:
+    """构造 CSS 风格 cubic-bezier 缓动曲线（WinUI KeySpline 等价）。"""
+    curve = QEasingCurve(QEasingCurve.BezierSpline)
+    curve.addCubicBezierSegment(QPointF(x1, y1), QPointF(x2, y2), QPointF(1.0, 1.0))
+    return curve
+
+
+def _decelerate_curve() -> QEasingCurve:
+    """WinUI ControlFastOutSlowInKeySpline：cubic-bezier(0, 0, 0, 1)。"""
+    return _bezier_curve(0.0, 0.0, 0.0, 1.0)
+
+
+def _accelerate_curve() -> QEasingCurve:
+    """WinUI 退出曲线：cubic-bezier(1, 0, 1, 1)。"""
+    return _bezier_curve(1.0, 0.0, 1.0, 1.0)
+
+
+def _font(point_size: float = 10, weight: QFont.Weight = QFont.Normal) -> QFont:
+    """弹窗统一字体（与 StyledButton 的 10pt 正文字号保持一致）。"""
+    font = QFont(_FONT_FAMILY)
+    font.setPointSizeF(point_size)
+    font.setWeight(weight)
+    return font
+
+
+def _flyout_fill() -> QColor:
+    """浮层卡片底色（与控制栏背景同口径：surface 95%）。"""
+    return tm.alpha_of(tm.surface, 95)
+
+
+def _item_hover_fill() -> QColor:
+    """菜单项悬停底（WinUI SubtleFillColorSecondary：中性轻盖，不与选中强调色混淆）。"""
+    if tm.is_dark_theme():
+        return tm.alpha_of(tm.fill, 60)
+    return tm.alpha_of(tm.text, 7)
+
+
+def _item_pressed_fill() -> QColor:
+    """菜单项按下底（WinUI SubtleFillColorTertiary：比悬停略实一档）。"""
+    if tm.is_dark_theme():
+        return tm.alpha_of(tm.fill, 85)
+    return tm.alpha_of(tm.text, 12)
+
+
+def _item_selected_fill() -> QColor:
+    """菜单项选中底（强调色轻染）。"""
+    return tm.alpha_of(tm.accent, 16 if tm.is_dark_theme() else 12)
+
+
+def _scaled_alpha(color: QColor, factor: float) -> QColor:
+    """返回按 *factor* 缩放 alpha 后的颜色拷贝（不修改共享缓存对象）。"""
+    c = QColor(color)
+    c.setAlphaF(max(0.0, min(1.0, c.alphaF() * factor)))
+    return c
+
+
+def _paint_menu_item_background(
+    p: QPainter,
+    rect: QRectF,
+    *,
+    selected: bool = False,
+    hover: float = 0.0,
+    pressed: bool = False,
+) -> None:
+    """绘制 WinUI 风格菜单项底板（选中底 + 悬停/按下层 + 选中竖条）。"""
+    p.save()
+    p.setPen(Qt.NoPen)
+    if selected:
+        p.setBrush(_item_selected_fill())
+        p.drawRoundedRect(rect, _ITEM_RADIUS, _ITEM_RADIUS)
+    if pressed:
+        p.setBrush(_item_pressed_fill())
+        p.drawRoundedRect(rect, _ITEM_RADIUS, _ITEM_RADIUS)
+    elif hover > 0.0:
+        p.setBrush(_scaled_alpha(_item_hover_fill(), hover))
+        p.drawRoundedRect(rect, _ITEM_RADIUS, _ITEM_RADIUS)
+    if selected:
+        pill_h = min(16.0, rect.height() - 12.0)
+        pill = QRectF(rect.left(), rect.center().y() - pill_h / 2.0, 3.0, pill_h)
+        p.setBrush(tm.accent)
+        p.drawRoundedRect(pill, 1.5, 1.5)
+    p.restore()
+
+
+class _HoverFader:
+    """按行 key 维护悬停进度（0→1 淡入 / 1→0 淡出），驱动自绘菜单的悬停动画。"""
+
+    def __init__(self, widget: QWidget, duration_ms: int = _HOVER_FADE_MS):
+        self._widget = widget
+        self._duration = max(1, int(duration_ms))
+        self._values: dict = {}
+        self._target = None
+        self._last_tick = 0.0
+        self._timer = QTimer(widget)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+
+    @property
+    def target(self):
+        """当前悬停（或键盘聚焦）的行 key。"""
+        return self._target
+
+    def value(self, key) -> float:
+        """返回行 *key* 的悬停进度（0.0–1.0）。"""
+        return self._values.get(key, 0.0)
+
+    def set_target(self, key) -> None:
+        """切换悬停目标（None 表示无悬停），启动过渡。"""
+        if key == self._target:
+            return
+        self._target = key
+        if key is not None:
+            self._values.setdefault(key, 0.0)
+        if not self._timer.isActive():
+            self._last_tick = time.monotonic()
+            self._timer.start()
+
+    def stop(self) -> None:
+        """停止过渡并清空状态（弹窗隐藏时调用）。"""
+        self._timer.stop()
+        self._values.clear()
+        self._target = None
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        step = (now - self._last_tick) * 1000.0 / self._duration
+        self._last_tick = now
+        settled = True
+        for key in list(self._values):
+            goal = 1.0 if key == self._target else 0.0
+            cur = self._values[key]
+            nxt = min(goal, cur + step) if goal > cur else max(goal, cur - step)
+            if nxt <= 0.0 and key != self._target:
+                del self._values[key]
+                continue
+            self._values[key] = nxt
+            if nxt != goal:
+                settled = False
+        self._widget.update()
+        if settled:
+            self._timer.stop()
 
 
 class _PlayerPopup(FloatingPanel):
     """在锚点上方弹出的播放器控制浮层基类（音量/倍速/设置弹窗共用）。
 
-    基于公共 :class:`FloatingPanel`（frameless 半透明 Tool 窗口 + 主题圆角
-    绘制 + 淡入/滑动动画），锚点模式为 ``bottom-center``（面板底边在按钮
-    上方居中展开），并启用外部点击自动收起——面板是独立 Tool 窗口，应用级
-    事件过滤捕获的面板外点击不会影响控制栏自身的点击/悬浮逻辑。
+    基于公共 :class:`FloatingPanel`（frameless 半透明 Tool 窗口），在其上叠加
+    WinUI 3 Flyout 外观：窗口四周预留透明阴影边距，真正的卡片区域由
+    :meth:`card_rect` 给出；``show_animated`` / ``close_animated`` 改为
+    「位移 + 淡入淡出」动画。尺寸相关接口（``set_card_size`` /
+    ``card_size`` / ``show_animated`` 的宽高参数）一律指**卡片**尺寸，
+    不含阴影边距。
+
+    面板是独立 Tool 窗口且不抢焦点，外部点击与 Esc 由应用级事件过滤捕获
+    并轻量关闭，不影响控制栏自身的点击/悬浮逻辑。
     """
 
     def __init__(self, parent=None):
         super().__init__(
             parent,
-            radius=8,
-            padding=8,
+            radius=_FLYOUT_RADIUS,
+            padding=_FLYOUT_PADDING,
             dismiss_on_outside_click=True,
+            dismiss_on_escape=True,
         )
-        self._target_w = 200
-        self._target_h = 100
+        self._margin = shadow_padding(_SHADOW_BLUR, 0)
+        self._shadow_key = None
+        self._shadow_pix = QPixmap()
+        self._anchor_mode = "bottom-center"
+        self._final_pos = QPoint()
+        # 打开/关闭只动窗口位置，不再动画窗口尺寸（避免布局逐帧重排）
+        self._slide.setPropertyName(b"pos")
+        self.setMouseTracking(True)
+        self.set_card_size(200, 100)
+        tm.theme_changed.connect(self._on_theme_changed)
 
-    def show_animated(self, anchor_global: QPoint, popup_w: int, popup_h: int):
-        """淡入 + 向上滑动展开，底边居中锚定在给定点上方。"""
-        super().show_animated(
-            anchor_global, popup_w, popup_h, anchor_mode="bottom-center"
+    # ── 卡片几何 ────────────────────────────────────────────────
+
+    def card_rect(self) -> QRectF:
+        """卡片在窗口内的矩形（窗口四周是透明阴影边距）。"""
+        m = self._margin
+        return QRectF(
+            m, m, max(0, self.width() - 2 * m), max(0, self.height() - 2 * m)
         )
+
+    def card_size(self) -> QSize:
+        """卡片尺寸（不含阴影边距）。"""
+        m = self._margin
+        return QSize(max(0, self.width() - 2 * m), max(0, self.height() - 2 * m))
+
+    def set_card_size(self, w: int, h: int) -> None:
+        """按卡片尺寸设置窗口尺寸（自动加上阴影边距）。"""
+        m = self._margin
+        self.resize(int(w) + 2 * m, int(h) + 2 * m)
+
+    def _slide_direction(self) -> int:
+        """位移方向：+1 表示卡片在锚点上方（自下而上滑入），-1 反之。"""
+        return -1 if self._anchor_mode.startswith("top") else 1
+
+    def _card_target_rect(
+        self, anchor_global: QPoint, w: int, h: int, anchor_mode: str
+    ) -> QRect:
+        """按锚点模式计算卡片目标矩形，并钳制到锚点所在屏幕的可用区域。"""
+        ax, ay = anchor_global.x(), anchor_global.y()
+        if anchor_mode == "bottom-right":
+            x = ax - w
+        elif anchor_mode == "bottom-left":
+            x = ax
+        else:
+            x = ax - w // 2
+        if anchor_mode.startswith("top"):
+            y = ay + _FLYOUT_GAP
+        else:
+            y = ay - _FLYOUT_GAP - h
+        screen = QApplication.screenAt(anchor_global) or QApplication.primaryScreen()
+        if screen is not None:
+            sg = screen.availableGeometry()
+            x = max(sg.left() + 4, min(x, sg.right() + 1 - w - 4))
+            y = max(sg.top() + 4, min(y, sg.bottom() + 1 - h - 4))
+        return QRect(x, y, w, h)
+
+    # ── 展开 / 关闭动画 ─────────────────────────────────────────
+
+    def show_animated(
+        self,
+        anchor_global: QPoint,
+        popup_w: int,
+        popup_h: int,
+        anchor_mode: str = "bottom-center",
+    ):
+        """位移 12px + 淡入展开（WinUI Flyout 打开动画）。
+
+        Args:
+            anchor_global: 全局坐标锚点（按钮上缘中点 / 右上角）。
+            popup_w: 卡片宽度（不含阴影边距）。
+            popup_h: 卡片高度（不含阴影边距）。
+            anchor_mode: ``bottom-center`` / ``bottom-right`` /
+                ``bottom-left`` / ``top-center``。
+        """
+        self._anchor_mode = anchor_mode
+        card = self._card_target_rect(anchor_global, int(popup_w), int(popup_h), anchor_mode)
+        m = self._margin
+        final = QPoint(card.x() - m, card.y() - m)
+        self._final_pos = final
+        start = final + QPoint(0, _OPEN_SLIDE_PX * self._slide_direction())
+
+        self._closing = False
+        self._closed_notified = False
+        self._fade.stop()
+        self._slide.stop()
+        self._detach_close_anim_handler()
+
+        self.setGeometry(QRect(start, QSize(card.width() + 2 * m, card.height() + 2 * m)))
+        self.setWindowOpacity(0.0)
+        self.show()
+        self.raise_()
+
+        self._fade.setDuration(_FADE_IN_MS)
+        self._fade.setEasingCurve(QEasingCurve.OutCubic)
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+
+        self._slide.setDuration(_OPEN_MS)
+        self._slide.setEasingCurve(_decelerate_curve())
+        self._slide.setStartValue(start)
+        self._slide.setEndValue(final)
+
+        self._fade.start()
+        self._slide.start()
+
+    def close_animated(self):
+        """回退 6px + 淡出（120ms），完成后隐藏并发射 ``closed``。"""
+        if self._closing:
+            return
+        if not self.isVisible():
+            self._finalize_close()
+            return
+
+        self._closing = True
+        self._fade.stop()
+        self._fade.setDuration(_CLOSE_MS)
+        self._fade.setEasingCurve(QEasingCurve.Linear)
+        self._fade.setStartValue(self.windowOpacity())
+        self._fade.setEndValue(0.0)
+
+        self._slide.stop()
+        self._slide.setDuration(_CLOSE_MS)
+        self._slide.setEasingCurve(_accelerate_curve())
+        self._slide.setStartValue(self.pos())
+        self._slide.setEndValue(
+            self.pos() + QPoint(0, _CLOSE_SLIDE_PX * self._slide_direction())
+        )
+
+        if not self._close_anim_connected:
+            self._slide.finished.connect(self._on_close_anim_finished)
+            self._close_anim_connected = True
+        self._fade.start()
+        self._slide.start()
+
+    def _settle_open_slide(self) -> None:
+        """打开位移动画仍在进行时立即落位（尺寸变化前调用，防止位置被动画覆盖）。"""
+        if self._closing:
+            return
+        if self._slide.state() == QAbstractAnimation.Running:
+            self._slide.stop()
+            self.move(self._final_pos)
+
+    # ── 外部点击 / 键盘 ─────────────────────────────────────────
+
+    def _is_event_inside_panel(self, watched, event) -> bool:
+        """只把**卡片区域**视为面板内部；点到透明阴影边距按外部点击处理。"""
+        if isinstance(event, QMouseEvent):
+            origin = self.mapToGlobal(QPoint(0, 0))
+            card = self.card_rect().toRect().translated(origin)
+            return card.contains(event.globalPosition().toPoint())
+        return super()._is_event_inside_panel(watched, event)
+
+    def _accepts_key(self, key: int) -> bool:
+        """子类声明自己要处理的按键（弹窗打开期间截获，不再触发全局快捷键）。"""
+        return False
+
+    def _handle_key(self, key: int) -> bool:
+        """处理子类声明的按键，返回 True 表示已消费。"""
+        return False
+
+    def eventFilter(self, watched, event) -> bool:
+        """在基类外部点击/Esc 关闭之上，增加弹窗内键盘导航。
+
+        ``ShortcutOverride`` 一并接受，保证打开期间方向键/回车/Esc 不会被
+        全局 ``QShortcut``（如退出全屏、音量快捷键）抢走。
+        """
+        if self._dismiss_filter_installed and self.isVisible() and not self._closing:
+            etype = event.type()
+            if (
+                etype in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+                and isinstance(event, QKeyEvent)
+            ):
+                key = event.key()
+                if key == Qt.Key_Escape or self._accepts_key(key):
+                    if etype == QEvent.Type.ShortcutOverride:
+                        event.accept()
+                        return True
+                    if key == Qt.Key_Escape:
+                        self.close_animated()
+                        return True
+                    if self._handle_key(key):
+                        return True
+        return super().eventFilter(watched, event)
+
+    # ── 绘制 ────────────────────────────────────────────────────
+
+    def _on_theme_changed(self, *_args) -> None:
+        self._shadow_key = None
+        self.update()
+
+    def _paint_shadow(self, p: QPainter, card: QRectF) -> None:
+        w, h = int(card.width()), int(card.height())
+        dark = tm.is_dark_theme()
+        key = (w, h, dark)
+        if key != self._shadow_key:
+            color = QColor(0, 0, 0, 96 if dark else 40)
+            self._shadow_pix = render_soft_shadow(
+                w, h, self._radius, _SHADOW_BLUR, color, self._margin
+            )
+            self._shadow_key = key
+        pix = self._shadow_pix
+        if pix.isNull():
+            return
+        pad = (pix.width() - w) // 2
+        p.drawPixmap(QPointF(card.x() - pad, card.y() - pad + _SHADOW_OFFSET_Y), pix)
+
+    def paintEvent(self, event: QPaintEvent):
+        """阴影 + 卡片底 + 1px 描边，然后交给 :meth:`_paint_content` 绘制内容。"""
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        try:
+            p.setRenderHint(QPainter.Antialiasing)
+            card = self.card_rect()
+            if card.width() <= 0 or card.height() <= 0:
+                return
+            self._paint_shadow(p, card)
+            r = self._radius
+            p.setPen(Qt.NoPen)
+            p.setBrush(_flyout_fill())
+            p.drawRoundedRect(card, r, r)
+            p.setPen(QPen(tm.card_border, 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), r, r)
+
+            p.save()
+            clip = QPainterPath()
+            clip.addRoundedRect(card, r, r)
+            p.setClipPath(clip)
+            self._paint_content(p, card)
+            p.restore()
+        finally:
+            p.end()
+
+    def _paint_content(self, p: QPainter, card: QRectF) -> None:
+        """子类绘制卡片内容（已裁剪到卡片圆角内）。"""
+
+
+# ═══════════════════════════════════════════════════════════════
+#  Flyout Menu（自绘菜单行基类）
+# ═══════════════════════════════════════════════════════════════
+
+
+@dataclass
+class _Row:
+    """自绘菜单中的一行（布局结果，供绘制与命中测试共用）。"""
+
+    key: tuple
+    kind: str                       # "item" | "header" | "separator" | "placeholder"
+    rect: QRectF
+    payload: object = None
+    clip: Optional[QRectF] = None   # 可见裁剪区（折叠动画/滚动中）
+
+    @property
+    def focusable(self) -> bool:
+        return self.kind in ("item", "header")
+
+
+class _FlyoutMenu(_PlayerPopup):
+    """WinUI MenuFlyout 风格的自绘菜单基类。
+
+    子类实现 :meth:`_rows`（布局）、:meth:`_paint_row`（绘制单行）与
+    :meth:`_activate`（触发）。基类负责：悬停淡入淡出、按下态、在**释放**
+    时触发（与 WinUI 一致，按下后移出可取消）、键盘 ↑↓/Home/End/Enter/Space。
+    """
+
+    _NAV_KEYS = (
+        Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End,
+        Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space,
+    )
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._fader = _HoverFader(self)
+        self._pressed_key = None
+
+    # ── 子类接口 ────────────────────────────────────────────────
+
+    def _rows(self) -> list:
+        return []
+
+    def _paint_row(self, p: QPainter, row: _Row) -> None:
+        pass
+
+    def _activate(self, row: _Row) -> None:
+        pass
+
+    def _initial_focus_key(self):
+        """键盘首次导航时的起点（默认当前选中项）。"""
+        return None
+
+    # ── 命中测试 ────────────────────────────────────────────────
+
+    def _row_at(self, pos: QPointF) -> Optional[_Row]:
+        for row in self._rows():
+            if not row.focusable:
+                continue
+            if row.clip is not None and not row.clip.contains(pos):
+                continue
+            if row.rect.contains(pos):
+                return row
+        return None
+
+    def _find_row(self, key) -> Optional[_Row]:
+        for row in self._rows():
+            if row.key == key:
+                return row
+        return None
+
+    def _refresh_hover_from_cursor(self) -> None:
+        """布局变化（展开/滚动）后按当前光标位置重算悬停行。"""
+        pos = QPointF(self.mapFromGlobal(QCursor.pos()))
+        if not self.card_rect().contains(pos):
+            # 光标不在卡片上：保留键盘焦点，不清空
+            return
+        row = self._row_at(pos)
+        self._fader.set_target(row.key if row else None)
+
+    # ── 绘制 ────────────────────────────────────────────────────
+
+    def _paint_content(self, p: QPainter, card: QRectF) -> None:
+        for row in self._rows():
+            if row.clip is not None:
+                p.save()
+                p.setClipRect(row.clip, Qt.IntersectClip)
+                self._paint_row(p, row)
+                p.restore()
+            else:
+                self._paint_row(p, row)
+
+    def _row_hover(self, row: _Row) -> float:
+        return self._fader.value(row.key)
+
+    def _row_pressed(self, row: _Row) -> bool:
+        return row.key == self._pressed_key
+
+    # ── 鼠标 ────────────────────────────────────────────────────
+
+    def mouseMoveEvent(self, event: QMouseEvent):
+        row = self._row_at(event.position())
+        self._fader.set_target(row.key if row else None)
+        if self._pressed_key is not None and (row is None or row.key != self._pressed_key):
+            # 按下后移出：取消按下态（WinUI 行为：移出后释放不触发）
+            self._pressed_key = None
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._fader.set_target(None)
+        self._pressed_key = None
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() != Qt.LeftButton:
+            return super().mousePressEvent(event)
+        if not self.card_rect().contains(event.position()):
+            # 点到透明阴影边距：视为外部点击
+            self.close_animated()
+            return
+        row = self._row_at(event.position())
+        self._pressed_key = row.key if row else None
+        self.update()
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent):
+        if event.button() != Qt.LeftButton:
+            return super().mouseReleaseEvent(event)
+        pressed = self._pressed_key
+        self._pressed_key = None
+        self.update()
+        if pressed is None:
+            return
+        row = self._row_at(event.position())
+        if row is not None and row.key == pressed:
+            self._activate(row)
+        event.accept()
+
+    # ── 键盘 ────────────────────────────────────────────────────
+
+    def _accepts_key(self, key: int) -> bool:
+        return key in self._NAV_KEYS
+
+    def _focusable_rows(self) -> list:
+        return [r for r in self._rows() if r.focusable]
+
+    def _handle_key(self, key: int) -> bool:
+        rows = self._focusable_rows()
+        if not rows:
+            return True
+        keys = [r.key for r in rows]
+        current = self._fader.target
+        if current not in keys:
+            current = None
+
+        if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            if current is not None:
+                row = self._find_row(current)
+                if row is not None:
+                    self._activate(row)
+            return True
+
+        if current is None:
+            start = self._initial_focus_key()
+            if key in (Qt.Key_Up, Qt.Key_Down) and start in keys:
+                self._focus_key(start)
+                return True
+            idx = 0 if key in (Qt.Key_Down, Qt.Key_Home) else len(keys) - 1
+        elif key == Qt.Key_Home:
+            idx = 0
+        elif key == Qt.Key_End:
+            idx = len(keys) - 1
+        else:
+            step = 1 if key == Qt.Key_Down else -1
+            idx = (keys.index(current) + step) % len(keys)
+        self._focus_key(keys[idx])
+        return True
+
+    def _focus_key(self, key) -> None:
+        """把键盘焦点（以悬停态呈现）移到行 *key*。"""
+        self._fader.set_target(key)
+        self.update()
+
+    def hideEvent(self, event) -> None:
+        self._fader.stop()
+        self._pressed_key = None
+        super().hideEvent(event)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -62,65 +659,61 @@ class _PlayerPopup(FloatingPanel):
 _SPEED_OPTIONS = ["0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x", "3.0x"]
 
 
-class _SpeedPopup(_PlayerPopup):
-    """Flat speed selection popup (reuses select-item style from web)."""
+class _SpeedPopup(_FlyoutMenu):
+    """倍速选择菜单（WinUI RadioMenuFlyout 风格）。"""
 
     speed_selected = Signal(str)
+
+    _ITEM_H = 32
+    _CARD_W = 96
 
     def __init__(self, current_speed: str = "1.0x", parent=None):
         super().__init__(parent)
         self._current_speed = current_speed
-        self._item_h = 34
-        self._item_count = len(_SPEED_OPTIONS)
-        self._radius = 8
+        self.set_card_size(
+            self._CARD_W, len(_SPEED_OPTIONS) * self._ITEM_H + _FLYOUT_PADDING * 2
+        )
 
-        w = 120
-        h = self._item_count * self._item_h + self._padding * 2
-        self.resize(w, h)
+    def set_current_speed(self, speed: str) -> None:
+        """外部倍速变化时同步选中项。"""
+        self._current_speed = speed
+        self.update()
 
-    def paintEvent(self, event: QPaintEvent):
-        super().paintEvent(event)
-        # Draw each speed item
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-
+    def _rows(self) -> list:
+        card = self.card_rect()
+        pad = _FLYOUT_PADDING
+        x, w = card.left() + pad, card.width() - pad * 2
+        y = card.top() + pad
+        rows = []
         for i, speed in enumerate(_SPEED_OPTIONS):
-            y = self._padding + i * self._item_h
-            selected = (speed == self._current_speed)
+            rows.append(_Row(("speed", i), "item", QRectF(x, y, w, self._ITEM_H), speed))
+            y += self._ITEM_H
+        return rows
 
-            # Selection highlight
-            if selected:
-                p.setPen(Qt.NoPen)
-                p.setBrush(tm.alpha_of(tm.accent, 12))
-                p.drawRoundedRect(
-                    QRectF(4, y, self.width() - 8, self._item_h - 2), 4, 4
-                )
+    def _initial_focus_key(self):
+        if self._current_speed in _SPEED_OPTIONS:
+            return ("speed", _SPEED_OPTIONS.index(self._current_speed))
+        return None
 
-            # Text
-            font = QFont("Microsoft YaHei UI", 13)
-            p.setFont(font)
-            if selected:
-                p.setPen(tm.accent)
-            else:
-                p.setPen(tm.text_secondary)
+    def _paint_row(self, p: QPainter, row: _Row) -> None:
+        speed = row.payload
+        selected = speed == self._current_speed
+        _paint_menu_item_background(
+            p, row.rect,
+            selected=selected,
+            hover=self._row_hover(row),
+            pressed=self._row_pressed(row),
+        )
+        text_rect = row.rect.adjusted(12, 0, -10, 0)
+        p.setFont(_font(10, QFont.DemiBold if selected else QFont.Normal))
+        p.setPen(tm.text)
+        p.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, speed)
 
-            p.drawText(
-                QRectF(0, y, self.width(), self._item_h),
-                Qt.AlignCenter,
-                speed,
-            )
-
-        p.end()
-
-    def mousePressEvent(self, event: QMouseEvent):
-        if event.button() == Qt.LeftButton:
-            idx = int((event.position().y() - self._padding) // self._item_h)
-            if 0 <= idx < len(_SPEED_OPTIONS):
-                self._current_speed = _SPEED_OPTIONS[idx]
-                self.speed_selected.emit(self._current_speed)
-                self.update()
-                self.close_animated()
-        super().mousePressEvent(event)
+    def _activate(self, row: _Row) -> None:
+        self._current_speed = row.payload
+        self.speed_selected.emit(self._current_speed)
+        self.update()
+        self.close_animated()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -129,81 +722,160 @@ class _SpeedPopup(_PlayerPopup):
 
 
 class _VolumePopup(_PlayerPopup):
-    """Volume popup with vertical slider + mute toggle."""
+    """音量浮层（WinUI 竖向音量 Flyout 风格）。
+
+    纵向布局：数值（顶）| 竖向滑块（中）| 静音按钮（底）。
+    支持滚轮与方向键 ±5% 调节；点击静音按钮在 0% 与静音前音量间切换。
+    """
 
     volume_changed = Signal(float)   # 0.0-1.0
     mute_toggled = Signal(bool)
 
+    _CARD_W = 48
+    _BTN_SIZE = 32
+    _SLIDER_H = 92
+    _VALUE_H = 22
+    _TOP_PAD = 8
+    _BOTTOM_PAD = 8
+    _GAP = 6
+    _STEP = 0.05
+    _ADJUST_KEYS = (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right,
+                    Qt.Key_PageUp, Qt.Key_PageDown, Qt.Key_Home, Qt.Key_End)
+
     def __init__(self, volume: float = 0.7, muted: bool = False, parent=None):
         super().__init__(parent)
-        self._volume = 0.0 if muted else volume
-        self._radius = 8
-        self._padding = 10
-        self._slider_height = 120
+        vol = max(0.0, min(1.0, float(volume)))
+        self._volume = 0.0 if muted else vol
+        # 取消静音时恢复的音量（外部静音时 volume 仍是静音前的值）
+        self._restore_volume = vol if vol > 0.01 else 1.0
+        icons = str(icons_dir())
+        self._icon_on = f"{icons}/speaker.svg"
+        self._icon_off = f"{icons}/speaker_slash.svg"
 
-        # Vertical slider
-        self._slider = StyledSlider(value=self._volume, size="sm", orientation=Qt.Vertical)
-        self._slider.setFixedHeight(self._slider_height)
+        self._slider = StyledSlider(
+            value=self._volume, size="sm", orientation=Qt.Vertical
+        )
+        self._slider.setFixedHeight(self._SLIDER_H)
         self._slider.value_changed.connect(self._on_slider_changed)
 
-        # Layout
-        # Volume percent button (replaces emoji mute icon)
-        self._mute_btn = StyledButton(text=self._format_volume_text(), variant="ghost", size="sm")
-        self._mute_btn.setFixedSize(44, 32)
+        self._mute_btn = StyledButton(
+            icon=self._icon_for_volume(), variant="ghost", size="sm"
+        )
+        self._mute_btn.setFixedSize(self._BTN_SIZE, self._BTN_SIZE)
         self._mute_btn.clicked.connect(self._on_mute_clicked)
 
+        m = self._margin
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(self._padding, self._padding, self._padding, self._padding)
-        layout.setSpacing(8)
-        # 允许窗口在动画期间小于布局最小尺寸，避免被布局强制撑成完整高度而从下方整体平移
-        layout.setSizeConstraint(QLayout.SetNoConstraint)
-        # 顶部对齐，保证弹窗从底部向上展开时内容与倍速/设置菜单一样从顶部逐行露出
-        layout.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+        layout.setContentsMargins(
+            m,
+            m + self._TOP_PAD + self._VALUE_H + self._GAP,
+            m,
+            m + self._BOTTOM_PAD,
+        )
+        layout.setSpacing(self._GAP)
+        layout.addWidget(self._slider, 0, Qt.AlignHCenter)
+        layout.addWidget(self._mute_btn, 0, Qt.AlignHCenter)
 
-        # 百分比在上，滑块在下
-        layout.addWidget(self._mute_btn, alignment=Qt.AlignCenter)
-        layout.addWidget(self._slider, alignment=Qt.AlignCenter)
+        card_h = (
+            self._TOP_PAD
+            + self._VALUE_H
+            + self._GAP
+            + self._SLIDER_H
+            + self._GAP
+            + self._BTN_SIZE
+            + self._BOTTOM_PAD
+        )
+        self.set_card_size(self._CARD_W, card_h)
 
-        # Popup size: 保证能容纳音量百分比按钮，宽度取 slider 与按钮的较大值
-        slider_width = self._slider.sizeHint().width()
-        content_w = max(slider_width, 44)
-        w = content_w + self._padding * 2
-        nat_h = self._padding + 32 + 8 + self._slider_height + self._padding
-        self.resize(w, nat_h)
+    def _icon_for_volume(self) -> str:
+        return self._icon_off if self._volume <= 0.001 else self._icon_on
 
-    def _format_volume_text(self) -> str:
-        return f"{int(round(self._volume * 100))}%"
+    def _sync_visuals(self) -> None:
+        self._mute_btn.set_svg_icon(self._icon_for_volume())
+        self.update()
 
-    def _update_button_text(self):
-        self._mute_btn.setText(self._format_volume_text())
+    def _paint_content(self, p: QPainter, card: QRectF) -> None:
+        rect = QRectF(card.left(), card.top() + self._TOP_PAD, card.width(), self._VALUE_H)
+        p.setFont(_font(10))
+        p.setPen(tm.text)
+        p.drawText(rect, Qt.AlignCenter, str(int(round(self._volume * 100))))
 
     def _on_slider_changed(self, value: float):
         self._volume = value
-        self._update_button_text()
+        if value > 0.01:
+            self._restore_volume = value
+        self._sync_visuals()
         self.volume_changed.emit(value)
 
     def _on_mute_clicked(self):
-        """点击百分比按钮：非 0 时切到 0%，为 0 时切到 100%。"""
+        """有声 → 静音到 0%；静音 → 恢复静音前的音量。"""
         if self._volume > 0:
+            self._restore_volume = self._volume
             self.set_volume(0.0)
             self.mute_toggled.emit(True)
             self.volume_changed.emit(0.0)
         else:
-            self.set_volume(1.0)
+            restore = self._restore_volume if self._restore_volume > 0.01 else 1.0
+            self.set_volume(restore)
             self.mute_toggled.emit(False)
-            self.volume_changed.emit(1.0)
+            self.volume_changed.emit(restore)
+
+    def _adjust(self, delta: float) -> None:
+        """按增量调节音量（滚轮 / 方向键共用），跨越 0 时同步静音状态。"""
+        old = self._volume
+        new = max(0.0, min(1.0, round((old + delta) / self._STEP) * self._STEP))
+        if abs(new - old) < 1e-6:
+            return
+        self._slider.value = new
+        self._on_slider_changed(new)
+        if old <= 0.001 < new:
+            self.mute_toggled.emit(False)
+        elif new <= 0.001 < old:
+            self.mute_toggled.emit(True)
+
+    def wheelEvent(self, event):
+        steps = event.angleDelta().y() / 120.0
+        if steps:
+            self._adjust(steps * self._STEP)
+        event.accept()
+
+    def _accepts_key(self, key: int) -> bool:
+        return key in self._ADJUST_KEYS
+
+    def _handle_key(self, key: int) -> bool:
+        if key in (Qt.Key_Up, Qt.Key_Right):
+            self._adjust(self._STEP)
+        elif key in (Qt.Key_Down, Qt.Key_Left):
+            self._adjust(-self._STEP)
+        elif key == Qt.Key_PageUp:
+            self._adjust(self._STEP * 4)
+        elif key == Qt.Key_PageDown:
+            self._adjust(-self._STEP * 4)
+        elif key == Qt.Key_Home:
+            self._adjust(-1.0)
+        elif key == Qt.Key_End:
+            self._adjust(1.0)
+        return True
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.LeftButton and not self.card_rect().contains(event.position()):
+            self.close_animated()
+            return
+        super().mousePressEvent(event)
 
     def set_volume(self, value: float):
-        self._volume = value
-        self._slider.value = value
-        self._update_button_text()
+        self._volume = max(0.0, min(1.0, float(value)))
+        self._slider.value = self._volume
+        self._sync_visuals()
 
     def set_muted(self, muted: bool):
-        """外部静音状态同步：静音置 0%，取消静音置 100%。"""
+        """外部静音状态同步：静音显示 0%，取消静音恢复静音前的音量。"""
         if muted:
+            if self._volume > 0.01:
+                self._restore_volume = self._volume
             self.set_volume(0.0)
-        else:
-            self.set_volume(1.0)
+        elif self._volume <= 0.001:
+            self.set_volume(self._restore_volume if self._restore_volume > 0.01 else 1.0)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -211,54 +883,78 @@ class _VolumePopup(_PlayerPopup):
 # ═══════════════════════════════════════════════════════════════
 
 
-class _SettingsPopup(_PlayerPopup):
-    """Settings popup with collapsible submenus for audio/subtitle tracks."""
+class _SettingsPopup(_FlyoutMenu):
+    """「更多」设置菜单：音轨 / 字幕两个可折叠分组（WinUI Expander 式手风琴）。
+
+    - 分组标题：图标 + 名称 + 当前值 + 旋转的 chevron；
+    - 展开/折叠：高度平滑过渡（底边固定向上生长），内容同步淡移；
+    - 轨道项：选中为 WinUI 竖条样式，过多时组内滚轮滚动；
+    - 选择轨道或「添加字幕」后菜单自动收起（WinUI MenuFlyout 行为）。
+    """
 
     setting_changed = Signal(str, str)  # section ("audio"|"subtitle"), track_id
     add_subtitle_requested = Signal()
 
+    _CARD_W = 252
+    _HEADER_H = 40
+    _SUB_H = 32
+    _SEP_H = 9
+    _MAX_VISIBLE = 7
+    _CONTENT_BOTTOM = 4
+    _TEXT_INDENT = 40
+    _SECTION_ICONS = {"audio": "audio", "subtitle": "subtitle"}
+    _EMPTY_TEXT = {"audio": "暂无可用音轨", "subtitle": "暂无可用字幕"}
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._radius = 8
-        self._padding = 6
         # Dynamic sections: audio track (index 0) and subtitle track (index 1)
         self._sections = [
             {"label": "音轨", "type": "audio", "items": [], "selected_id": None, "selected_label": ""},
             {"label": "字幕", "type": "subtitle", "items": [], "selected_id": None, "selected_label": ""},
         ]
-        self._open_section = None  # currently expanded section label
-        self._item_h = 32
-        self._sub_item_h = 28
-        header_count = 2
-        content_h = header_count * self._item_h + self._padding * 2
-        self.resize(200, content_h)
+        self._open_index: Optional[int] = None
+        self._progress = [0.0 for _ in self._sections]
+        self._scroll = [0.0 for _ in self._sections]
+        self._anims = []
+        for idx in range(len(self._sections)):
+            anim = QVariantAnimation(self)
+            anim.valueChanged.connect(lambda v, i=idx: self._on_section_progress(i, v))
+            self._anims.append(anim)
+        self.set_card_size(self._CARD_W, int(round(self._compute_card_height())))
 
-        # Geometry animation for smooth expand/collapse
-        self._expand_anim = QPropertyAnimation(self, b"geometry")
-        self._expand_anim.setDuration(180)
-        self._expand_anim.setEasingCurve(QEasingCurve.OutCubic)
-
-    def show_animated(self, anchor_global: QPoint, popup_w: int, popup_h: int):
+    def show_animated(
+        self,
+        anchor_global: QPoint,
+        popup_w: int,
+        popup_h: int,
+        anchor_mode: str = "bottom-right",
+    ):
         """设置弹窗以锚点为右边缘水平右对齐、上方弹出。"""
-        super().show_animated(
-            anchor_global, popup_w, popup_h, anchor_mode="bottom-right"
-        )
+        super().show_animated(anchor_global, popup_w, popup_h, anchor_mode=anchor_mode)
+
+    # ── 数据 ────────────────────────────────────────────────────
+
+    def _apply_tracks(self, index: int, tracks: list[dict]) -> None:
+        section = self._sections[index]
+        section["items"] = list(tracks or [])
+        section["selected_id"] = None
+        section["selected_label"] = ""
+        for t in section["items"]:
+            if t.get("selected"):
+                section["selected_id"] = t["id"]
+                section["selected_label"] = t["label"]
+                break
+        self._clamp_scroll(index)
+        if self.isVisible():
+            self._apply_card_height()
+        self.update()
 
     def set_audio_tracks(self, tracks: list[dict]) -> None:
         """设置音轨列表
 
         tracks = [{"id": 1, "label": "中文 2.0", "selected": True}, ...]
         """
-        section = self._sections[0]
-        section["items"] = tracks
-        section["selected_id"] = None
-        section["selected_label"] = ""
-        for t in tracks:
-            if t.get("selected"):
-                section["selected_id"] = t["id"]
-                section["selected_label"] = t["label"]
-                break
-        self.update()
+        self._apply_tracks(0, tracks)
 
     def set_subtitle_tracks(self, tracks: list[dict]) -> None:
         """设置字幕列表
@@ -266,164 +962,313 @@ class _SettingsPopup(_PlayerPopup):
         tracks = [{"id": 1, "label": "中文", "selected": True}, ...,
                   {"id": "add", "label": "+ 添加…", "is_add": True}]
         """
-        section = self._sections[1]
-        section["items"] = tracks
-        section["selected_id"] = None
-        section["selected_label"] = ""
-        for t in tracks:
-            if t.get("selected"):
-                section["selected_id"] = t["id"]
-                section["selected_label"] = t["label"]
-                break
+        self._apply_tracks(1, tracks)
+
+    # ── 布局 ────────────────────────────────────────────────────
+
+    def _row_count(self, index: int) -> int:
+        return max(1, len(self._sections[index]["items"]))
+
+    def _content_full_height(self, index: int) -> float:
+        visible = min(self._row_count(index), self._MAX_VISIBLE)
+        return visible * self._SUB_H + self._CONTENT_BOTTOM
+
+    def _max_scroll(self, index: int) -> float:
+        overflow = self._row_count(index) - self._MAX_VISIBLE
+        return max(0, overflow) * self._SUB_H
+
+    def _clamp_scroll(self, index: int) -> None:
+        self._scroll[index] = max(0.0, min(self._scroll[index], self._max_scroll(index)))
+
+    def _compute_card_height(self) -> float:
+        h = _FLYOUT_PADDING * 2 + self._SEP_H * (len(self._sections) - 1)
+        for i in range(len(self._sections)):
+            h += self._HEADER_H + self._progress[i] * self._content_full_height(i)
+        return h
+
+    def _rows(self) -> list:
+        card = self.card_rect()
+        pad = _FLYOUT_PADDING
+        x, w = card.left() + pad, card.width() - pad * 2
+        y = card.top() + pad
+        rows: list[_Row] = []
+        for i, section in enumerate(self._sections):
+            if i > 0:
+                rows.append(_Row(("sep", i), "separator", QRectF(x, y, w, self._SEP_H)))
+                y += self._SEP_H
+            rows.append(_Row(("hdr", i), "header", QRectF(x, y, w, self._HEADER_H), i))
+            y += self._HEADER_H
+
+            prog = self._progress[i]
+            if prog <= 0.0:
+                continue
+            full = self._content_full_height(i)
+            visible_h = full * prog
+            clip = QRectF(x, y, w, min(visible_h, full - self._CONTENT_BOTTOM))
+            # 展开时内容自上方轻微滑入（WinUI Expander 内容过渡）
+            slide = -(1.0 - prog) * 12.0
+            items = section["items"]
+            if not items:
+                rows.append(_Row(("ph", i), "placeholder",
+                                 QRectF(x, y + slide, w, self._SUB_H), i, clip))
+            else:
+                top = y + slide - self._scroll[i]
+                for j, _item in enumerate(items):
+                    r = QRectF(x, top + j * self._SUB_H, w, self._SUB_H)
+                    if r.bottom() <= clip.top() or r.top() >= clip.bottom():
+                        continue
+                    rows.append(_Row(("item", i, j), "item", r, (i, j), clip))
+            y += visible_h
+        return rows
+
+    def _initial_focus_key(self):
+        if self._open_index is not None:
+            section = self._sections[self._open_index]
+            for j, item in enumerate(section["items"]):
+                if item["id"] == section["selected_id"]:
+                    return ("item", self._open_index, j)
+        return ("hdr", 0)
+
+    # ── 展开 / 折叠 ─────────────────────────────────────────────
+
+    def _toggle_section(self, index: int) -> None:
+        self._open_index = None if self._open_index == index else index
+        for k in range(len(self._sections)):
+            self._animate_section(k, 1.0 if k == self._open_index else 0.0)
+
+    def _animate_section(self, index: int, target: float) -> None:
+        anim = self._anims[index]
+        current = self._progress[index]
+        if abs(current - target) < 1e-4 and anim.state() != QAbstractAnimation.Running:
+            return
+        anim.stop()
+        opening = target > current
+        anim.setDuration(_OPEN_MS if opening else _COLLAPSE_MS)
+        anim.setEasingCurve(_decelerate_curve() if opening else QEasingCurve.OutCubic)
+        anim.setStartValue(float(current))
+        anim.setEndValue(float(target))
+        anim.start()
+
+    def _on_section_progress(self, index: int, value) -> None:
+        self._progress[index] = float(value)
+        self._apply_card_height()
+        self._refresh_hover_from_cursor()
         self.update()
 
-    def paintEvent(self, event: QPaintEvent):
-        super().paintEvent(event)
-
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        y = self._padding
-        w = self.width()
-
-        for section in self._sections:
-            label = section["label"]
-            value = section["selected_label"]
-            is_open = (self._open_section == label)
-
-            # Section header
-            # Hover highlight (always drawn when open or not)
-            p.setPen(Qt.NoPen)
-            p.setBrush(Qt.NoBrush)
-
-            # Label
-            font = QFont("Microsoft YaHei UI", 12, 500)
-            p.setFont(font)
-            p.setPen(tm.text)
-            p.drawText(
-                QRectF(12, y, w - 80, self._item_h),
-                Qt.AlignVCenter,
-                label,
-            )
-
-            # Value
-            font_val = QFont("Microsoft YaHei UI", 11)
-            p.setFont(font_val)
-            p.setPen(tm.text_hint)
-            p.drawText(
-                QRectF(w - 80, y, 50, self._item_h),
-                Qt.AlignVCenter | Qt.AlignRight,
-                value,
-            )
-
-            # Arrow
-            arrow = "▶" if not is_open else "▼"
-            p.setPen(tm.text_hint)
-            font_arr = QFont("Segoe UI Symbol", 10)
-            p.setFont(font_arr)
-            p.drawText(
-                QRectF(w - 28, y, 20, self._item_h),
-                Qt.AlignVCenter | Qt.AlignRight,
-                arrow,
-            )
-
-            y += self._item_h
-
-            # Sub-items (if open)
-            if is_open:
-                p.setPen(Qt.NoPen)
-                p.setBrush(tm.alpha_of(tm.surface, 85))
-                for item in section["items"]:
-                    is_sel = (item["id"] == section["selected_id"])
-
-                    if is_sel:
-                        p.setPen(Qt.NoPen)
-                        p.setBrush(tm.alpha_of(tm.accent, 10))
-                        p.drawRoundedRect(
-                            QRectF(16, y, w - 32, self._sub_item_h - 2), 4, 4
-                        )
-
-                    font_sub = QFont("Microsoft YaHei UI", 12)
-                    p.setFont(font_sub)
-                    if is_sel:
-                        p.setPen(tm.accent)
-                    else:
-                        p.setPen(tm.text_secondary)
-                    p.drawText(
-                        QRectF(24, y, w - 48, self._sub_item_h),
-                        Qt.AlignVCenter,
-                        item["label"],
-                    )
-
-                    y += self._sub_item_h
-
-        p.end()
-
-    def mousePressEvent(self, event: QMouseEvent):
-        if event.button() != Qt.LeftButton:
-            return super().mousePressEvent(event)
-
-        y = event.position().y() - self._padding
-
-        # Check section headers
-        acc_y = 0
-        for section in self._sections:
-            header_h = self._item_h
-            sub_count = len(section["items"]) if self._open_section == section["label"] else 0
-            section_h = header_h + sub_count * self._sub_item_h
-
-            if acc_y <= y < acc_y + header_h:
-                # Clicked header
-                if self._open_section == section["label"]:
-                    self._open_section = None
-                else:
-                    self._open_section = section["label"]
-                self._resize_to_fit()
-                self.update()
-                return
-
-            # Check sub-items
-            if self._open_section == section["label"]:
-                sub_start = acc_y + header_h
-                for i, item in enumerate(section["items"]):
-                    if sub_start + i * self._sub_item_h <= y < sub_start + (i + 1) * self._sub_item_h:
-                        # "+ 添加…" handler
-                        if item.get("is_add"):
-                            self.add_subtitle_requested.emit()
-                            self._open_section = None
-                            self._resize_to_fit()
-                            self.update()
-                            return
-
-                        section["selected_id"] = item["id"]
-                        section["selected_label"] = item["label"]
-                        self.setting_changed.emit(section["type"], item["id"])
-                        self.update()
-                        return
-
-            acc_y += section_h
-
-        super().mousePressEvent(event)
-
-    def _resize_to_fit(self):
-        """Recalculate height and expand UPWARD (bottom edge stays fixed)."""
-        new_h = self._padding * 2
-        for section in self._sections:
-            new_h += self._item_h
-            if self._open_section == section["label"]:
-                new_h += len(section["items"]) * self._sub_item_h
-
-        old_geo = self.geometry()
-        old_h = old_geo.height()
-        if new_h == old_h:
+    def _apply_card_height(self) -> None:
+        """按当前展开进度调整窗口高度：上方弹出时底边固定、向上生长。"""
+        new_h = int(round(self._compute_card_height()))
+        if new_h == self.card_size().height():
             return
+        self._settle_open_slide()
+        g = self.geometry()
+        new_win_h = new_h + 2 * self._margin
+        if self._anchor_mode.startswith("top"):
+            y = g.y()
+        else:
+            y = g.y() + g.height() - new_win_h
+        self.setGeometry(g.x(), y, g.width(), new_win_h)
+        if not self._closing:
+            self._final_pos = QPoint(g.x(), y)
 
-        # Keep bottom edge fixed → move top up by (new_h - old_h)
-        new_y = old_geo.y() - (new_h - old_h)
+    # ── 绘制 ────────────────────────────────────────────────────
 
-        self._expand_anim.stop()
-        self._expand_anim.setStartValue(old_geo)
-        self._expand_anim.setEndValue(QRectF(old_geo.x(), new_y, old_geo.width(), new_h))
-        self._expand_anim.start()
+    def _paint_row(self, p: QPainter, row: _Row) -> None:
+        if row.kind == "separator":
+            y = row.rect.center().y()
+            p.setPen(QPen(tm.divider, 1))
+            p.drawLine(QPointF(row.rect.left() - _FLYOUT_PADDING, y),
+                       QPointF(row.rect.right() + _FLYOUT_PADDING, y))
+        elif row.kind == "header":
+            self._paint_header(p, row)
+        elif row.kind == "placeholder":
+            section = self._sections[row.payload]
+            p.setFont(_font(10))
+            p.setPen(tm.text_disabled)
+            p.drawText(row.rect.adjusted(self._TEXT_INDENT, 0, -12, 0),
+                       Qt.AlignVCenter | Qt.AlignLeft,
+                       self._EMPTY_TEXT.get(section["type"], "暂无可用项"))
+        elif row.kind == "item":
+            self._paint_item(p, row)
+            self._paint_scrollbar(p, row)
+
+    def _paint_header(self, p: QPainter, row: _Row) -> None:
+        index = row.payload
+        section = self._sections[index]
+        rect = row.rect
+        _paint_menu_item_background(
+            p, rect, hover=self._row_hover(row), pressed=self._row_pressed(row)
+        )
+        # 图标
+        icon_rect = QRectF(rect.left() + 12, rect.center().y() - 8, 16, 16)
+        render_svg_icon(p, self._SECTION_ICONS.get(section["type"], ""), icon_rect, tm.text)
+
+        # chevron（折叠 ↓ / 展开 ↑，随进度旋转）
+        chev_c = QPointF(rect.right() - 18, rect.center().y())
+        p.save()
+        p.translate(chev_c)
+        p.rotate(180.0 * self._progress[index])
+        pen = QPen(tm.text_secondary, 1.4)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        chevron = QPainterPath()
+        chevron.moveTo(-4.5, -2.0)
+        chevron.lineTo(0.0, 2.5)
+        chevron.lineTo(4.5, -2.0)
+        p.drawPath(chevron)
+        p.restore()
+
+        # 名称
+        label_font = _font(10)
+        p.setFont(label_font)
+        p.setPen(tm.text)
+        label_x = rect.left() + self._TEXT_INDENT
+        label_w = QFontMetrics(label_font).horizontalAdvance(section["label"])
+        p.drawText(QRectF(label_x, rect.top(), label_w + 2, rect.height()),
+                   Qt.AlignVCenter | Qt.AlignLeft, section["label"])
+
+        # 当前值（右对齐，超长省略）
+        value = section["selected_label"] or ("关闭" if section["type"] == "subtitle" else "默认")
+        value_font = _font(9)
+        value_right = chev_c.x() - 14
+        value_left = label_x + label_w + 16
+        avail = int(value_right - value_left)
+        if avail > 12:
+            fm = QFontMetrics(value_font)
+            p.setFont(value_font)
+            p.setPen(tm.text_secondary)
+            p.drawText(QRectF(value_left, rect.top(), avail, rect.height()),
+                       Qt.AlignVCenter | Qt.AlignRight,
+                       fm.elidedText(value, Qt.ElideRight, avail))
+
+    def _paint_item(self, p: QPainter, row: _Row) -> None:
+        i, j = row.payload
+        section = self._sections[i]
+        item = section["items"][j]
+        is_add = bool(item.get("is_add"))
+        selected = (not is_add) and item["id"] == section["selected_id"]
+        right_inset = -6 if self._max_scroll(i) > 0 else 0
+        rect = row.rect.adjusted(0, 1, right_inset, -1)
+        _paint_menu_item_background(
+            p, rect, selected=selected,
+            hover=self._row_hover(row), pressed=self._row_pressed(row),
+        )
+        font = _font(10, QFont.DemiBold if selected else QFont.Normal)
+        text_rect = rect.adjusted(self._TEXT_INDENT, 0, -14, 0)
+        fm = QFontMetrics(font)
+        p.setFont(font)
+        p.setPen(tm.accent_text if is_add else tm.text)
+        p.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft,
+                   fm.elidedText(str(item["label"]), Qt.ElideRight, int(text_rect.width())))
+
+    def _paint_scrollbar(self, p: QPainter, row: _Row) -> None:
+        """溢出分组的细滚动指示条（只在该组首个可见行绘制一次）。"""
+        i, _j = row.payload
+        max_scroll = self._max_scroll(i)
+        if max_scroll <= 0 or row.clip is None:
+            return
+        first = next((r for r in self._rows() if r.kind == "item" and r.payload[0] == i), None)
+        if first is None or first.key != row.key:
+            return
+        clip = row.clip
+        full = self._MAX_VISIBLE * self._SUB_H
+        total = full + max_scroll
+        thumb_h = max(16.0, full * full / total)
+        travel = full - thumb_h
+        thumb_y = clip.top() + travel * (self._scroll[i] / max_scroll)
+        p.save()
+        p.setPen(Qt.NoPen)
+        p.setBrush(tm.alpha_of(tm.text, 35))
+        p.drawRoundedRect(QRectF(clip.right() - 2, thumb_y + 2, 2, thumb_h - 4), 1, 1)
+        p.restore()
+
+    # ── 交互 ────────────────────────────────────────────────────
+
+    def _activate(self, row: _Row) -> None:
+        if row.kind == "header":
+            self._toggle_section(row.payload)
+            return
+        if row.kind != "item":
+            return
+        i, j = row.payload
+        section = self._sections[i]
+        item = section["items"][j]
+        if item.get("is_add"):
+            self.add_subtitle_requested.emit()
+            self.close_animated()
+            return
+        section["selected_id"] = item["id"]
+        section["selected_label"] = item["label"]
+        self.update()
+        self.setting_changed.emit(section["type"], str(item["id"]))
+        self.close_animated()
+
+    def wheelEvent(self, event):
+        pos = event.position()
+        for i in range(len(self._sections)):
+            if self._max_scroll(i) <= 0 or self._progress[i] <= 0:
+                continue
+            clip = next((r.clip for r in self._rows()
+                         if r.kind == "item" and r.payload[0] == i), None)
+            if clip is not None and clip.contains(pos):
+                delta = -event.angleDelta().y() / 120.0 * self._SUB_H
+                self._scroll[i] += delta
+                self._clamp_scroll(i)
+                self._refresh_hover_from_cursor()
+                self.update()
+                break
+        event.accept()
+
+    _EXPAND_KEYS = (Qt.Key_Left, Qt.Key_Right)
+
+    def _accepts_key(self, key: int) -> bool:
+        return key in self._NAV_KEYS or key in self._EXPAND_KEYS
+
+    def _focusable_rows(self) -> list:
+        # 折叠动画中的组不参与键盘导航；展开组的全部轨道均可达（配合滚动）
+        rows = []
+        for i, section in enumerate(self._sections):
+            rows.append(_Row(("hdr", i), "header", QRectF(), i))
+            if self._open_index == i:
+                for j in range(len(section["items"])):
+                    rows.append(_Row(("item", i, j), "item", QRectF(), (i, j)))
+        return rows
+
+    def _find_row(self, key) -> Optional[_Row]:
+        for row in self._focusable_rows():
+            if row.key == key:
+                return row
+        return None
+
+    def _handle_key(self, key: int) -> bool:
+        current = self._fader.target
+        if key in self._EXPAND_KEYS:
+            if current and current[0] == "hdr":
+                i = current[1]
+                want_open = key == Qt.Key_Right
+                if (self._open_index == i) != want_open:
+                    self._toggle_section(i)
+            elif current and current[0] == "item" and key == Qt.Key_Left:
+                i = current[1]
+                self._toggle_section(i)
+                self._focus_key(("hdr", i))
+            return True
+        return super()._handle_key(key)
+
+    def _focus_key(self, key) -> None:
+        if key and key[0] == "item":
+            # 键盘移动到组内被滚出视野的轨道时，自动滚动使其可见
+            _tag, i, j = key
+            top = j * self._SUB_H
+            view = self._MAX_VISIBLE * self._SUB_H
+            if top < self._scroll[i]:
+                self._scroll[i] = top
+            elif top + self._SUB_H > self._scroll[i] + view:
+                self._scroll[i] = top + self._SUB_H - view
+            self._clamp_scroll(i)
+        super()._focus_key(key)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -772,6 +1617,19 @@ class StyledPlayerBar(QWidget):
         self._float_popup_widgets: set[QWidget] = set()
         self._float_focus_guard: Optional[Callable[[], bool]] = None  # 浮动模式可见性守卫
 
+        # ── 平滑进度时钟（纯 UI 墙钟外推，与 mpv seek 解耦，零额外 IPC） ──
+        self._smooth_duration: float = 0.0
+        self._smooth_speed: float = self._parse_speed(current_speed)
+        self._smooth_pos: float = 0.0
+        self._smooth_target_pos: float = 0.0
+        self._smooth_anchor_ts: float = 0.0
+        self._smooth_interacting: bool = False
+        self._seek_guard_target: Optional[float] = None
+        self._seek_guard_until: float = 0.0
+        self._smooth_timer = QTimer(self)
+        self._smooth_timer.setInterval(16)
+        self._smooth_timer.timeout.connect(self._on_smooth_tick)
+
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.setFixedHeight(52)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -827,8 +1685,8 @@ class StyledPlayerBar(QWidget):
         # Progress slider（自适应宽度）
         self._progress_slider = StyledSlider(value=self._progress, size="sm")
         self._progress_slider.value_changed.connect(self._on_progress_changed)
-        self._progress_slider.pressed.connect(self.progress_pressed.emit)
-        self._progress_slider.released.connect(self.progress_released.emit)
+        self._progress_slider.pressed.connect(self._on_progress_pressed)
+        self._progress_slider.released.connect(self._on_progress_released)
 
         # Total time
         self._time_total = QLabel(self._total_time)
@@ -897,7 +1755,74 @@ class StyledPlayerBar(QWidget):
 
     def _on_progress_changed(self, value: float):
         self._progress = value
+        if self._smooth_duration > 0:
+            self._smooth_pos = max(0.0, min(self._smooth_duration, value * self._smooth_duration))
         self.progress_changed.emit(value)
+
+    def _on_progress_pressed(self):
+        self._smooth_interacting = True
+        self._seek_guard_target = None
+        self._smooth_timer.stop()
+        self.progress_pressed.emit()
+
+    def _on_progress_released(self):
+        self._smooth_interacting = False
+        self._update_smooth_timer()
+        self.progress_released.emit()
+
+    @staticmethod
+    def _parse_speed(speed_str: str) -> float:
+        try:
+            v = float(str(speed_str).strip().rstrip("xX"))
+            return v if v > 0 else 1.0
+        except (TypeError, ValueError):
+            return 1.0
+
+    def _settle_smooth_anchor(self, now: float) -> None:
+        """把当前墙钟外推位置结算为新的基准锚点（切换播放态/倍速前调用）。"""
+        if self._playing and self._smooth_anchor_ts > 0 and self._smooth_duration > 0:
+            projected = self._smooth_target_pos + (now - self._smooth_anchor_ts) * self._smooth_speed
+            self._smooth_target_pos = max(0.0, min(self._smooth_duration, projected))
+        self._smooth_anchor_ts = now
+
+    def _update_smooth_timer(self) -> None:
+        should_run = (
+            self._playing
+            and not self._smooth_interacting
+            and self._smooth_duration > 0
+            and self.isVisible()
+        )
+        if should_run:
+            if not self._smooth_timer.isActive():
+                self._smooth_timer.start()
+        elif self._smooth_timer.isActive():
+            self._smooth_timer.stop()
+
+    def _on_smooth_tick(self) -> None:
+        if (
+            not self._playing
+            or self._smooth_interacting
+            or self._smooth_duration <= 0
+            or not self.isVisible()
+        ):
+            self._smooth_timer.stop()
+            return
+        now = time.monotonic()
+        if self._seek_guard_target is not None and now >= self._seek_guard_until:
+            self._seek_guard_target = None
+        expected = self._smooth_target_pos + (now - self._smooth_anchor_ts) * self._smooth_speed
+        expected = max(0.0, min(self._smooth_duration, expected))
+        err = expected - self._smooth_pos
+        if abs(err) < 0.002:
+            self._smooth_pos = expected
+        else:
+            # 指数追赶：吸收 mpv 上报与墙钟外推之间的微小漂移，不抖动、不回退
+            self._smooth_pos += err * 0.35
+        self._smooth_pos = max(0.0, min(self._smooth_duration, self._smooth_pos))
+        ratio = self._smooth_pos / self._smooth_duration
+        if abs(ratio - self._progress) >= 1e-4:
+            self._progress = ratio
+            self._progress_slider.value = ratio
 
     def _on_volume_clicked(self):
         self._close_other_popups("volume")
@@ -916,7 +1841,8 @@ class StyledPlayerBar(QWidget):
         self._volume_popup.mute_toggled.connect(self._on_mute_toggle)
 
         btn_global = self._vol_btn.mapToGlobal(QPoint(0, 0))
-        pw, ph = self._volume_popup.width(), self._volume_popup.height()
+        card = self._volume_popup.card_size()
+        pw, ph = card.width(), card.height()
 
         # 打开弹窗时通知浮动模式（防止在浮动模式下控制栏被自动隐藏）
         self._float_popup_open = True
@@ -939,7 +1865,8 @@ class StyledPlayerBar(QWidget):
         self._speed_popup.speed_selected.connect(self._on_speed_selected)
 
         btn_global = self._speed_btn.mapToGlobal(QPoint(0, 0))
-        pw, ph = self._speed_popup.width(), self._speed_popup.height()
+        card = self._speed_popup.card_size()
+        pw, ph = card.width(), card.height()
 
         self._float_popup_open = True
         if self._float_hide_timer:
@@ -967,8 +1894,8 @@ class StyledPlayerBar(QWidget):
             self._settings_popup.set_subtitle_tracks(self._last_subtitle_tracks)
 
         btn_global = self._settings_btn.mapToGlobal(QPoint(0, 0))
-        pw = max(self._settings_popup.width(), 220)
-        ph = self._settings_popup.height()
+        card = self._settings_popup.card_size()
+        pw, ph = card.width(), card.height()
 
         self._float_popup_open = True
         if self._float_hide_timer:
@@ -1053,6 +1980,17 @@ class StyledPlayerBar(QWidget):
                 if self._float_hide_timer and self._float_container.isVisible():
                     self._float_hide_timer.start(3000)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._playing and self._smooth_duration > 0:
+            self._smooth_anchor_ts = time.monotonic()
+            self._smooth_target_pos = self._smooth_pos
+        self._update_smooth_timer()
+
+    def hideEvent(self, event):
+        self._smooth_timer.stop()
+        super().hideEvent(event)
+
     # ── Paint ──────────────────────────────────────────────────
 
     def paintEvent(self, event: QPaintEvent):
@@ -1089,8 +2027,80 @@ class StyledPlayerBar(QWidget):
         self._time_total.setText(text)
 
     def set_progress(self, value: float):
-        self._progress = value
-        self._progress_slider.value = value
+        clamped = max(0.0, min(1.0, float(value)))
+        self._progress = clamped
+        self._progress_slider.value = clamped
+        if self._smooth_duration > 0:
+            self._smooth_pos = clamped * self._smooth_duration
+            self._smooth_target_pos = self._smooth_pos
+            self._smooth_anchor_ts = time.monotonic()
+
+    def sync_playback(
+        self,
+        position: float,
+        duration: float,
+        playing: Optional[bool] = None,
+        speed: Optional[float] = None,
+    ) -> None:
+        """同步 mpv 权威播放锚点，交由本地 ~60fps 墙钟平滑推进。
+
+        - 与实际 seek 解耦：seek 护城河期间忽略尚未到达目标的过期回包，
+          彻底避免松手/快进后进度条弹回旧位置；
+        - 小漂移交给 ``_on_smooth_tick`` 指数追赶，大跳变（seek/切章/暂停）
+          立即硬对齐。
+        """
+        if duration is None or duration <= 0:
+            return
+        now = time.monotonic()
+        pos = max(0.0, min(float(duration), float(position or 0.0)))
+        if playing is not None:
+            self._playing = bool(playing)
+        if speed is not None and speed > 0:
+            self._smooth_speed = float(speed)
+
+        # seek 护城河：忽略 seek 完成前仍停留在旧位置的过期回调
+        if self._seek_guard_target is not None:
+            if now < self._seek_guard_until:
+                if abs(pos - self._seek_guard_target) <= 0.6:
+                    self._seek_guard_target = None
+                else:
+                    return
+            else:
+                self._seek_guard_target = None
+
+        self._smooth_duration = float(duration)
+        self._smooth_target_pos = pos
+        self._smooth_anchor_ts = now
+
+        if self._smooth_interacting:
+            return
+
+        jump_threshold = max(0.5, self._smooth_duration * 0.015)
+        if not self._playing or abs(pos - self._smooth_pos) > jump_threshold:
+            self._smooth_pos = pos
+            ratio = pos / self._smooth_duration
+            self._progress = ratio
+            self._progress_slider.value = ratio
+
+        self._update_smooth_timer()
+
+    def notify_seek_target(self, position: float, duration: float, guard_s: float = 0.9) -> None:
+        """通知进度条已向 mpv 提交 seek 目标：立即落位并开启过期回包护城河。"""
+        if duration is None or duration <= 0:
+            return
+        now = time.monotonic()
+        dur = float(duration)
+        target = max(0.0, min(dur, float(position)))
+        self._smooth_duration = dur
+        self._smooth_pos = target
+        self._smooth_target_pos = target
+        self._smooth_anchor_ts = now
+        self._seek_guard_target = target
+        self._seek_guard_until = now + max(0.0, float(guard_s))
+        ratio = target / dur
+        self._progress = ratio
+        self._progress_slider.value = ratio
+        self._update_smooth_timer()
 
     def set_volume(self, value: float):
         self._volume = value
@@ -1171,14 +2181,19 @@ class StyledPlayerBar(QWidget):
         Args:
             speed_str: 速度字符串，如 "1.0x", "1.5x", "2.0x"
         """
+        self._settle_smooth_anchor(time.monotonic())
         self._current_speed = speed_str
+        self._smooth_speed = self._parse_speed(speed_str)
         if hasattr(self, '_speed_popup') and self._speed_popup and self._speed_popup.isVisible():
-            self._speed_popup._current_speed = speed_str
-            self._speed_popup.update()
+            self._speed_popup.set_current_speed(speed_str)
 
     def set_playing(self, playing: bool):
+        playing = bool(playing)
+        if playing != self._playing:
+            self._settle_smooth_anchor(time.monotonic())
         self._playing = playing
         self._play_btn.set_svg_icon(f"{self._icons_dir}/{'pause.svg' if playing else 'play.svg'}")
+        self._update_smooth_timer()
 
     # ── 浮动模式（全屏自动隐藏控制栏） ──────────────────────────
 

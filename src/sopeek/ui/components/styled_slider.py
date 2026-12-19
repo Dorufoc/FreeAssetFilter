@@ -340,9 +340,11 @@ class SliderTrack(QWidget):
 
     def leaveEvent(self, event):
         self._hovered = False
-        self._dragging = False
         self._animate_hover(0.0)
-        self._animate_drag(0.0)
+        # 拖动期间 Qt 会捕获鼠标事件直到松手，离开控件边界不应中断拖动，
+        # 否则 mouseReleaseEvent 不会发射 released，导致宿主卡在交互态。
+        if not self._dragging:
+            self._animate_drag(0.0)
         super().leaveEvent(event)
 
     # ── Animated properties ──────────────────────────────────
