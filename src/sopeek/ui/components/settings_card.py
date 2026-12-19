@@ -20,6 +20,7 @@ from sopeek.utils.animation_settings import is_animation_enabled
 # 硬编码（历史缺陷：标题 13 / 13.5 / 14px 并存、行距 12 / 20px 并存、
 # 描述被通刷成标题样式）。全部字号使用 px。
 SETTINGS_TITLE_CSS = "font-size: 13px; font-weight: 500;"
+SETTINGS_GROUP_TITLE_CSS = "font-size: 15px; font-weight: 600;"
 SETTINGS_DESC_CSS = "font-size: 12px;"
 SETTINGS_VALUE_CSS = "font-size: 12px;"
 
@@ -53,6 +54,20 @@ def apply_settings_title_style(label: QLabel) -> None:
     """
     register_widget_qss(label, (
         f"background: transparent; border: none; {SETTINGS_TITLE_CSS}"
+        f" color: {tm.text.name()};"
+    ))
+
+
+def apply_settings_group_title_style(label: QLabel) -> None:
+    """为设置分组标题标签应用统一样式（15px / 600 / tm.text）。
+
+    WinUI3 分组标题风格：字号大于设置项标题并加粗，用于区分分组与条目。
+
+    Args:
+        label: 目标分组标题标签。
+    """
+    register_widget_qss(label, (
+        f"background: transparent; border: none; {SETTINGS_GROUP_TITLE_CSS}"
         f" color: {tm.text.name()};"
     ))
 

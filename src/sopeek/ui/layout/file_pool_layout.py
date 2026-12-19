@@ -646,6 +646,7 @@ class FilePoolLayout(QWidget):
         trash_icon = str(icons_dir / "trash.svg")
         self._trash_btn = StyledButton("", variant="ghost", size="sm", icon=trash_icon)
         self._trash_btn.setFixedSize(32, 32)
+        self._trash_btn.setToolTip("清空暂存池")
         self._trash_btn.clicked.connect(self.clear_all)
         bottom_layout.addWidget(self._trash_btn)
 
@@ -1312,12 +1313,10 @@ class FilePoolLayout(QWidget):
             card.set_layout_mode(card_layout_mode)
             if is_grid:
                 card.clear_actions()
-                card.setToolTip(path)
                 card.set_scale(
                     self._card_scale, base_overrides=self._grid_base_overrides
                 )
             else:
-                card.setToolTip("")
                 card.clear_actions()
                 self._add_card_actions(card, path)
                 card.set_fixed_width(None)
@@ -1683,8 +1682,10 @@ class FilePoolLayout(QWidget):
 
         if is_grid:
             # 网格瓦片：无悬浮操作按钮（删除走右键；重命名走底栏编辑态），
-            # 隐藏的副标题信息以 tooltip 提供
-            card.setToolTip(info_text or file_path)
+            # tooltip 统一显示卡片完整文件名与副标题信息
+            from sopeek.ui.components.file_card_core import format_card_tooltip
+
+            card.setToolTip(format_card_tooltip(display_name, info_text))
         else:
             self._add_card_actions(card, file_path)
 

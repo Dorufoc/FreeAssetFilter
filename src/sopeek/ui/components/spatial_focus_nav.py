@@ -175,7 +175,9 @@ def move_focus(root: QWidget, direction: str) -> bool:
         # 无焦点：落到第一个（或最后一个，取决于方向）
         target = widgets[0] if direction in ("down", "right") else widgets[-1]
         try:
-            target.setFocus(Qt.FocusReason.OtherFocusReason)
+            # 方向键导航属于键盘操作：用 TabFocusReason 让自绘控件
+            # （如 StyledButton）的键盘焦点描边（focus-visible）可见。
+            target.setFocus(Qt.FocusReason.TabFocusReason)
         except RuntimeError:
             return False
         return True
@@ -194,7 +196,7 @@ def move_focus(root: QWidget, direction: str) -> bool:
     if target is None:
         return False
     try:
-        target.setFocus(Qt.FocusReason.OtherFocusReason)
+        target.setFocus(Qt.FocusReason.TabFocusReason)
     except RuntimeError:
         return False
     return True

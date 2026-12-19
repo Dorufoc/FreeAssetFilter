@@ -115,9 +115,8 @@ def test_description_contains_availability_summary(
     widget = sl_mod.GeneralSettingsPage(host, staging_cache=cache)
     try:
         text = widget._office_preview_description_text()
-        assert "转换为 PDF" in text
-        assert "Office 原生" in text
-        assert "Microsoft Office" in text
+        assert text == "检测到 Microsoft Office 原生预览组件，可直接渲染文档。"
+        assert "\n" not in text
     finally:
         widget.deleteLater()
         host.deleteLater()
@@ -133,6 +132,4 @@ def test_description_tolerates_detection_failure(
     monkeypatch.setattr(
         sl_mod.office_native_preview_service, "availability_summary", _boom
     )
-    text = page._office_preview_description_text()
-    assert "转换为 PDF" in text
-    assert "Office 原生" in text
+    assert page._office_preview_description_text() == ""

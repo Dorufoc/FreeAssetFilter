@@ -22,6 +22,7 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication
 
 from sopeek.services.file_icon_manager import FileIconManager
+from sopeek.ui.components.file_card_core import format_card_tooltip
 from sopeek.utils.app_logger import debug
 
 # ── 自定义角色 ──────────────────────────────────────────────────────────────
@@ -376,6 +377,22 @@ class FileListModel(QAbstractListModel):
 
         if role == Qt.ItemDataRole.DisplayRole:
             return file_info.get("name", "")
+        if role == Qt.ItemDataRole.ToolTipRole:
+            name = file_info.get("name", "")
+            is_dir = bool(file_info.get("is_dir", False))
+            size_val = file_info.get("size", 0)
+            size_text = ""
+            if not is_dir and isinstance(size_val, (int, float)) and size_val >= 0:
+                if size_val < 1024:
+                    size_text = f"{int(size_val)} B"
+                elif size_val < 1024 ** 2:
+                    size_text = f"{size_val / 1024:.1f} KB"
+                elif size_val < 1024 ** 3:
+                    size_text = f"{size_val / 1024 ** 2:.1f} MB"
+                else:
+                    size_text = f"{size_val / 1024 ** 3:.2f} GB"
+            modified = str(file_info.get("modified", "") or "")
+            return format_card_tooltip(name, size_text, modified)
         if role == FileNameRole:
             return file_info.get("name", "")
         if role == FilePathRole:

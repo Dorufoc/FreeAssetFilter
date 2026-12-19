@@ -12,7 +12,7 @@ import sopeek.ui  # noqa: F401  (副作用：把 sopeek/ui 加入 sys.path)
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFrame, QLabel, QApplication,
-    QPushButton, QStackedLayout, QGraphicsView, QGraphicsScene, QMenu,
+    QPushButton, QStackedLayout, QGraphicsView, QGraphicsScene,
     QGraphicsProxyWidget,
 )
 from PySide6.QtCore import Qt, Signal, QEvent, QPoint, QPointF, QRect, QRectF, QSize, QSizeF, QTimer
@@ -22,6 +22,7 @@ from shiboken6 import isValid
 
 from theme import tm
 from components.styled_button import StyledButton
+from components.styled_context_menu import StyledContextMenu, show_context_menu
 from components.styled_floating_panel import FloatingPanel
 from components.styled_loading import StyledLoading
 from layout.preview.fullscreen_host import PreviewFullscreenHost
@@ -1126,42 +1127,18 @@ class ImagePreviewerLayout(QWidget):
             v = c.value() * 100 // 255
             return f"hsv({h}, {s}%, {v}%)"
 
-        menu = QMenu(self)
-        menu_bg = tm.surface.name()
-        menu_border = tm.qss_color(tm.control_border)
-        menu_text = tm.text.name()
-        menu_selected = tm.fill.name()
-        register_widget_qss(menu,(f"""
-            QMenu {{
-                background-color: {menu_bg};
-                border: 1px solid {menu_border};
-                border-radius: 6px;
-                padding: 4px;
-            }}
-            QMenu::item {{
-                color: {menu_text};
-                padding: 6px 24px 6px 12px;
-                border-radius: 4px;
-                font-size: 12px;
-                font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
-            }}
-            QMenu::item:selected {{
-                background-color: {menu_selected};
-            }}
-        """))
-
+        menu = StyledContextMenu(parent=self)
         items = [
-            (_format_rgb255(color), "RGB (0-255)"),
-            (_format_rgb_f(color),  "RGB (0.0-1.0)"),
-            (_format_hsl(color),    "HSL"),
-            (_format_hsv(color),    "HSV"),
+            (_format_rgb255(color), "复制 RGB (0-255)"),
+            (_format_rgb_f(color),  "复制 RGB (0.0-1.0)"),
+            (_format_hsl(color),    "复制 HSL"),
+            (_format_hsv(color),    "复制 HSV"),
         ]
         for value, label in items:
-            action = QAction(f"{label}  {value}", self)
+            action = menu.add_item(f"{label}  {value}")
             action.setData(value)
-            menu.addAction(action)
 
-        chosen = menu.exec(event.globalPosition().toPoint())
+        chosen = show_context_menu(menu, event.globalPosition().toPoint())
         if chosen is not None:
             QApplication.clipboard().setText(chosen.data())
         self._toggle_color_picker()

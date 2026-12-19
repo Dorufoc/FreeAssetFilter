@@ -544,3 +544,22 @@ def clear_card_text_caches() -> None:
     _CARD_FONT_CACHE.clear()
     _CARD_FONT_METRICS_CACHE.clear()
     _TITLE_LAYOUT_CACHE.clear()
+
+
+def format_card_tooltip(*parts: object) -> str:
+    """将文件信息卡片上的所有非空文本字段规范化为统一的 hover tooltip 文案。
+
+    按传入顺序去除首尾空白、过滤空值并去重，使用换行符拼接，
+    保证被省略的超长文件名与其余信息都能完整展示。
+    """
+    lines: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        if part is None:
+            continue
+        text = str(part).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        lines.append(text)
+    return "\n".join(lines)

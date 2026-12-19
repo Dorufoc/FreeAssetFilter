@@ -135,6 +135,10 @@ class StyledButton(QPushButton):
         self._state = "normal"
         self._hovered = False
         self._pressed = False
+        # 焦点描边只在「键盘操作引起的焦点切换」时显示（focus-visible 语义）。
+        # 弹窗打开时会把初始焦点程序化落到首个按钮（OtherFocusReason），
+        # 鼠标点击落焦是 MouseFocusReason，这些场景都不应显示描边。
+        self._focus_visible = False
         self._spinner_angle = 0.0
         self._spinner_started = 0.0
         self._scale = 1.0
@@ -449,6 +453,31 @@ class StyledButton(QPushButton):
         self.update()
         super().leaveEvent(event)
 
+    def focusInEvent(self, event) -> None:
+        """获得焦点时按焦点来源决定是否显示键盘焦点描边。
+
+        仅 ``Tab`` / ``Shift+Tab`` / 快捷键等键盘焦点切换才显示描边；
+        程序化落焦（弹窗初始焦点为 ``OtherFocusReason``）、鼠标点击
+        （``MouseFocusReason``）、窗口激活恢复焦点等一律不显示。
+
+        Args:
+            event: Qt 焦点事件（携带 ``reason()``）。
+        """
+        reason = event.reason()
+        self._focus_visible = reason in (
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+            Qt.FocusReason.ShortcutFocusReason,
+        )
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        """失去焦点时清除键盘焦点描边标记。"""
+        self._focus_visible = False
+        self.update()
+        super().focusOutEvent(event)
+
     def paintEvent(self, event: QPaintEvent):
         colors = self._get_colors()
         config = self.SIZE_CONFIG[self._size]
@@ -564,10 +593,11 @@ class StyledButton(QPushButton):
                 )
 
             # 键盘焦点描边：弹窗内用方向键把焦点移到按钮上时，必须有可见
-            # 反馈（用户实测要求）。只在 hasFocus() 时绘制，鼠标用户不受影响。
+            # 反馈（用户实测要求）。仅键盘焦点切换（_focus_visible）时绘制，
+            # 弹窗打开的初始落焦与鼠标操作都不显示。
             # 按钮通常铺满自身控件矩形，描边必须画在**内部**（外侧会被裁掉）；
             # primary / danger 的底色本身就是 accent，用白色描边保证对比度。
-            if self.hasFocus() and self.isEnabled():
+            if self._focus_visible and self.hasFocus() and self.isEnabled():
                 ring_color = (
                     QColor(255, 255, 255, 220)
                     if self._variant in ("primary", "danger")

@@ -2621,6 +2621,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             icon=str(settings_icon_path) if settings_icon_path.exists() else ""
         )
         self._settings_btn.setFixedSize(32, 32)
+        self._settings_btn.setToolTip("设置")
         register_widget_qss(self._settings_btn,(self._title_bar_button_style()))
         self._settings_btn.clicked.connect(self._open_settings_window)
         header_layout.addWidget(self._settings_btn)
@@ -2644,6 +2645,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             icon=str(mini_icon_path) if mini_icon_path.exists() else ""
         )
         self._minimize_btn.setFixedSize(32, 32)
+        self._minimize_btn.setToolTip("最小化")
         register_widget_qss(self._minimize_btn,(self._title_bar_button_style()))
         self._minimize_btn.clicked.connect(self.showMinimized)
         header_layout.addWidget(self._minimize_btn)
@@ -2655,6 +2657,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             icon=str(max_1_path) if max_1_path.exists() else ""
         )
         self._maximize_btn.setFixedSize(32, 32)
+        self._maximize_btn.setToolTip("最大化")
         register_widget_qss(self._maximize_btn,(self._title_bar_button_style()))
         self._maximize_btn.clicked.connect(self._toggle_maximize)
         header_layout.addWidget(self._maximize_btn)
@@ -2666,6 +2669,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             icon=str(close_icon_path) if close_icon_path.exists() else ""
         )
         self._close_btn.setFixedSize(32, 32)
+        self._close_btn.setToolTip("关闭")
         register_widget_qss(self._close_btn,(self._title_bar_close_style()))
         # 弹窗模态期间仍放行 ✕：否则用户会被弹窗锁住、无法关闭主界面
         # （见 components.modal_guard.MODAL_PASSTHROUGH_PROPERTY）。
@@ -2704,11 +2708,13 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             # 窗口已还原，显示最大化图标（max_1）
             if max_1_path.exists():
                 self._maximize_btn.set_svg_icon(str(max_1_path))
+            self._maximize_btn.setToolTip("最大化")
         else:
             user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
             # 窗口已最大化，显示还原图标（max_2）
             if max_2_path.exists():
                 self._maximize_btn.set_svg_icon(str(max_2_path))
+            self._maximize_btn.setToolTip("还原")
 
     def _open_settings_window(self) -> None:
         """打开设置窗口（每次新建，关闭即销毁，不缓存窗口实例）。
@@ -7884,6 +7890,7 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         self._close_btn = StyledButton("", variant="ghost", size="sm")
         self._close_btn.setFixedSize(32, 32)
         self._close_btn.setText("✕")
+        self._close_btn.setToolTip("关闭")
         register_widget_qss(self._close_btn,(self._close_button_style()))
         # 弹窗模态期间仍放行 ✕（与主窗口标题栏一致，见 modal_guard）
         self._close_btn.setProperty(MODAL_PASSTHROUGH_PROPERTY, True)

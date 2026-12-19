@@ -24,6 +24,7 @@ from components.styled_button import StyledButton
 from sopeek.core.managers.frame_scheduler import frame_scheduler
 from components.file_card_core import (
     MEDIA_ICON_SCALE,
+    format_card_tooltip,
     PREVIEW_EDGE_FADE_MS,
     PREVIEW_FPS,
     PreviewEffectRenderer,
@@ -479,6 +480,7 @@ class StyledInfoCard(QWidget):
         self.setAttribute(Qt.WA_Hover, True)
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.setMouseTracking(False)
+        self._sync_tooltip()
         # 键盘光标支持：NoFocus → StrongFocus 才能被 setFocus() 聚焦（储存池
         # 方向键导航的前置条件）。paintEvent 完全自绘、不使用 QStyle，因此
         # Qt 不会自动绘制系统焦点框——焦点态由 _keyboard_focused 自己画。
@@ -1146,16 +1148,23 @@ class StyledInfoCard(QWidget):
         self._actions.clear()
         self._rebuild_overlay()
 
+    def _sync_tooltip(self) -> None:
+        """同步卡片 hover tooltip，统一展示卡片上所有非空文本内容。"""
+        self.setToolTip(format_card_tooltip(self._title, self._subtitle, self._desc))
+
     def set_title(self, text: str):
         self._title = text
+        self._sync_tooltip()
         self.update()
 
     def set_subtitle(self, text: str):
         self._subtitle = text
+        self._sync_tooltip()
         self.update()
 
     def set_desc(self, text: str):
         self._desc = text
+        self._sync_tooltip()
         self.update()
 
     def set_media_icon(self, icon: str):

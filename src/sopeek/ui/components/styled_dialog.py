@@ -483,6 +483,7 @@ class StyledDialog(QWidget):
             f" color: {tm.text.name()}; }}"
         ))
         btn.setText("✕")
+        btn.setToolTip("关闭")
         btn.clicked.connect(lambda: self.close_dialog(0))
         return btn
 

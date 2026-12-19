@@ -941,6 +941,20 @@ def main(argv=None) -> int:
             info(f"[启动耗时] 全局样式下发: {(time.perf_counter()-_t0)*1000:.0f}ms")
         except Exception as e:
             warning(f"应用级样式表初始下发失败（各组件回退默认样式）: {e}")
+        try:
+            # 全局 WinUI 3 Hover Tooltip：拦截 QEvent.ToolTip 接管全项目 setToolTip
+            from sopeek.ui.components.styled_tooltip import install_global_tooltip
+
+            install_global_tooltip(app)
+        except Exception as e:
+            warning(f"全局 WinUI 3 Tooltip 安装失败（回退 Qt 原生提示）: {e}")
+        try:
+            # 全局 WinUI 3 右键菜单：接管所有默认编辑/只读文本控件并统一为全中文
+            from sopeek.ui.components.styled_context_menu import install_global_context_menu
+
+            install_global_context_menu(app)
+        except Exception as e:
+            warning(f"全局 WinUI 3 右键菜单安装失败（回退 Qt 原生菜单）: {e}")
         # 完整 UI 已交给事件循环后，再启动心跳/字体/缓存/FFmpeg 预热，
         # 避免这些任务与首帧和面板构建争抢主线程。
         controller.schedule_startup_tasks()

@@ -762,6 +762,7 @@ class _VolumePopup(_PlayerPopup):
             icon=self._icon_for_volume(), variant="ghost", size="sm"
         )
         self._mute_btn.setFixedSize(self._BTN_SIZE, self._BTN_SIZE)
+        self._mute_btn.setToolTip("取消静音" if self._volume <= 0.01 else "静音")
         self._mute_btn.clicked.connect(self._on_mute_clicked)
 
         m = self._margin
@@ -792,6 +793,7 @@ class _VolumePopup(_PlayerPopup):
 
     def _sync_visuals(self) -> None:
         self._mute_btn.set_svg_icon(self._icon_for_volume())
+        self._mute_btn.setToolTip("取消静音" if self._volume <= 0.01 else "静音")
         self.update()
 
     def _paint_content(self, p: QPainter, card: QRectF) -> None:
@@ -1663,6 +1665,7 @@ class StyledPlayerBar(QWidget):
 
         # Play/Pause
         self._play_btn = StyledButton(icon=f"{self._icons_dir}/play.svg", variant="ghost", size="default")
+        self._play_btn.setToolTip("暂停" if self._playing else "播放")
         self._play_btn.clicked.connect(self._on_play_clicked)
         left_layout.addWidget(self._play_btn)
 
@@ -1713,21 +1716,25 @@ class StyledPlayerBar(QWidget):
 
         # Volume
         self._vol_btn = StyledButton(icon=f"{self._icons_dir}/speaker.svg", variant="ghost", size="default")
+        self._vol_btn.setToolTip("音量")
         self._vol_btn.clicked.connect(self._on_volume_clicked)
         right_layout.addWidget(self._vol_btn)
 
         # Speed
         self._speed_btn = StyledButton(icon=f"{self._icons_dir}/speed.svg", variant="ghost", size="default")
+        self._speed_btn.setToolTip("倍速")
         self._speed_btn.clicked.connect(self._on_speed_clicked)
         right_layout.addWidget(self._speed_btn)
 
         # Settings
         self._settings_btn = StyledButton(icon=f"{self._icons_dir}/more.svg", variant="ghost", size="default")
+        self._settings_btn.setToolTip("更多设置")
         self._settings_btn.clicked.connect(self._on_settings_clicked)
         right_layout.addWidget(self._settings_btn)
 
         # Fullscreen
         self._fs_btn = StyledButton(icon=f"{self._icons_dir}/maxsize.svg", variant="ghost", size="default")
+        self._fs_btn.setToolTip("退出全屏" if self._fullscreen else "全屏")
         self._fs_btn.clicked.connect(self._on_fullscreen_clicked)
         right_layout.addWidget(self._fs_btn)
 
@@ -1751,6 +1758,7 @@ class StyledPlayerBar(QWidget):
     def _on_play_clicked(self):
         self._playing = not self._playing
         self._play_btn.set_svg_icon(f"{self._icons_dir}/{'pause.svg' if self._playing else 'play.svg'}")
+        self._play_btn.setToolTip("暂停" if self._playing else "播放")
         self.play_paused.emit(self._playing)
 
     def _on_progress_changed(self, value: float):
@@ -1922,10 +1930,12 @@ class StyledPlayerBar(QWidget):
         self._fs_btn.set_svg_icon(
             f"{self._icons_dir}/{'minisize.svg' if fullscreen else 'maxsize.svg'}"
         )
+        self._fs_btn.setToolTip("退出全屏" if fullscreen else "全屏")
 
     def _on_fullscreen_clicked(self):
         self._fullscreen = not self._fullscreen
         self._fs_btn.set_svg_icon(f"{self._icons_dir}/{'minisize.svg' if self._fullscreen else 'maxsize.svg'}")
+        self._fs_btn.setToolTip("退出全屏" if self._fullscreen else "全屏")
         self.fullscreen_toggled.emit(self._fullscreen)
 
     # ── Popup callbacks ────────────────────────────────────────
@@ -2193,6 +2203,7 @@ class StyledPlayerBar(QWidget):
             self._settle_smooth_anchor(time.monotonic())
         self._playing = playing
         self._play_btn.set_svg_icon(f"{self._icons_dir}/{'pause.svg' if playing else 'play.svg'}")
+        self._play_btn.setToolTip("暂停" if playing else "播放")
         self._update_smooth_timer()
 
     # ── 浮动模式（全屏自动隐藏控制栏） ──────────────────────────

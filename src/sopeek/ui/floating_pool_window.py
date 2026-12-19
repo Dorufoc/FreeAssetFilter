@@ -2800,7 +2800,6 @@ class _PoolItemRow(QWidget):
         self._hovered = False
         self.setFixedHeight(_ROW_HEIGHT)
         self.setAttribute(Qt.WA_Hover, True)
-        self.setToolTip(self.path)
         self.setCursor(Qt.OpenHandCursor)
 
         layout = QHBoxLayout(self)
@@ -2832,6 +2831,15 @@ class _PoolItemRow(QWidget):
             StagingPoolService.format_file_size(file_info.get("size")), self
         )
         self._size_label.setFont(_ui_font(10))
+        from sopeek.ui.components.file_card_core import format_card_tooltip
+
+        self.setToolTip(
+            format_card_tooltip(
+                self._display_name(),
+                self._size_label.text(),
+                self.path,
+            )
+        )
         if not self._size_label.text():
             self._size_label.hide()
         text_layout.addWidget(self._size_label)

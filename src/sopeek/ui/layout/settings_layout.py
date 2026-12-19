@@ -45,6 +45,7 @@ from components.settings_card import (
     SettingsRow,
     apply_settings_desc_style,
     apply_settings_field_style,
+    apply_settings_group_title_style,
     apply_settings_title_style,
     apply_settings_value_style,
 )
@@ -998,7 +999,7 @@ class AppearanceSettingsPage(QWidget):
         # 弥散氛围行（仅简约模式可见）：开关实时生效并持久化
         self._ambient_row = SettingsRow(
             title="弥散氛围",
-            description="启用后,将选取主题色作为背景氛围层提升质感",
+            description="以主题色作为背景氛围层",
         )
         self._ambient_toggle = StyledToggle(checked=self._bg_ambient, size="default")
         self._ambient_toggle.toggled.connect(self._on_ambient_toggled)
@@ -1008,7 +1009,7 @@ class AppearanceSettingsPage(QWidget):
         # 音频播放背景效果（流体 / 模糊封面）：始终可见，属外观即时项
         self._audio_row = SettingsRow(
             title="音频播放背景",
-            description="流体为动态渐变；模糊封面取自音频封面并叠加主色遮罩",
+            description="流体为动态渐变，模糊封面取自音频封面",
         )
         self._audio_segmented = StyledSegmented(variant="pill", size="sm")
         for label in self.AUDIO_EFFECT_LABELS:
@@ -1068,7 +1069,7 @@ class AppearanceSettingsPage(QWidget):
         self._hw_accel = staged_hw if isinstance(staged_hw, bool) else False
         self._hw_row = SettingsRow(
             title="使用硬件加速",
-            description="开启后下次启动优先使用独立显卡",
+            description="下次启动优先使用独立显卡",
         )
         self._hw_toggle = StyledToggle(checked=self._hw_accel, size="default")
         self._hw_toggle.toggled.connect(self._on_hw_accel_toggled)
@@ -1925,7 +1926,7 @@ class GeneralSettingsPage(QWidget):
     与磁盘；点击「确定」才经 ``SettingsLayout._submit_settings`` 下发
     ``MainWindow.set_layout_mode`` 并落盘。控件展示以缓存为准。
 
-    介绍文字随当前选中布局即时切换（仅显示当前布局介绍 + 换行提示）。
+    介绍文字随当前选中布局即时切换（仅显示当前布局的一句话介绍）。
     """
 
     # 布局模式与分段索引的双向映射（顺序与 _build_ui 添加顺序一致）。
@@ -1947,12 +1948,10 @@ class GeneralSettingsPage(QWidget):
     #: 通用页设置属「非外观项」，不实时生效、只能经「保存」按钮提交。
     staged_changed = Signal()
 
-    #: 切换提示行（所有布局介绍后统一换行追加）
-    _LAYOUT_HINT = "切换在点击「确定」后立即生效。"
-    #: 各布局介绍（不含提示行）
+    #: 各布局的一句话介绍
     _LAYOUT_DESCRIPTIONS: dict[str, str] = {
-        "classic": "经典布局：文件选择、文件储存、文件预览三栏并列，信息面板位于预览区下方。",
-        "workspace": "New 布局：预览优先，文件选择独占左栏，文件储存与文件信息并排位于预览区下方。",
+        "classic": "三栏并列，信息面板位于预览区下方。",
+        "workspace": "预览优先，文件储存与文件信息位于预览区下方。",
     }
 
     def __init__(self, parent=None, staging_cache: SettingsStagingCache | None = None):
@@ -2044,7 +2043,7 @@ class GeneralSettingsPage(QWidget):
         # 点击「确定」才经 _submit_settings 下发主窗口并落盘。
         self._ai_row = SettingsRow(
             title="AI功能入口",
-            description="在PDF/文本预览器中显示AI侧边入口",
+            description="在 PDF/文本预览器中显示 AI 侧边入口",
         )
         self._ai_toggle = StyledToggle(checked=False, size="default")
         self._ai_toggle.toggled.connect(self._on_ai_entry_toggled)
@@ -2069,10 +2068,7 @@ class GeneralSettingsPage(QWidget):
         layout.addWidget(self._office_preview_row)
 
         # ── 网络/映射盘与光驱（默认关闭）──
-        self._drives_row = SettingsRow(
-            title="显示网络盘与光驱",
-            description="「All」磁盘视图中额外列出映射网络盘与光驱",
-        )
+        self._drives_row = SettingsRow(title="显示网络盘与光驱")
         self._drives_toggle = StyledToggle(checked=False, size="default")
         self._drives_toggle.toggled.connect(self._on_remote_drives_toggled)
         self._drives_row.set_control(self._drives_toggle)
@@ -2081,10 +2077,7 @@ class GeneralSettingsPage(QWidget):
         # ── 显示隐藏文件（默认关闭）──
         # 暂存隔离铁律：开关只写入 SettingsStagingCache（general.show_hidden_files），
         # 点击「确定」才经 _submit_settings 下发主窗口并落盘。
-        self._hidden_row = SettingsRow(
-            title="显示隐藏文件",
-            description="在文件选择器中显示带「隐藏」属性的文件或文件夹",
-        )
+        self._hidden_row = SettingsRow(title="显示隐藏文件")
         self._hidden_toggle = StyledToggle(checked=False, size="default")
         self._hidden_toggle.toggled.connect(self._on_show_hidden_files_toggled)
         self._hidden_row.set_control(self._hidden_toggle)
@@ -2095,7 +2088,6 @@ class GeneralSettingsPage(QWidget):
         # 的高度/透明度插入动画（宿主不可见时立即切换）。
         self._system_row = SettingsRow(
             title="显示受保护的系统文件",
-            description="额外显示同时带「隐藏」「系统」属性的文件或文件夹",
             sub_option=True,
         )
         self._system_toggle = StyledToggle(checked=False, size="default")
@@ -2107,7 +2099,7 @@ class GeneralSettingsPage(QWidget):
         # ── 空白区右键返回上一级（默认关闭）──
         self._blank_back_row = SettingsRow(
             title="便捷返回",
-            description="页面无需滚动时，选择区域右键空白区返回上一级",
+            description="页面无需滚动时，右键空白区返回上一级",
         )
         self._blank_back_toggle = StyledToggle(checked=False, size="default")
         self._blank_back_toggle.toggled.connect(self._on_blank_right_click_go_back_toggled)
@@ -2117,10 +2109,7 @@ class GeneralSettingsPage(QWidget):
         # ── 关闭主窗口时（每次询问 / 最小化到托盘 / 直接退出）──
         # 暂存隔离铁律：切换只写入 SettingsStagingCache（general.close_action），
         # 点击「确定」才经 _submit_settings 下发主窗口并落盘。
-        self._close_action_row = SettingsRow(
-            title="关闭主窗口时",
-            description="点击关闭按钮时询问，或直接最小化到系统托盘",
-        )
+        self._close_action_row = SettingsRow(title="关闭主窗口时")
         self._close_action_segmented = StyledSegmented(variant="pill", size="sm")
         for label in self.CLOSE_ACTION_LABELS:
             self._close_action_segmented.add_segment(label)
@@ -2150,7 +2139,6 @@ class GeneralSettingsPage(QWidget):
         # 仅当「全局浮窗」开启时显示，显隐同样走子选项插入动画。
         self._floating_pool_snap_row = SettingsRow(
             title="贴边吸附",
-            description="拖动浮窗靠近屏幕边缘时自动吸附",
             sub_option=True,
         )
         self._floating_pool_snap_toggle = StyledToggle(checked=True, size="default")
@@ -2206,21 +2194,16 @@ class GeneralSettingsPage(QWidget):
         self.staged_changed.emit()
 
     def _office_preview_description_text(self) -> str:
-        """生成 Office 预览方式行的说明文字（含本机组件可用性提示）。
+        """生成 Office 预览方式行的一句话说明（本机组件可用性）。
 
         Returns:
-            str: 基础说明 + 换行 + 原生组件探测结果（探测失败时只保留基础说明）。
+            str: 原生组件探测结果（探测失败时不显示说明）。
         """
-        base = (
-            "「Office 原生」直接调用系统 Office/WPS 预览组件渲染（默认）；"
-            "「转换为 PDF」先用 Office/WPS 转成 PDF 再预览。"
-        )
         try:
-            summary = office_native_preview_service.availability_summary()
+            return office_native_preview_service.availability_summary()
         except Exception as exc:  # noqa: BLE001 - 探测失败只影响提示文案
             debug(f"探测 Office 原生预览组件失败: {exc}")
-            summary = ""
-        return f"{base}\n{summary}" if summary else base
+            return ""
 
     def _on_office_preview_changed(self, index: int) -> None:
         """Office 预览方式切换：只写入暂存缓存，点击「确定」才生效。"""
@@ -2338,11 +2321,10 @@ class GeneralSettingsPage(QWidget):
         self.staged_changed.emit()
 
     def _layout_description_text(self) -> str:
-        """返回当前布局的介绍文字 + 换行提示行。"""
-        desc = self._LAYOUT_DESCRIPTIONS.get(
+        """返回当前布局的一句话介绍文字。"""
+        return self._LAYOUT_DESCRIPTIONS.get(
             self._layout_mode, self._LAYOUT_DESCRIPTIONS["workspace"]
         )
-        return f"{desc}\n{self._LAYOUT_HINT}"
 
     def _sync_description_text(self) -> None:
         """把介绍文字同步到介绍标签（仅显示当前布局的介绍）。"""
@@ -3228,7 +3210,7 @@ class UpdateSettingsPage(QWidget):
 
         self._prerelease_row = SettingsRow(
             title="获取测试版",
-            description="检查当前更新源的预发布构建，可能包含不稳定改动",
+            description="包含可能不稳定的预发布版本",
         )
         self._prerelease_toggle = StyledToggle(
             checked=self._include_prerelease, size="default"
@@ -3241,7 +3223,7 @@ class UpdateSettingsPage(QWidget):
 
         self._startup_row = SettingsRow(
             title="启动时检查更新",
-            description="启动后静默检查新版本（每 24 小时最多一次）",
+            description="启动后静默检查新版本",
         )
         self._startup_toggle = StyledToggle(checked=True, size="default")
         self._startup_toggle.toggled.connect(self._on_startup_toggled)
@@ -3819,6 +3801,7 @@ class ShortcutSettingsPage(QWidget):
         self._capture_preview = ""
         self._buttons: dict[str, StyledButton] = {}
         self._value_labels: dict[str, QLabel] = {}
+        self._group_blocks: list[SettingsBlock] = []
         self._filter_installed = False
         self._lazy_build = bool(lazy)
 
@@ -3826,18 +3809,6 @@ class ShortcutSettingsPage(QWidget):
         self._root_layout = root
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(SETTINGS_GROUP_GAP)
-
-        title = QLabel("快捷键")
-        apply_settings_title_style(title)
-        root.addWidget(title)
-        intro = QLabel(
-            "这里列出全部操作的快捷键。包含 Ctrl / Alt / Shift / Meta 的组合键"
-            "可点击修改；单键、工作区导航与固定操作保持只读。修改先暂存，"
-            "点击确定后生效。"
-        )
-        apply_settings_desc_style(intro)
-        intro.setWordWrap(True)
-        root.addWidget(intro)
 
         self._error_label = QLabel("")
         apply_settings_desc_style(self._error_label)
@@ -3879,6 +3850,8 @@ class ShortcutSettingsPage(QWidget):
             if not specs:
                 continue
             block = SettingsBlock(title=group_title)
+            apply_settings_group_title_style(block.title_label)
+            self._group_blocks.append(block)
             for spec in specs:
                 row = SettingsRow(title=spec.title, description=spec.hint)
                 if spec.editable:
@@ -3926,6 +3899,8 @@ class ShortcutSettingsPage(QWidget):
 
     def refresh_theme(self) -> None:
         """主题切换时刷新页内文字样式。"""
+        for block in self._group_blocks:
+            apply_settings_group_title_style(block.title_label)
         for label in self._value_labels.values():
             apply_settings_value_style(label)
 
