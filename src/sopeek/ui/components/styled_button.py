@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtWidgets import QPushButton, QSizePolicy
-from PySide6.QtCore import Qt, QRectF, QSize, QPropertyAnimation, QEasingCurve, Property
+from PySide6.QtCore import Qt, QEvent, QRectF, QSize, QPropertyAnimation, QEasingCurve, Property
 from PySide6.QtGui import QPainter, QColor, QPaintEvent, QFont, QPen, QFontMetrics, QPainterPath
 from PySide6.QtSvg import QSvgRenderer
 from pathlib import Path
@@ -11,6 +11,83 @@ import time
 
 from theme import tm
 from sopeek.core.managers.frame_scheduler import frame_scheduler
+from sopeek.ui.components.paint_utils import render_soft_shadow
+
+#: 按压时每条边的基准视觉内缩像素（大按钮不夸张，小按钮有清晰反馈）。
+TARGET_PRESS_INSET_PX = 1.5
+#: 按压单边内缩上限占短边的比例（保护 24px 等极小按钮不过度塌陷）。
+MAX_PRESS_INSET_RATIO = 0.05
+
+
+def compute_press_inset(
+    btn_w: float,
+    btn_h: float,
+    press_progress: float,
+    *,
+    allow_overshoot: bool = True,
+) -> float:
+    """计算按压时的均匀单边像素内缩量。
+
+    相比固定百分比缩放（``scale = 0.99`` 会令宽按钮收缩过猛、小按钮几乎无感），
+    本函数以物理像素为基准内缩，并按短边比例限幅，使不同尺寸按钮的按压反馈
+    视觉一致。
+
+    Args:
+        btn_w: 按钮主体宽度（像素）。
+        btn_h: 按钮主体高度（像素）。
+        press_progress: 按压动画进度（0.0 = 常规，1.0 = 完全按下；
+            ``OutBack`` 回弹期间可略低于 0.0 或高于 1.0）。
+        allow_overshoot: 是否允许回弹超调；为 ``False`` 时夹紧至 ``>= 0.0``。
+
+    Returns:
+        float: 单边内缩像素量（正数向内收缩，负数轻微外扩）。
+    """
+    min_dim = min(float(btn_w), float(btn_h))
+    if min_dim <= 0.0:
+        return 0.0
+    max_inset = min(TARGET_PRESS_INSET_PX, min_dim * MAX_PRESS_INSET_RATIO)
+    inset = max_inset * float(press_progress)
+    low = -min(0.6, max_inset * 0.4) if allow_overshoot else 0.0
+    high = max_inset * 1.15
+    return max(low, min(high, inset))
+
+
+def lerp_color(c1: QColor | None, c2: QColor | None, t: float) -> QColor:
+    """在 sRGBA 空间线性插值两个颜色。
+
+    当一端为 ``None`` 或全透明时，沿另一端的 RGB 做纯透明度渐变，
+    避免 ``ghost`` 等透明底按钮过渡时闪现灰黑脏帧。
+
+    Args:
+        c1: 起始颜色（可为 ``None``）。
+        c2: 目标颜色（可为 ``None``）。
+        t: 插值系数（自动钳制到 ``[0.0, 1.0]``）。
+
+    Returns:
+        QColor: 插值后的颜色。
+    """
+    t = max(0.0, min(1.0, float(t)))
+    if c1 is None and c2 is None:
+        return QColor(0, 0, 0, 0)
+    if c1 is None:
+        c1 = QColor(c2.red(), c2.green(), c2.blue(), 0)
+    elif c2 is None:
+        c2 = QColor(c1.red(), c1.green(), c1.blue(), 0)
+    elif c1.alpha() == 0 and c2.alpha() > 0:
+        c1 = QColor(c2.red(), c2.green(), c2.blue(), 0)
+    elif c2.alpha() == 0 and c1.alpha() > 0:
+        c2 = QColor(c1.red(), c1.green(), c1.blue(), 0)
+    return QColor(
+        int(round(c1.red() + (c2.red() - c1.red()) * t)),
+        int(round(c1.green() + (c2.green() - c1.green()) * t)),
+        int(round(c1.blue() + (c2.blue() - c1.blue()) * t)),
+        int(round(c1.alpha() + (c2.alpha() - c1.alpha()) * t)),
+    )
+
+
+def lerp_float(a: float, b: float, t: float) -> float:
+    """线性插值两个浮点数。"""
+    return float(a) + (float(b) - float(a)) * float(t)
 
 # 按钮配色映射缓存：(is_dark) → color_map。主题切换时以 is_dark_theme()
 # 为 key 自动失效，避免每次 paintEvent 重复解析主题颜色；并监听
@@ -49,29 +126,30 @@ class StyledButton(QPushButton):
             ("primary", "bg_hover"): tm.accent_hover,
             ("primary", "bg_active"): tm.accent_active,
             ("primary", "text"): tm.white,
-            ("primary", "shadow"): tm.accent_alpha(76),
-            # secondary：浅深模式保持相同透明度，仅按主题反转颜色亮度。
+            ("primary", "shadow"): tm.alpha_of(tm.black, 26),
+            # secondary：深色保持半透明中性层；浅色采用 WinUI 3 风格的清亮浅白底 +
+            # 细腻低透明描边，避免黑灰半透明底叠加在浅色背景上发灰发脏。
             ("secondary", "bg"): (
                 tm.alpha_of(tm.mid, 20) if tm.is_dark_theme()
-                else tm.alpha_of(tm.text, 20)
+                else QColor(255, 255, 255, 218)
             ),
             ("secondary", "bg_hover"): (
                 tm.alpha_of(tm.mid, 50) if tm.is_dark_theme()
-                else tm.alpha_of(tm.text, 50)
+                else QColor(255, 255, 255, 245)
             ),
             ("secondary", "bg_active"): (
                 tm.alpha_of(tm.mid, 40) if tm.is_dark_theme()
-                else tm.alpha_of(tm.text, 40)
+                else QColor(243, 244, 246, 225)
             ),
             ("secondary", "text"): tm.text,
             ("secondary", "text_hover"): tm.text,
             ("secondary", "border"): (
                 tm.alpha_of(tm.mid, 40) if tm.is_dark_theme()
-                else tm.control_border
+                else QColor(0, 0, 0, 22)
             ),
             ("secondary", "border_hover"): (
                 tm.alpha_of(tm.mid, 60) if tm.is_dark_theme()
-                else tm.control_border_strong
+                else QColor(0, 0, 0, 38)
             ),
             ("ghost", "bg"): tm.transparent,
             # ghost hover/active：两种模式保持相同透明度。
@@ -143,6 +221,10 @@ class StyledButton(QPushButton):
         self._spinner_started = 0.0
         self._scale = 1.0
         self._scale_anim = None
+        self._hover_progress = 0.0
+        self._press_progress = 0.0
+        self._hover_anim = QPropertyAnimation(self, b"hover_progress", self)
+        self._press_anim = QPropertyAnimation(self, b"press_progress", self)
         self._progress: float | None = None  # 运行时进度值（None = 非进度模式）
 
         self.setCursor(Qt.PointingHandCursor)
@@ -195,6 +277,8 @@ class StyledButton(QPushButton):
         self._variant = variant
         self._svg_content_cache.clear()
         self._svg_xml_cache.clear()
+        self._apply_size()
+        self.updateGeometry()
         self.update()
 
     def _get_colored_svg_content(self, color: QColor) -> str:
@@ -316,7 +400,25 @@ class StyledButton(QPushButton):
         self._spinner_active = False
         frame_scheduler().unsubscribe(f"button.spinner:{id(self)}")
 
-    # ── Scale property for animation ─────────────────────────────
+    # ── State animation properties ───────────────────────────────
+
+    @Property(float)
+    def hover_progress(self) -> float:
+        return self._hover_progress
+
+    @hover_progress.setter
+    def hover_progress(self, value: float) -> None:
+        self._hover_progress = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    @Property(float)
+    def press_progress(self) -> float:
+        return self._press_progress
+
+    @press_progress.setter
+    def press_progress(self, value: float) -> None:
+        self._press_progress = float(value)
+        self.update()
 
     @Property(float)
     def scale(self):
@@ -327,15 +429,62 @@ class StyledButton(QPushButton):
         self._scale = value
         self.update()
 
+    def _animate_hover(self, target: float, duration: int = 150, easing=QEasingCurve.OutCubic) -> None:
+        """平滑驱动 Hover 进度动画（启动前停止旧动画避免竞争）。"""
+        self._hover_anim.stop()
+        if abs(self._hover_progress - target) < 1e-4:
+            self._hover_progress = target
+            self.update()
+            return
+        self._hover_anim.setDuration(duration)
+        self._hover_anim.setEasingCurve(easing)
+        self._hover_anim.setStartValue(self._hover_progress)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
+    def _animate_press(self, target: float, duration: int = 80, easing=QEasingCurve.OutCubic) -> None:
+        """平滑驱动按压进度动画（启动前停止旧动画避免竞争）。"""
+        self._press_anim.stop()
+        if abs(self._press_progress - target) < 1e-4:
+            self._press_progress = target
+            self.update()
+            return
+        self._press_anim.setDuration(duration)
+        self._press_anim.setEasingCurve(easing)
+        self._press_anim.setStartValue(self._press_progress)
+        self._press_anim.setEndValue(target)
+        self._press_anim.start()
+
     def _animate_scale(self, target: float, duration: int = 120, easing=QEasingCurve.OutCubic):
-        """Animate scale to target value using stored animation."""
-        self._scale_anim = QPropertyAnimation(self, b"scale")
-        self._scale_anim.setDuration(duration)
-        self._scale_anim.setEasingCurve(easing)
-        self._scale_anim.setStartValue(self._scale)
-        self._scale_anim.setEndValue(target)
-        self._scale_anim.start()
-        return self._scale_anim
+        """兼容旧调用：将 scale 动画映射到 press_progress。"""
+        if target < 1.0:
+            self._animate_press(1.0, duration, easing)
+        else:
+            self._animate_press(0.0, duration, easing)
+        return self._press_anim
+
+    def _has_shadow_variant(self) -> bool:
+        """当前变体是否启用软阴影。"""
+        return self._variant in ("primary", "secondary")
+
+    def _shadow_margins(self) -> tuple[int, int, int]:
+        """返回阴影预留内边距 ``(pad_x, pad_top, pad_bottom)``。
+
+        仅对实体感变体（``primary`` / ``secondary``）在控件自身矩形内预留
+        紧凑留白，确保阴影不被自身或零边距父布局裁切。
+        """
+        if not self._has_shadow_variant():
+            return (0, 0, 0)
+        is_icon_only = bool((self._icon or self._svg_icon_path) and not self.text())
+        if is_icon_only:
+            return (0, 0, 0)
+        if self._variant == "primary":
+            return (4, 2, 4)
+        return (3, 2, 3)
+
+    def _base_height(self) -> int:
+        """返回当前尺寸档位对应的可见本体高度（不含阴影留白）。"""
+        return 28 if self._size == "sm" else (40 if self._size == "lg" else 32)
 
     def _has_icon_and_text(self) -> bool:
         """Check if both icon and text are present."""
@@ -343,17 +492,20 @@ class StyledButton(QPushButton):
 
     def _apply_size(self):
         config = self.SIZE_CONFIG[self._size]
+        pad_x, pad_top, pad_bottom = self._shadow_margins()
         if (self._icon or self._svg_icon_path) and not self.text():
             # Icon-only button (text icon or SVG)
             w, h = config["icon_btn"]
             self.setFixedSize(int(w * 1.2), int(h * 1.2))
         elif self._block:
-            base_h = 28 if self._size == "sm" else (40 if self._size == "lg" else 32)
-            self.setMinimumHeight(int(base_h * 1.2))
+            base_h = self._base_height()
+            min_h = max(int(base_h * 1.2), base_h + pad_top + pad_bottom)
+            self.setMinimumHeight(min_h)
             self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         else:
-            base_h = 28 if self._size == "sm" else (40 if self._size == "lg" else 32)
-            self.setMinimumHeight(int(base_h * 1.2))
+            base_h = self._base_height()
+            min_h = max(int(base_h * 1.2), base_h + pad_top + pad_bottom)
+            self.setMinimumHeight(min_h)
             self._sync_text_minimum_width()
 
     def _content_min_width(self, text: str) -> int:
@@ -364,11 +516,12 @@ class StyledButton(QPushButton):
         捕获提示）时按钮宽度会小于文字实际占用而被裁切。
         """
         config = self.SIZE_CONFIG[self._size]
+        pad_x, _pad_top, _pad_bottom = self._shadow_margins()
         font = QFont("Microsoft YaHei UI", config["font_size"], QFont.Normal)
         fm = QFontMetrics(font)
         lines = text.splitlines() or [text]
         text_w = max(fm.horizontalAdvance(line) for line in lines)
-        padding = config["padding_h"] * 2
+        padding = config["padding_h"] * 2 + pad_x * 2
         icon_extra = 0
         if self._svg_icon_path and text:
             # SVG 图标 + 文字：图标与字号接近；锚点内嵌时左右各留 4px。
@@ -420,10 +573,10 @@ class StyledButton(QPushButton):
         return colors
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and self.isEnabled():
             self._state = "active"
             self._pressed = True
-            self._animate_scale(0.99, 80, QEasingCurve.OutBack)
+            self._animate_press(1.0, 80, QEasingCurve.OutCubic)
             self.update()
         super().mousePressEvent(event)
 
@@ -432,26 +585,43 @@ class StyledButton(QPushButton):
             self._pressed = False
             if self._hovered:
                 self._state = "hover"
+                self._animate_hover(1.0, 140, QEasingCurve.OutCubic)
             else:
                 self._state = "normal"
-            self._animate_scale(1.0, 120, QEasingCurve.OutCubic)
+                self._animate_hover(0.0, 160, QEasingCurve.OutCubic)
+            self._animate_press(0.0, 160, QEasingCurve.OutBack)
             self.update()
         super().mouseReleaseEvent(event)
 
     def enterEvent(self, event):
-        self._hovered = True
-        self._state = "hover"
-        self._animate_scale(1.0, 120, QEasingCurve.OutCubic)
-        self.update()
+        if self.isEnabled():
+            self._hovered = True
+            if not self._pressed:
+                self._state = "hover"
+            self._animate_hover(1.0, 150, QEasingCurve.OutCubic)
+            self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self._hovered = False
         self._pressed = False
         self._state = "normal"
-        self._animate_scale(1.0, 120, QEasingCurve.OutCubic)
+        self._animate_hover(0.0, 180, QEasingCurve.OutCubic)
+        self._animate_press(0.0, 140, QEasingCurve.OutCubic)
         self.update()
         super().leaveEvent(event)
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.Type.EnabledChange and not self.isEnabled():
+            self._hovered = False
+            self._pressed = False
+            self._state = "normal"
+            self._hover_anim.stop()
+            self._press_anim.stop()
+            self._hover_progress = 0.0
+            self._press_progress = 0.0
+            self.update()
+        super().changeEvent(event)
 
     def focusInEvent(self, event) -> None:
         """获得焦点时按焦点来源决定是否显示键盘焦点描边。
@@ -481,123 +651,191 @@ class StyledButton(QPushButton):
     def paintEvent(self, event: QPaintEvent):
         colors = self._get_colors()
         config = self.SIZE_CONFIG[self._size]
-        _shadow_color = tm.accent_alpha(76) or tm.alpha_of(tm.accent, 30)
+        is_dark = tm.is_dark_theme()
+        enabled = self.isEnabled()
 
-        # Determine colors based on state
-        if not self.isEnabled():
+        # 三态平滑插值：normal <-> hover <-> active
+        if not enabled:
             # 禁用态：浅色用 text 低透明度（不再依赖 0.4 全局透明度叠乘，
             # 否则 mid 40% × 0.4 在浅色下几乎完全消失）
-            if tm.is_dark_theme():
+            if is_dark:
                 bg = tm.alpha_of(tm.mid, 20) or tm.fill
                 text_color = tm.alpha_of(tm.mid, 40) or tm.mid
             else:
                 bg = tm.alpha_of(tm.text, 5)
                 text_color = tm.text_disabled
-        elif self._state == "active":
-            bg = colors.get("bg_active", colors["bg"])
-            text_color = colors.get("text_hover", colors["text"])
-        elif self._state == "hover":
-            bg = colors.get("bg_hover", colors["bg"])
-            text_color = colors.get("text_hover", colors["text"])
+            press_t = 0.0
+            hover_t = 0.0
         else:
-            bg = colors["bg"]
-            text_color = colors["text"]
+            hover_t = max(0.0, min(1.0, self._hover_progress))
+            press_t = self._press_progress
+            press_color_t = max(0.0, min(1.0, press_t))
+            bg_hover_base = lerp_color(
+                colors["bg"],
+                colors.get("bg_hover", colors["bg"]),
+                hover_t,
+            )
+            bg = lerp_color(
+                bg_hover_base,
+                colors.get("bg_active", colors["bg"]),
+                press_color_t,
+            )
+            text_hover_base = lerp_color(
+                colors["text"],
+                colors.get("text_hover", colors["text"]),
+                hover_t,
+            )
+            text_color = lerp_color(
+                text_hover_base,
+                colors.get("text_hover", colors["text"]),
+                press_color_t,
+            )
 
-        # Base button size (before scale)
-        is_icon_only = self._icon and not self.text()
+        # Base button size (before press inset)
+        is_icon_only = bool((self._icon or self._svg_icon_path) and not self.text())
         has_icon_text = self._has_icon_and_text()
+        pad_x, pad_top, pad_bottom = self._shadow_margins()
 
         if is_icon_only:
-            btn_w = config["icon_btn"][0]
-            btn_h = config["icon_btn"][1]
-        elif self._block:
-            btn_w = self.width()
-            btn_h = 28 if self._size == "sm" else (40 if self._size == "lg" else 32)
+            btn_w = float(min(config["icon_btn"][0], self.width()))
+            btn_h = float(min(config["icon_btn"][1], self.height()))
+            btn_x = (self.width() - btn_w) / 2.0
+            btn_y = (self.height() - btn_h) / 2.0
+            avail_x = max(0.0, (self.width() - btn_w) / 2.0)
+            avail_top = max(0.0, (self.height() - btn_h) / 2.0)
+            avail_bottom = avail_top
         else:
-            btn_w = self.width()
-            btn_h = 28 if self._size == "sm" else (40 if self._size == "lg" else 32)
+            base_h = float(self._base_height())
+            btn_w = float(max(1, self.width() - pad_x * 2))
+            if self.height() >= base_h + pad_top + pad_bottom:
+                btn_h = base_h
+                extra_v = self.height() - (btn_h + pad_top + pad_bottom)
+                btn_x = float(pad_x)
+                btn_y = float(pad_top) + extra_v / 2.0
+                avail_x = float(pad_x)
+                avail_top = float(pad_top) + extra_v / 2.0
+                avail_bottom = float(pad_bottom) + extra_v / 2.0
+            else:
+                # 外部调用方显式锁定了紧凑高度（如 setFixedHeight(CONTROL_HEIGHT)）：
+                # 保持按钮本体尽量与相邻控件齐平，同时按实际可用空间收敛阴影。
+                btn_h = float(max(1, min(self.height(), base_h)))
+                avail_v = max(0.0, self.height() - btn_h)
+                avail_top = avail_v / 2.0
+                avail_bottom = avail_v - avail_top
+                btn_x = float(pad_x)
+                btn_y = avail_top
+                avail_x = float(pad_x)
 
-        # Center the button in the widget
-        cx = self.width() / 2.0
-        cy = self.height() / 2.0
-        btn_x = cx - btn_w / 2.0
-        btn_y = cy - btn_h / 2.0
+        # 基于物理像素的均匀按压内缩（避免宽按钮缩过猛、小按钮无感）
+        allow_overshoot = min(avail_x, avail_top, avail_bottom) >= 0.5
+        inset = compute_press_inset(btn_w, btn_h, press_t, allow_overshoot=allow_overshoot)
+        draw_rect = QRectF(
+            btn_x + inset,
+            btn_y + inset,
+            max(1.0, btn_w - inset * 2.0),
+            max(1.0, btn_h - inset * 2.0),
+        )
+        draw_radius = max(1.0, float(config["radius"]) - max(0.0, inset) * 0.35)
+        cx = draw_rect.center().x()
+        cy = draw_rect.center().y()
+        # 内容（文字/图标）采用基于高度的等比缩放，保证宽按钮文字绝不拉伸变形
+        content_scale = max(0.90, min(1.04, (btn_h - inset * 2.0) / btn_h)) if btn_h > 0 else 1.0
 
         painter = QPainter(self)
         try:
             painter.setRenderHint(QPainter.Antialiasing)
-            if not self.isEnabled():
+            if not enabled:
                 painter.setOpacity(0.4)
 
-            # Draw press shadow (1.0 to 0.99 range, 0 offset) - before transform
-            if self._variant == "primary" and self.isEnabled() and self._scale < 1.0:
-                press_shadow_opacity = (1.0 - self._scale) / 0.01 * 0.3  # scale 0.99->1.0 maps to opacity 0.3->0
-                painter.setOpacity(press_shadow_opacity)
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(tm.with_alpha(_shadow_color, int(255 * press_shadow_opacity)))
-                press_shadow_rect = QRectF(btn_x, btn_y, btn_w, btn_h)
-                painter.drawRoundedRect(press_shadow_rect, config["radius"], config["radius"])
-                painter.setOpacity(1.0)
+            # 预烘焙软阴影（稳态尺寸查 LRU 缓存，动画期间仅变透明度与偏移，零重复模糊开销）
+            if enabled and self._has_shadow_variant() and self._progress is None:
+                min_avail = min(avail_x, avail_bottom)
+                if min_avail >= 1.0:
+                    press_shadow_t = max(0.0, min(1.0, press_t))
+                    if self._variant == "primary":
+                        base_blur = 5 if min_avail >= 3.0 else 3
+                        base_color = QColor(0, 0, 0, 255)
+                        if is_dark:
+                            sh_alpha = lerp_float(lerp_float(0.24, 0.32, hover_t), 0.12, press_shadow_t)
+                        else:
+                            sh_alpha = lerp_float(lerp_float(0.10, 0.14, hover_t), 0.05, press_shadow_t)
+                        sh_offset_y = lerp_float(lerp_float(1.2, 1.6, hover_t), 0.5, press_shadow_t)
+                    else:
+                        base_blur = 4 if min_avail >= 2.5 else 2
+                        base_color = QColor(0, 0, 0, 255)
+                        if is_dark:
+                            sh_alpha = lerp_float(lerp_float(0.22, 0.30, hover_t), 0.12, press_shadow_t)
+                            sh_offset_y = lerp_float(lerp_float(1.2, 1.7, hover_t), 0.6, press_shadow_t)
+                        else:
+                            sh_alpha = lerp_float(lerp_float(0.06, 0.10, hover_t), 0.03, press_shadow_t)
+                            sh_offset_y = lerp_float(lerp_float(1.0, 1.4, hover_t), 0.5, press_shadow_t)
 
-            # Apply scale transform around button center
-            if self._scale != 1.0:
-                painter.translate(cx, cy)
-                painter.scale(self._scale, self._scale)
-                painter.translate(-cx, -cy)
-
-            # Draw shadow for primary button
-            if self._variant == "primary" and self.isEnabled():
-                shadow_opacity = 0.3
-                if self._state == "hover":
-                    shadow_opacity = 0.4
-                elif self._state == "active":
-                    shadow_opacity = 0.2
-                painter.setOpacity(shadow_opacity)
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(tm.with_alpha(_shadow_color, int(255 * shadow_opacity)))
-                shadow_rect = QRectF(btn_x, btn_y + 2, btn_w, btn_h)
-                painter.drawRoundedRect(shadow_rect, config["radius"], config["radius"])
-                painter.setOpacity(1.0 if self.isEnabled() else 0.4)
+                    sh_offset_y = min(sh_offset_y, max(0.0, avail_bottom - 0.5))
+                    sw = int(round(btn_w))
+                    sh = int(round(btn_h))
+                    if sw > 0 and sh > 0:
+                        shadow_pm = render_soft_shadow(
+                            sw, sh, int(round(config["radius"])), base_blur, base_color, base_blur
+                        )
+                        if not shadow_pm.isNull():
+                            pad_eff = (shadow_pm.width() - sw) // 2
+                            painter.save()
+                            painter.setClipRect(self.rect())
+                            painter.setOpacity(sh_alpha)
+                            painter.translate(cx, cy + sh_offset_y)
+                            s_x = draw_rect.width() / btn_w if btn_w > 0 else 1.0
+                            s_y = draw_rect.height() / btn_h if btn_h > 0 else 1.0
+                            painter.scale(s_x, s_y)
+                            painter.drawPixmap(
+                                int(round(-sw / 2.0 - pad_eff)),
+                                int(round(-sh / 2.0 - pad_eff)),
+                                shadow_pm,
+                            )
+                            painter.restore()
 
             # Draw background（进度模式：轨道 + 进度填充；普通模式：状态背景色）
             painter.setPen(Qt.NoPen)
             if self._progress is not None:
                 # 轨道：低透明度 accent 圆角矩形（进度模式不响应 hover/active）
                 painter.setBrush(tm.alpha_of(tm.accent, 60))
-                painter.drawRoundedRect(
-                    QRectF(btn_x, btn_y, btn_w, btn_h),
-                    config["radius"],
-                    config["radius"],
-                )
+                painter.drawRoundedRect(draw_rect, draw_radius, draw_radius)
                 # 填充：圆角 clip 约束整按钮区域后按进度比例填充
-                # （填充色用 colors["bg"]，primary 变体时即 accent）
                 clip_path = QPainterPath()
-                clip_path.addRoundedRect(
-                    QRectF(btn_x, btn_y, btn_w, btn_h),
-                    config["radius"],
-                    config["radius"],
-                )
+                clip_path.addRoundedRect(draw_rect, draw_radius, draw_radius)
                 painter.save()
                 painter.setClipPath(clip_path)
                 painter.fillRect(
-                    QRectF(btn_x, btn_y, btn_w * self._progress, btn_h),
+                    QRectF(draw_rect.x(), draw_rect.y(), draw_rect.width() * self._progress, draw_rect.height()),
                     colors["bg"],
                 )
                 painter.restore()
             else:
                 painter.setBrush(bg)
-                painter.drawRoundedRect(
-                    QRectF(btn_x, btn_y, btn_w, btn_h),
-                    config["radius"],
-                    config["radius"],
-                )
+                painter.drawRoundedRect(draw_rect, draw_radius, draw_radius)
+                # secondary 描边随 hover 态平滑过渡
+                if "border" in colors:
+                    border_color = (
+                        colors["border"]
+                        if not enabled
+                        else lerp_color(
+                            colors["border"],
+                            colors.get("border_hover", colors["border"]),
+                            hover_t,
+                        )
+                    )
+                    painter.setBrush(Qt.NoBrush)
+                    painter.setPen(QPen(border_color, 1.0))
+                    painter.drawRoundedRect(
+                        draw_rect.adjusted(0.5, 0.5, -0.5, -0.5),
+                        max(1.0, draw_radius - 0.5),
+                        max(1.0, draw_radius - 0.5),
+                    )
+                    painter.setPen(Qt.NoPen)
 
             # 键盘焦点描边：弹窗内用方向键把焦点移到按钮上时，必须有可见
             # 反馈（用户实测要求）。仅键盘焦点切换（_focus_visible）时绘制，
             # 弹窗打开的初始落焦与鼠标操作都不显示。
-            # 按钮通常铺满自身控件矩形，描边必须画在**内部**（外侧会被裁掉）；
-            # primary / danger 的底色本身就是 accent，用白色描边保证对比度。
-            if self._focus_visible and self.hasFocus() and self.isEnabled():
+            if self._focus_visible and self.hasFocus() and enabled:
                 ring_color = (
                     QColor(255, 255, 255, 220)
                     if self._variant in ("primary", "danger")
@@ -605,18 +843,23 @@ class StyledButton(QPushButton):
                 )
                 painter.setBrush(Qt.NoBrush)
                 painter.setPen(QPen(ring_color, 2))
-                inset = 1.5
+                ring_inset = 1.5
                 painter.drawRoundedRect(
-                    QRectF(
-                        btn_x + inset,
-                        btn_y + inset,
-                        btn_w - inset * 2,
-                        btn_h - inset * 2,
-                    ),
-                    config["radius"] - inset,
-                    config["radius"] - inset,
+                    draw_rect.adjusted(ring_inset, ring_inset, -ring_inset, -ring_inset),
+                    max(1.0, draw_radius - ring_inset),
+                    max(1.0, draw_radius - ring_inset),
                 )
                 painter.setPen(Qt.NoPen)
+
+            # 内容层应用围绕按钮中心的等比缩放，保证文字/图标永不变形
+            if abs(content_scale - 1.0) > 1e-4:
+                painter.translate(cx, cy)
+                painter.scale(content_scale, content_scale)
+                painter.translate(-cx, -cy)
+
+            # 进度模式/内容绘制沿用基准矩形居中坐标
+            btn_x = cx - btn_w / 2.0
+            btn_y = cy - btn_h / 2.0
 
             # 进度模式：spinner + 百分比文本组合水平居中（优先于 loading 分支）
             if self._progress is not None:

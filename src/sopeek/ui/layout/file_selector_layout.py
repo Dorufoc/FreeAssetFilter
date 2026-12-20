@@ -30,6 +30,7 @@ from components.styled_dialog import (
     create_basic_dialog,
     _show_dialog,
 )
+from components.favorites_dialog_view import FavoritesDialogContent
 from components.styled_scroll_area import StyledScrollBar, StyledScrollArea
 from components.styled_loading import StyledLoading
 from components.box_selection import BoxSelectionGesture
@@ -2762,13 +2763,23 @@ class FileSelectorLayout(QWidget):
         )
 
     def _commit_add_favorite(self, name: str, path: str) -> None:
-        """确认添加：名称非空时写入收藏夹并持久化。"""
+        """确认添加：名称非空时写入收藏夹并持久化。
+
+        若收藏夹弹窗当前处于打开状态，则原地刷新列表与计数。
+        """
         if not name:
             return
         service = self._favorites_service
         raw = service.load()
         raw.append({"name": name, "path": path})
         service.save(raw)
+        existing = self._dialog_kinds.get("favorites")
+        content = getattr(existing, "_favorites_content", None) if existing is not None else None
+        if content is not None:
+            try:
+                content.set_favorites(self._get_favorites(), current_path=self._current_path)
+            except RuntimeError:
+                pass
 
     def _show_favorites_dialog(self) -> None:
         """显示收藏夹对话框（工具栏星标按钮 / ``Ctrl+G``）。
@@ -2787,116 +2798,108 @@ class FileSelectorLayout(QWidget):
             return
         favorites = self._get_favorites()
 
-        body = QWidget()
-        register_widget_qss(body,("background: transparent;"))
-        body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(0, 0, 0, 0)
-        body_layout.setSpacing(8)
+        content = FavoritesDialogContent(
+            favorites=favorites,
+            current_path=self._current_path,
+        )
+        list_widget = content.list_widget
+        list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
+        list_widget.customContextMenuRequested.connect(
+            lambda pos: self._show_favorite_context_menu(list_widget, pos)
+        )
 
-        list_widget: Optional[QListWidget] = None
-        if not favorites:
-            empty_label = QLabel("暂无收藏，点击路径栏的 ★ 可添加当前路径")
-            empty_label.setWordWrap(True)
-            empty_label.setAlignment(Qt.AlignCenter)
-            register_widget_qss(empty_label,(
-                f"font-size: 14px; color: {tm.qss_color(tm.text_hint)}; background: transparent;"
-            ))
-            empty_label.setFixedHeight(120)
-            body_layout.addWidget(empty_label)
-        else:
-            list_widget = QListWidget()
-            list_widget.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            list_widget.setSelectionMode(QAbstractItemView.SingleSelection)
-            list_widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            list_widget.setEditTriggers(QAbstractItemView.NoEditTriggers)
-            list_widget.setMouseTracking(True)
-            register_widget_qss(list_widget,(f"""
-                QListWidget {{
-                    background: transparent; border: none;
-                    color: {tm.text.name()}; font-size: 13px;
-                }}
-                QListWidget::item {{
-                    padding: 8px 10px; border-radius: 6px;
-                }}
-                QListWidget::item:hover {{
-                    background-color: {tm.alpha_of(tm.fill, 60).name()};
-                }}
-            """))
-            for fav in favorites:
-                item = QListWidgetItem(f"{fav['name']}  -  {fav['path']}")
-                item.setData(Qt.ItemDataRole.UserRole, fav["path"])
-                item.setToolTip(fav["path"])
-                list_widget.addItem(item)
-            list_widget.setFixedHeight(280)
-
-            list_widget.itemActivated.connect(
-                lambda item: self._on_favorite_activated(item, list_widget)
-            )
-            list_widget.itemDoubleClicked.connect(
-                lambda item: self._on_favorite_activated(item, list_widget)
-            )
-            list_widget.setCurrentRow(0)
-            list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
-            list_widget.customContextMenuRequested.connect(
-                lambda pos: self._show_favorite_context_menu(list_widget, pos)
-            )
-            body_layout.addWidget(list_widget)
+        content.open_requested.connect(
+            lambda path: self._open_favorite_path(path, dialog)
+        )
+        content.rename_requested.connect(
+            lambda path: self._rename_favorite_by_path(path, content)
+        )
+        content.delete_requested.connect(
+            lambda path: self._delete_favorite_by_path(path, content)
+        )
+        content.add_current_requested.connect(self._add_current_path_to_favorites)
 
         dialog = StyledDialog(
             size="lg",
             title="收藏夹",
-            body_widget=body,
+            body_widget=content,
             footer_type=FOOTER_RIGHT,
             parent=self._dialog_parent(),
             modal=True,
         )
         dialog._favorites_list_widget = list_widget
-        if list_widget is not None:
+        dialog._favorites_content = content
+        if favorites:
             dialog.set_initial_focus_widget(list_widget)
+        else:
+            dialog.set_initial_focus_widget(content.search_edit)
         self._track_dialog(dialog, kind="favorites")
 
         close_btn = StyledButton("关闭", variant="primary")
         close_btn.clicked.connect(lambda: dialog.close_dialog(0))
         dialog._footer_layout.addWidget(close_btn)
         _show_dialog(dialog)
-        if list_widget is not None:
+        if favorites:
             list_widget.setFocus(Qt.FocusReason.OtherFocusReason)
+            list_widget.sync_indicator_immediately()
+
+    def _open_favorite_path(self, path: str, dialog: Optional[StyledDialog]) -> None:
+        """打开指定收藏路径；路径不存在时给出提示而不静默失败。"""
+        if not path:
+            return
+        if dialog is not None and getattr(dialog, "_is_closing", False):
+            return
+        if not os.path.isdir(path):
+            self._show_message_dialog("提示", f"文件夹不存在或已被移动：\n{path}")
+            return
+        self._navigate_to(path)
+        if isinstance(dialog, StyledDialog):
+            dialog.close_dialog(1)
 
     def _on_favorite_activated(self, item, list_widget) -> None:
         """双击收藏项 → 跳转到对应路径并关闭对话框。"""
-        dialog = list_widget.window()
-        if getattr(dialog, "_is_closing", False):
-            return
+        dialog = list_widget.window() if list_widget is not None else None
         path = item.data(Qt.ItemDataRole.UserRole)
-        if not path:
-            return
-        if os.path.isdir(path):
-            self._navigate_to(path)
-        if isinstance(dialog, StyledDialog):
-            dialog.close_dialog(1)
+        self._open_favorite_path(str(path or ""), dialog if isinstance(dialog, StyledDialog) else None)
 
     def _show_favorite_context_menu(self, list_widget, pos) -> None:
         """收藏夹项的右键菜单：打开 / 重命名 / 删除。"""
         item = list_widget.itemAt(pos)
         if not item:
             return
+        path = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        dialog = list_widget.window()
+        content = getattr(dialog, "_favorites_content", None)
         menu = StyledContextMenu(parent=list_widget)
         menu.add_item("打开", callback=lambda: self._on_favorite_activated(item, list_widget))
         menu.add_separator()
         menu.add_item(
             "重命名",
-            callback=lambda: self._rename_favorite(item, list_widget),
+            callback=lambda: self._rename_favorite_by_path(path, content)
+            if content is not None else self._rename_favorite(item, list_widget),
         )
         menu.add_item(
             "删除",
             danger=True,
-            callback=lambda: self._delete_favorite(item, list_widget),
+            callback=lambda: self._delete_favorite_by_path(path, content)
+            if content is not None else self._delete_favorite(item, list_widget),
         )
         menu.exec(list_widget.mapToGlobal(pos))
 
+    def _rename_favorite_by_path(self, path: str, content: Optional[FavoritesDialogContent]) -> None:
+        """按路径重命名收藏项（弹输入框）。"""
+        favorites = self._get_favorites()
+        fav = next((f for f in favorites if f["path"] == path), None)
+        if not fav:
+            return
+        self._prompt_input(
+            "重命名收藏", "请输入新的收藏名称:", fav["name"],
+            on_confirm=lambda name: self._commit_rename_favorite(path, name, None, content),
+        )
+
     def _rename_favorite(self, item, list_widget) -> None:
-        """重命名收藏项（弹输入框）。"""
+        """重命名收藏项（弹输入框，兼容旧签名）。"""
+        del list_widget
         path = item.data(Qt.ItemDataRole.UserRole)
         favorites = self._get_favorites()
         fav = next((f for f in favorites if f["path"] == path), None)
@@ -2907,7 +2910,13 @@ class FileSelectorLayout(QWidget):
             on_confirm=lambda name: self._commit_rename_favorite(path, name, item),
         )
 
-    def _commit_rename_favorite(self, path: str, name: str, item) -> None:
+    def _commit_rename_favorite(
+        self,
+        path: str,
+        name: str,
+        item=None,
+        content: Optional[FavoritesDialogContent] = None,
+    ) -> None:
         """确认重命名：更新名称并持久化（纯字符串格式自动升级为 dict）。"""
         if not name:
             return
@@ -2921,10 +2930,35 @@ class FileSelectorLayout(QWidget):
                 raw[i] = {"name": name, "path": path}
                 break
         service.save(raw)
-        item.setText(f"{name}  -  {path}")
+        if content is not None:
+            try:
+                content.update_item_name(path, name)
+            except RuntimeError:
+                pass
+        elif item is not None:
+            item.setText(f"{name}  -  {path}")
+
+    def _delete_favorite_by_path(self, path: str, content: Optional[FavoritesDialogContent]) -> None:
+        """按路径删除收藏项（带确认对话框）。"""
+        favorites = self._get_favorites()
+        fav = next((f for f in favorites if f["path"] == path), None)
+        name = fav["name"] if fav else path
+        dialog = create_basic_dialog(
+            title="确认删除",
+            message=f"确定要删除收藏 '{name}' 吗？",
+            cancel_text="取消",
+            confirm_text="删除",
+            parent=self._dialog_parent(),
+            modal=True,
+        )
+        self._track_dialog(dialog)
+        dialog.finished.connect(
+            lambda result: self._do_delete_favorite(path, None, None, content)
+            if result == 1 else None
+        )
 
     def _delete_favorite(self, item, list_widget) -> None:
-        """删除收藏项（带确认对话框）。"""
+        """删除收藏项（带确认对话框，兼容旧签名）。"""
         path = item.data(Qt.ItemDataRole.UserRole)
         text = item.text()
         name = text.split("  -  ", 1)[0] if "  -  " in text else path
@@ -2942,7 +2976,13 @@ class FileSelectorLayout(QWidget):
             if result == 1 else None
         )
 
-    def _do_delete_favorite(self, path: str, item, list_widget) -> None:
+    def _do_delete_favorite(
+        self,
+        path: str,
+        item=None,
+        list_widget=None,
+        content: Optional[FavoritesDialogContent] = None,
+    ) -> None:
         """确认删除后移除收藏项并刷新列表。"""
         service = self._favorites_service
         raw = service.load()
@@ -2954,8 +2994,14 @@ class FileSelectorLayout(QWidget):
             )
         ]
         service.save(raw)
-        row = list_widget.row(item)
-        list_widget.takeItem(row)
+        if content is not None:
+            try:
+                content.remove_item_by_path(path)
+            except RuntimeError:
+                pass
+        elif list_widget is not None and item is not None:
+            row = list_widget.row(item)
+            list_widget.takeItem(row)
 
     def _prompt_input(self, title: str, label_text: str, default_text: str,
                       on_confirm) -> None:

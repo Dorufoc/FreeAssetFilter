@@ -366,16 +366,11 @@ class StyledDialog(QWidget):
     # ── Footer ─────────────────────────────────────────────────────
 
     def _build_footer(self, footer_type: str, parent_layout):
-        # Web CSS: padding: 16px 24px, gap: 10px, border-top: 1px solid var(--divider-color)
+        # WinUI 3 ContentDialog 风格：内容区与按钮区之间不绘制硬分割线，靠留白区分层级。
         footer_frame = QWidget()
         footer_frame.setObjectName("footer_frame")
-        has_border = footer_type != FOOTER_NO_BORDER
-        divider = tm.alpha_of(
-            tm.surface if tm.is_dark_theme() else tm.text, 90
-        )
-        border_css = f"border-top: 1px solid {tm.qss_color(divider)};" if has_border else ""
         # Use object name selector to prevent style inheritance to child widgets
-        register_widget_qss(footer_frame,(f"#footer_frame {{ background: transparent; {border_css} }}"))
+        register_widget_qss(footer_frame, "#footer_frame { background: transparent; border: none; }")
 
         if footer_type == FOOTER_RIGHT:
             # Web CSS: justify-content: flex-end

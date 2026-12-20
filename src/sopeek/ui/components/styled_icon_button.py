@@ -14,11 +14,17 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtCore import QEasingCurve, QEvent, Property, QPropertyAnimation, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QPainter, QPaintEvent
 from PySide6.QtWidgets import QAbstractButton, QWidget
 
 from sopeek.ui.components.icon_utils import render_icon
+from sopeek.ui.components.paint_utils import render_soft_shadow
+from sopeek.ui.components.styled_button import (
+    compute_press_inset,
+    lerp_color,
+    lerp_float,
+)
 from theme import tm
 
 #: 方形按钮圆角（与 ``styled_ai_chat.CONTROL_RADIUS`` 保持一致）。
@@ -68,6 +74,11 @@ class StyledIconButton(QAbstractButton):
         self._shape = shape if shape in self.SHAPES else "square"
         self._variant = variant if variant in self.VARIANTS else "ghost"
         self._hovered = False
+        self._pressed = False
+        self._hover_progress = 0.0
+        self._press_progress = 0.0
+        self._hover_anim = QPropertyAnimation(self, b"hover_progress", self)
+        self._press_anim = QPropertyAnimation(self, b"press_progress", self)
 
         side = self.SIZE_CONFIG[self._size]
         self.setFixedSize(side, side)
@@ -152,50 +163,99 @@ class StyledIconButton(QAbstractButton):
         return QSize(side, side)
 
     # ------------------------------------------------------------------
+    # 状态动画属性
+    # ------------------------------------------------------------------
+
+    @Property(float)
+    def hover_progress(self) -> float:
+        return self._hover_progress
+
+    @hover_progress.setter
+    def hover_progress(self, value: float) -> None:
+        self._hover_progress = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    @Property(float)
+    def press_progress(self) -> float:
+        return self._press_progress
+
+    @press_progress.setter
+    def press_progress(self, value: float) -> None:
+        self._press_progress = float(value)
+        self.update()
+
+    def _animate_hover(self, target: float, duration: int = 150, easing=QEasingCurve.OutCubic) -> None:
+        self._hover_anim.stop()
+        if abs(self._hover_progress - target) < 1e-4:
+            self._hover_progress = target
+            self.update()
+            return
+        self._hover_anim.setDuration(duration)
+        self._hover_anim.setEasingCurve(easing)
+        self._hover_anim.setStartValue(self._hover_progress)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
+    def _animate_press(self, target: float, duration: int = 80, easing=QEasingCurve.OutCubic) -> None:
+        self._press_anim.stop()
+        if abs(self._press_progress - target) < 1e-4:
+            self._press_progress = target
+            self.update()
+            return
+        self._press_anim.setDuration(duration)
+        self._press_anim.setEasingCurve(easing)
+        self._press_anim.setStartValue(self._press_progress)
+        self._press_anim.setEndValue(target)
+        self._press_anim.start()
+
+    # ------------------------------------------------------------------
     # 绘制
     # ------------------------------------------------------------------
 
-    def _radius(self) -> float:
+    def _has_shadow_variant(self) -> bool:
+        """仅对实体感变体（accent / subtle）启用轻量软阴影。"""
+        return self._variant in ("accent", "subtle")
+
+    def _radius(self, side: Optional[float] = None) -> float:
         """返回当前形状对应的圆角半径。
+
+        Args:
+            side: 可选的按钮可见边长；默认取控件宽度。
 
         Returns:
             圆形取边长一半，方形取 :data:`SQUARE_RADIUS`。
         """
+        eff_side = float(self.width()) if side is None else float(side)
         if self._shape == "circle":
-            return self.width() / 2.0
+            return eff_side / 2.0
         return float(SQUARE_RADIUS)
 
-    def _background(self) -> Optional[QColor]:
-        """返回当前状态下的底色。
-
-        Returns:
-            需要绘制底色时返回 QColor；ghost 未悬停/未选中时返回 None。
-        """
+    def _background_for_state(self, *, hovered: bool, pressed: bool) -> Optional[QColor]:
+        """返回指定逻辑状态下的底色。"""
         if not self.isEnabled():
             if self._variant == "accent":
                 return tm.alpha_of(tm.text, 6)
             return None
-        pressed = self.isDown()
         checked = self.isChecked()
 
         if self._variant == "accent":
             if pressed:
                 return QColor(tm.accent_active)
-            if self._hovered:
+            if hovered:
                 return QColor(tm.accent_hover)
             return QColor(tm.accent)
 
         if self._variant == "danger":
             if pressed:
                 return tm.alpha_of(tm.danger, 22)
-            if self._hovered or checked:
+            if hovered or checked:
                 return tm.alpha_of(tm.danger, 15)
             return None
 
         if self._variant == "subtle":
             if pressed:
                 return tm.alpha_of(tm.text, 10)
-            if self._hovered:
+            if hovered:
                 return QColor(tm.hover_veil)
             return tm.alpha_of(tm.text, 5)
 
@@ -204,9 +264,23 @@ class StyledIconButton(QAbstractButton):
             return tm.accent_alpha(30)
         if pressed:
             return tm.alpha_of(tm.text, 10)
-        if self._hovered:
+        if hovered:
             return QColor(tm.hover_veil)
         return None
+
+    def _background(self) -> Optional[QColor]:
+        """返回当前动画进度下的插值底色。"""
+        if not self.isEnabled():
+            return self._background_for_state(hovered=False, pressed=False)
+        normal_bg = self._background_for_state(hovered=False, pressed=False)
+        hover_bg = self._background_for_state(hovered=True, pressed=False)
+        active_bg = self._background_for_state(hovered=self._hovered, pressed=True)
+        if normal_bg is None and hover_bg is None and active_bg is None:
+            return None
+        hover_t = max(0.0, min(1.0, self._hover_progress))
+        press_t = max(0.0, min(1.0, self._press_progress))
+        base = lerp_color(normal_bg, hover_bg, hover_t)
+        return lerp_color(base, active_bg, press_t)
 
     def _icon_color(self) -> QColor:
         """返回当前状态下的图标颜色。
@@ -225,28 +299,95 @@ class StyledIconButton(QAbstractButton):
         return QColor(tm.text)
 
     def paintEvent(self, event: QPaintEvent) -> None:
-        """绘制圆角底与线性图标。
+        """绘制软阴影、圆角底与线性图标（含三态过渡与像素级按压内缩）。
 
         Args:
             event: Qt 绘制事件。
         """
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        enabled = self.isEnabled()
+        is_dark = tm.is_dark_theme()
+        hover_t = max(0.0, min(1.0, self._hover_progress)) if enabled else 0.0
+        press_t = self._press_progress if enabled else 0.0
+
+        # 为带阴影变体在固定尺寸内预留 2px 紧凑留白，确保阴影绝不被边界裁切
+        pad = 2.0 if self._has_shadow_variant() else 0.0
+        base_w = max(1.0, float(self.width()) - pad * 2.0)
+        base_h = max(1.0, float(self.height()) - pad * 2.0)
+        base_x = pad
+        base_y = pad
+
+        inset = compute_press_inset(
+            base_w, base_h, press_t, allow_overshoot=(pad >= 0.5)
+        )
+        draw_rect = QRectF(
+            base_x + inset,
+            base_y + inset,
+            max(1.0, base_w - inset * 2.0),
+            max(1.0, base_h - inset * 2.0),
+        )
+        base_radius = self._radius(min(base_w, base_h))
+        draw_radius = max(1.0, base_radius - max(0.0, inset) * 0.35)
+        cx = draw_rect.center().x()
+        cy = draw_rect.center().y()
+
+        # 预烘焙软阴影（稳态尺寸查 LRU 缓存，动画期仅改透明度与缩放）
+        if enabled and self._has_shadow_variant() and pad >= 1.5:
+            press_sh_t = max(0.0, min(1.0, press_t))
+            if self._variant == "accent":
+                sh_color = QColor(0, 0, 0, 255)
+                if is_dark:
+                    sh_alpha = lerp_float(lerp_float(0.22, 0.28, hover_t), 0.10, press_sh_t)
+                else:
+                    sh_alpha = lerp_float(lerp_float(0.10, 0.14, hover_t), 0.05, press_sh_t)
+                sh_offset_y = lerp_float(lerp_float(0.8, 1.2, hover_t), 0.4, press_sh_t)
+            else:
+                sh_color = QColor(0, 0, 0, 255)
+                if is_dark:
+                    sh_alpha = lerp_float(lerp_float(0.18, 0.26, hover_t), 0.10, press_sh_t)
+                else:
+                    sh_alpha = lerp_float(lerp_float(0.08, 0.13, hover_t), 0.04, press_sh_t)
+                sh_offset_y = lerp_float(lerp_float(0.8, 1.2, hover_t), 0.4, press_sh_t)
+
+            sw = int(round(base_w))
+            sh = int(round(base_h))
+            shadow_pm = render_soft_shadow(
+                sw, sh, int(round(base_radius)), 4, sh_color, 4
+            )
+            if not shadow_pm.isNull():
+                pad_eff = (shadow_pm.width() - sw) // 2
+                painter.save()
+                painter.setClipRect(self.rect())
+                painter.setOpacity(sh_alpha)
+                painter.translate(cx, cy + sh_offset_y)
+                s_x = draw_rect.width() / base_w if base_w > 0 else 1.0
+                s_y = draw_rect.height() / base_h if base_h > 0 else 1.0
+                painter.scale(s_x, s_y)
+                painter.drawPixmap(
+                    int(round(-sw / 2.0 - pad_eff)),
+                    int(round(-sh / 2.0 - pad_eff)),
+                    shadow_pm,
+                )
+                painter.restore()
 
         background = self._background()
-        if background is not None:
+        if background is not None and background.alpha() > 0:
             painter.setPen(Qt.NoPen)
             painter.setBrush(background)
-            painter.drawRoundedRect(
-                QRectF(self.rect()), self._radius(), self._radius()
-            )
+            painter.drawRoundedRect(draw_rect, draw_radius, draw_radius)
 
-        icon_side = self.ICON_SIZE[self._size]
+        content_scale = (
+            max(0.90, min(1.04, (base_h - inset * 2.0) / base_h))
+            if base_h > 0
+            else 1.0
+        )
+        icon_side = self.ICON_SIZE[self._size] * content_scale
         icon_rect = QRectF(
-            (self.width() - icon_side) / 2.0,
-            (self.height() - icon_side) / 2.0,
-            float(icon_side),
-            float(icon_side),
+            cx - icon_side / 2.0,
+            cy - icon_side / 2.0,
+            icon_side,
+            icon_side,
         )
         render_icon(painter, self._icon, icon_rect, self._icon_color(), 1.8)
         painter.end()
@@ -255,25 +396,51 @@ class StyledIconButton(QAbstractButton):
     # 事件
     # ------------------------------------------------------------------
 
+    def mousePressEvent(self, event: object) -> None:
+        if getattr(event, "button", lambda: None)() == Qt.LeftButton and self.isEnabled():
+            self._pressed = True
+            self._animate_press(1.0, 80, QEasingCurve.OutCubic)
+        super().mousePressEvent(event)  # type: ignore[arg-type]
+
+    def mouseReleaseEvent(self, event: object) -> None:
+        if getattr(event, "button", lambda: None)() == Qt.LeftButton:
+            self._pressed = False
+            self._animate_press(0.0, 160, QEasingCurve.OutBack)
+        super().mouseReleaseEvent(event)  # type: ignore[arg-type]
+
     def enterEvent(self, event: object) -> None:
-        """悬停进入：记录状态并重绘。
+        """悬停进入：记录状态并启动动画。
 
         Args:
             event: Qt 进入事件。
         """
-        self._hovered = True
-        self.update()
+        if self.isEnabled():
+            self._hovered = True
+            self._animate_hover(1.0, 150, QEasingCurve.OutCubic)
         super().enterEvent(event)  # type: ignore[arg-type]
 
     def leaveEvent(self, event: object) -> None:
-        """悬停离开：记录状态并重绘。
+        """悬停离开：记录状态并复位动画。
 
         Args:
             event: Qt 离开事件。
         """
         self._hovered = False
-        self.update()
+        self._pressed = False
+        self._animate_hover(0.0, 180, QEasingCurve.OutCubic)
+        self._animate_press(0.0, 140, QEasingCurve.OutCubic)
         super().leaveEvent(event)  # type: ignore[arg-type]
+
+    def changeEvent(self, event: object) -> None:
+        if getattr(event, "type", lambda: None)() == QEvent.Type.EnabledChange and not self.isEnabled():
+            self._hovered = False
+            self._pressed = False
+            self._hover_anim.stop()
+            self._press_anim.stop()
+            self._hover_progress = 0.0
+            self._press_progress = 0.0
+            self.update()
+        super().changeEvent(event)  # type: ignore[arg-type]
 
     def _on_theme_changed(self, _theme: str = "") -> None:
         """主题切换后重绘（颜色在绘制时取 ``tm`` 令牌）。
