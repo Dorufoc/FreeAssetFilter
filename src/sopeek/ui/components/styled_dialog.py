@@ -33,6 +33,7 @@ from typing import Dict, List, Optional
 from theme import tm
 
 from components.styled_button import StyledButton
+from components.styled_icon_button import StyledIconButton
 from components.paint_utils import render_soft_shadow, shadow_padding
 from components.modal_guard import get_modal_guard
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
@@ -219,6 +220,8 @@ class StyledDialog(QWidget):
         self._nav_filter_installed = False
         #: 显式指定弹窗首次落焦控件（如收藏列表）；设置后优先于自动推断
         self._preferred_focus_widget: Optional[QWidget] = None
+        #: 标题栏右上角关闭按钮（``show_close=True`` 时创建，复用 StyledIconButton）
+        self._close_btn: Optional[StyledIconButton] = None
 
         # Drag support
         self._drag_pos: QPoint = None
@@ -345,8 +348,8 @@ class StyledDialog(QWidget):
 
         if show_close:
             header_layout.addSpacing(12)
-            close_btn = self._make_close_button()
-            header_layout.addWidget(close_btn, alignment=Qt.AlignTop)
+            self._close_btn = self._make_close_button()
+            header_layout.addWidget(self._close_btn, alignment=Qt.AlignTop)
 
         parent_layout.addWidget(header_frame)
 
@@ -466,21 +469,31 @@ class StyledDialog(QWidget):
 
     # ── Helpers ───────────────────────────────────────────────────
 
-    def _make_close_button(self) -> QPushButton:
-        # Web CSS: width: 32px; height: 32px; border-radius: var(--radius-sm)
-        btn = QPushButton()
-        btn.setFixedSize(32, 32)
-        btn.setCursor(QCursor(Qt.PointingHandCursor))
-        register_widget_qss(btn,(
-            f"QPushButton {{ background: transparent; border: none; border-radius: 6px;"
-            f" color: {tm.qss_color(tm.text_secondary)}; font-size: 18px; font-weight: 300; }}"
-            f"QPushButton:hover {{ background-color: {tm.qss_color(tm.alpha_of(tm.text if not tm.is_dark_theme() else tm.mid, 20))};"
-            f" color: {tm.text.name()}; }}"
-        ))
-        btn.setText("✕")
-        btn.setToolTip("关闭")
+    def _make_close_button(self) -> StyledIconButton:
+        """创建标题栏右上角关闭按钮（使用 Style UI 的 ``StyledIconButton``）。
+
+        Returns:
+            StyledIconButton: 32×32 的 ghost 方形关闭图标按钮。
+        """
+        btn = StyledIconButton(
+            "close",
+            size="lg",
+            shape="square",
+            variant="ghost",
+            tooltip="关闭",
+        )
+        btn.setObjectName("DialogCloseButton")
+        btn.setAccessibleName("关闭")
+        # 保留键盘可达性：不作为初始落焦或默认按钮，但用户主动移焦上去时
+        # Enter 仍可执行关闭。
+        btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         btn.clicked.connect(lambda: self.close_dialog(0))
         return btn
+
+    @property
+    def close_button(self) -> Optional[StyledIconButton]:
+        """返回标题栏右上角关闭按钮（``show_close=False`` 时为 ``None``）。"""
+        return self._close_btn
 
     @staticmethod
     def _make_label(text: str, font_size: int, weight, color: str) -> QLabel:
@@ -785,7 +798,7 @@ class StyledDialog(QWidget):
             pass
 
     def _is_close_button(self, button: QAbstractButton) -> bool:
-        """判断是否为标题栏的 ✕ 关闭按钮。
+        """判断是否为标题栏的关闭按钮。
 
         Args:
             button: 待判定按钮。
@@ -794,6 +807,10 @@ class StyledDialog(QWidget):
             bool: 是关闭按钮返回 True。
         """
         try:
+            if self._close_btn is not None and button is self._close_btn:
+                return True
+            if button.objectName() == "DialogCloseButton":
+                return True
             return button.text().strip() == "✕"
         except RuntimeError:
             return False

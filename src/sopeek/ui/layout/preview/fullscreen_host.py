@@ -14,8 +14,66 @@ previewer 从原父布局中摘除后 attach 进来，再以无边框方式 show
 from typing import Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QKeyEvent, QWindow
+from PySide6.QtGui import QCloseEvent, QHideEvent, QKeyEvent, QWindow
 from PySide6.QtWidgets import QApplication, QLayout, QVBoxLayout, QWidget
+
+# 当前处于分离全屏状态的宿主登记表（按激活先后顺序排列，末尾为最新）。
+# 所有预览器（视频 / 图片 / PDF / 文本 / 字体）均复用 PreviewFullscreenHost，
+# 统一在此协调全局浮窗中转站（FloatingPoolWindow）的叠放层级。
+_active_fullscreen_hosts: "list[PreviewFullscreenHost]" = []
+
+
+def _is_host_alive_and_fullscreen(host: "PreviewFullscreenHost") -> bool:
+    """判断全屏宿主是否有效且仍处于可见全屏状态。"""
+    try:
+        return bool(host.isVisible() and host.isFullScreen())
+    except RuntimeError:
+        return False
+
+
+def active_fullscreen_host() -> "Optional[PreviewFullscreenHost]":
+    """返回当前最上层的活跃分离全屏宿主；无活跃全屏时返回 None。"""
+    alive: list[PreviewFullscreenHost] = []
+    for host in _active_fullscreen_hosts:
+        if _is_host_alive_and_fullscreen(host):
+            alive.append(host)
+    _active_fullscreen_hosts[:] = alive
+    return alive[-1] if alive else None
+
+
+def _sync_floating_pools_zorder(
+    host: "Optional[PreviewFullscreenHost]",
+) -> None:
+    """通知进程内所有全局浮窗中转站按当前全屏宿主同步叠放层级。
+
+    通过鸭子类型方法 ``sync_zorder_for_fullscreen`` 解耦，避免与
+    ``FloatingPoolWindow`` 形成循环导入；进入全屏时将浮窗降到宿主下方，
+    退出全部全屏时恢复浮窗原有的全局置顶层级。
+    """
+    app = QApplication.instance()
+    if app is None:
+        return
+    for widget in list(app.topLevelWidgets()):
+        sync_fn = getattr(widget, "sync_zorder_for_fullscreen", None)
+        if not callable(sync_fn):
+            continue
+        try:
+            sync_fn(host)
+        except RuntimeError:
+            continue
+
+
+def _register_active_fullscreen_host(host: "PreviewFullscreenHost") -> None:
+    """登记活跃全屏宿主并把全局浮窗压到其下方。"""
+    _active_fullscreen_hosts[:] = [h for h in _active_fullscreen_hosts if h is not host]
+    _active_fullscreen_hosts.append(host)
+    _sync_floating_pools_zorder(host)
+
+
+def _unregister_active_fullscreen_host(host: "PreviewFullscreenHost") -> None:
+    """注销全屏宿主；若已无其他全屏宿主，恢复全局浮窗置顶。"""
+    _active_fullscreen_hosts[:] = [h for h in _active_fullscreen_hosts if h is not host]
+    _sync_floating_pools_zorder(active_fullscreen_host())
 
 
 class PreviewFullscreenHost(QWidget):
@@ -125,10 +183,11 @@ class PreviewFullscreenHost(QWidget):
             2. 分离全屏窗口位于主窗口之上。
         """
         self.showFullScreen()
+        _register_active_fullscreen_host(self)
         self._activate_window()
         # Windows 上窗口激活是异步请求，首次调用可能被窗口系统忽略
         # （应用刚从主窗口切换前台）；事件循环后再激活一次，
-        # 确保焦点最终落在宿主上、宿主位于主窗口之上。
+        # 确保焦点最终落在宿主上、宿主位于主窗口与全局浮窗之上。
         QTimer.singleShot(0, self._activate_window)
         # 监听窗口激活状态变化（QWindow 句柄需在窗口显示后才可用）
         QTimer.singleShot(0, self._watch_active_state)
@@ -200,23 +259,36 @@ class PreviewFullscreenHost(QWidget):
             )
 
     def _on_active_changed(self, active: bool) -> None:
-        """QWindow 激活状态变化 → 转发信号。"""
+        """QWindow 激活状态变化 → 转发信号并在重新激活时维持浮窗层级。"""
+        if active and _is_host_alive_and_fullscreen(self):
+            _register_active_fullscreen_host(self)
         self.activated_changed.emit(active)
 
     def _activate_window(self) -> None:
         """把焦点与顶层 Z 序交给本窗口。"""
+        if not self.isVisible():
+            return
         self.raise_()
         self.activateWindow()
         window = self.windowHandle()
         if window is not None:
             window.requestActivate()
         self.setFocus(Qt.ActiveWindowFocusReason)
+        if self.isFullScreen():
+            _register_active_fullscreen_host(self)
 
     def exit_fullscreen(self) -> None:
-        """退出全屏：还原内容到原父布局并隐藏宿主。"""
+        """退出全屏：还原内容到原父布局、隐藏宿主并恢复全局浮窗层级。"""
         self._stop_focus_guard()
         self.detach()
         self.hide()
+        _unregister_active_fullscreen_host(self)
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        """宿主被隐藏时同步注销全屏状态（兜底直接调用 hide() 的路径）。"""
+        super().hideEvent(event)
+        if self in _active_fullscreen_hosts:
+            _unregister_active_fullscreen_host(self)
 
     # ── 事件处理 ──
 

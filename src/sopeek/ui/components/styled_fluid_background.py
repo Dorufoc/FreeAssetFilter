@@ -829,15 +829,19 @@ class StyledFluidBackground(QWidget):
         # base palette each cycle, avoiding the visible color snap a linear
         # wrapped phase would produce.
         drift = math.sin(state.palette_phase * 2.0 * math.pi)
-        drifted_palette = [
-            hsv_shift(
-                color,
-                drift * self._PALETTE_DRIFT_HUE,
-                drift * self._PALETTE_DRIFT_SAT,
-                drift * self._PALETTE_DRIFT_VAL,
+        drifted_palette = []
+        for color in self._palette:
+            # 低饱和/无彩色按原饱和度比例衰减色相与饱和度漂移，避免纯黑白灰
+            # 封面在呼吸周期内因 h=-1 被钳成 0° 而周期性泛红。
+            sat_scale = min(1.0, max(0, color.hsvSaturation()) / 24.0)
+            drifted_palette.append(
+                hsv_shift(
+                    color,
+                    drift * self._PALETTE_DRIFT_HUE * sat_scale,
+                    drift * self._PALETTE_DRIFT_SAT * sat_scale,
+                    drift * self._PALETTE_DRIFT_VAL,
+                )
             )
-            for color in self._palette
-        ]
 
         blob_centers: list[tuple[float, float]] = []
         blob_radii: list[float] = []

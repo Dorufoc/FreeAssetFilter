@@ -120,6 +120,7 @@ class MPVState:
     error_message: str = ""
     last_update: float = field(default_factory=time.time)
     current_lut: str = ""  # 当前加载的LUT文件路径
+    is_core_idle: bool = False  # mpv core-idle 状态（True 表示未在推进播放时钟）
 
 
 class MPVManager(QObject):
@@ -160,6 +161,7 @@ class MPVManager(QObject):
     # 信号定义
     stateChanged = Signal(MPVState)  # 状态变化信号
     bufferingChanged = Signal(bool)  # 缓冲状态变化信号（paused-for-cache）
+    coreIdleChanged = Signal(bool)  # 核心空闲状态变化信号（core-idle）
     positionChanged = Signal(float, float)  # 位置变化信号（位置，时长）
     volumeChanged = Signal(int)  # 音量变化信号
     mutedChanged = Signal(bool)  # 静音状态变化信号
@@ -593,6 +595,7 @@ class MPVManager(QObject):
         for signal, slot in (
             (self._mpv_core.stateChanged, self._on_state_changed),
             (self._mpv_core.bufferingChanged, self._on_buffering_changed),
+            (self._mpv_core.coreIdleChanged, self._on_core_idle_changed),
             (self._mpv_core.positionChanged, self._on_position_changed),
             (self._mpv_core.durationChanged, self._on_duration_changed),
             (self._mpv_core.volumeChanged, self._on_volume_changed),
@@ -640,6 +643,7 @@ class MPVManager(QObject):
         try:
             self._mpv_core.stateChanged.disconnect(self._on_state_changed)
             self._mpv_core.bufferingChanged.disconnect(self._on_buffering_changed)
+            self._mpv_core.coreIdleChanged.disconnect(self._on_core_idle_changed)
             self._mpv_core.positionChanged.disconnect(self._on_position_changed)
             self._mpv_core.durationChanged.disconnect(self._on_duration_changed)
             self._mpv_core.volumeChanged.disconnect(self._on_volume_changed)
@@ -1218,6 +1222,10 @@ class MPVManager(QObject):
     def _on_buffering_changed(self, is_buffering: bool):
         """缓冲状态变化回调（直接转发，低频信号无需节流）。"""
         self.bufferingChanged.emit(bool(is_buffering))
+
+    def _on_core_idle_changed(self, is_core_idle: bool):
+        """核心空闲状态变化回调（直接转发，用于同步进度条时钟起停）。"""
+        self.coreIdleChanged.emit(bool(is_core_idle))
 
     def _on_position_changed(self, position: float, duration: float):
         """位置变化回调"""
@@ -2056,6 +2064,16 @@ class MPVManager(QObject):
             return False
         return self._mpv_core.is_paused()
 
+    def is_core_idle(self) -> bool:
+        """获取 mpv 是否处于核心空闲态（非阻塞，直接读取核心缓存）。
+
+        Returns:
+            bool: ``True`` 表示当前未推进播放时钟（预热/缓冲/暂停/空闲）。
+        """
+        if self._mpv_core is None:
+            return True
+        return self._mpv_core.is_core_idle()
+
     def is_muted(self) -> bool:
         """
         获取是否静音（非阻塞，直接读取核心缓存）
@@ -2396,7 +2414,8 @@ class MPVManager(QObject):
             error_code=0,
             error_message="",
             last_update=time.time(),
-            current_lut=self.get_current_lut()
+            current_lut=self.get_current_lut(),
+            is_core_idle=core.is_core_idle(),
         )
 
     def is_busy(self) -> bool:

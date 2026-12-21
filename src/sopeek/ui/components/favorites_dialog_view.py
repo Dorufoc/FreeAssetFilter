@@ -483,16 +483,20 @@ class FavoritesDialogContent(QWidget):
         root.addLayout(toolbar)
 
         # ── 2. 卡片式三态容器 ──────────────────────────────────────
-        self._card = _FavoritesCardFrame()
+        self._card = _FavoritesCardFrame(self)
         card_layout = QVBoxLayout(self._card)
         card_layout.setContentsMargins(2, 6, 2, 6)
         card_layout.setSpacing(0)
 
+        # 必须先将 QStackedLayout 挂到已绑定父控件的 card_layout 上，且子页带父控件：
+        # QStackedLayout.addWidget 加入首项时会立即对首项调用 show()；若此时栈布局与
+        # 首项均无父控件，首项会被当作独立顶层窗口短暂弹出再在 addLayout 时销毁，造成闪烁。
         self._stack = QStackedLayout()
         self._stack.setContentsMargins(0, 0, 0, 0)
+        card_layout.addLayout(self._stack)
 
         # 状态 0：收藏夹列表（单击即跳转）
-        self._list_widget = FavoritesListWidget()
+        self._list_widget = FavoritesListWidget(self._card)
         self._list_widget.itemClicked.connect(self._on_item_activated)
         self._list_widget.itemActivated.connect(self._on_item_activated)
         self._list_widget.rename_key_pressed.connect(
@@ -511,6 +515,7 @@ class FavoritesDialogContent(QWidget):
             desc_text="点击路径栏的 ★ 按钮或下方按钮，快速收藏常用文件夹",
             button_text="收藏当前文件夹",
             on_click=self.add_current_requested.emit,
+            parent=self._card,
         )
         self._stack.addWidget(self._empty_page["page"])
 
@@ -521,10 +526,10 @@ class FavoritesDialogContent(QWidget):
             desc_text="试试其他名称或路径关键词",
             button_text="清空搜索",
             on_click=self._search_edit.clear,
+            parent=self._card,
         )
         self._stack.addWidget(self._no_match_page["page"])
 
-        card_layout.addLayout(self._stack)
         root.addWidget(self._card)
 
         # ── 3. 复用行内操作按钮栏（挂在 viewport 上） ─────────────
@@ -635,8 +640,9 @@ class FavoritesDialogContent(QWidget):
         desc_text: str,
         button_text: str,
         on_click,
+        parent: Optional[QWidget] = None,
     ) -> dict:
-        page = QWidget()
+        page = QWidget(parent)
         register_widget_qss(page, "background: transparent;")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(24, 24, 24, 24)

@@ -1306,23 +1306,48 @@ class FilePoolLayout(QWidget):
         self._card_layout.set_mode(mode)
 
         # 现有卡片原地迁移形态/样式与缩放基准
+        info_by_path = {
+            os.path.normpath(str(fi.get("path", ""))): fi
+            for fi in self.items
+            if fi.get("path")
+        }
         card_layout_mode = self._card_layout_mode()
         is_grid = mode == "grid"
         for path, card in self._card_widgets.items():
             card.set_tile_style(is_grid)
             card.set_layout_mode(card_layout_mode)
+            file_info = info_by_path.get(path)
             if is_grid:
+                card.set_overlay_enabled(False)
                 card.clear_actions()
+                card.set_subtitle("")
+                if file_info is not None:
+                    from sopeek.ui.components.file_card_core import format_card_tooltip
+
+                    display_name = (
+                        file_info.get("display_name")
+                        or file_info.get("name")
+                        or os.path.basename(path)
+                    )
+                    card.setToolTip(
+                        format_card_tooltip(
+                            display_name, self._build_info_text(file_info)
+                        )
+                    )
                 card.set_scale(
                     self._card_scale, base_overrides=self._grid_base_overrides
                 )
             else:
+                card.set_overlay_enabled(True)
                 card.clear_actions()
                 self._add_card_actions(card, path)
+                if file_info is not None:
+                    card.set_subtitle(self._build_info_text(file_info))
                 card.set_fixed_width(None)
                 card.set_scale(
                     self._card_scale, base_overrides=self._card_base_overrides
                 )
+                self._install_card_filters(card)
         self._card_layout.setSpacing(4 if is_grid else int(5 * self._card_scale))
         self._sync_pool_card_geometry()
         self._refresh_all_card_overlays()
@@ -1615,8 +1640,11 @@ class FilePoolLayout(QWidget):
     # ═════════════════════════════════════════════════════════════════════
 
     def _add_card_actions(self, card: StyledInfoCard, file_path: str) -> None:
-        """为列表卡添加悬浮操作按钮（重命名 / 删除）。
+        """为经典列表卡添加右侧 hover 图标操作按钮（编辑重命名 / 从文件池移除）。
 
+        按钮样式与排布对齐收藏夹弹窗（``favorites_dialog_view.py``）：
+        编辑使用 ``edit.svg``（``ghost`` 变体），移除使用 ``trash.svg``（``danger`` 变体），
+        均为 ``sm`` 尺寸 ``StyledButton`` 图标按钮。
         网格瓦片卡不添加悬浮按钮（删除走右键；重命名走底栏按钮进入编辑态
         后单击卡片，见 :meth:`set_rename_edit_mode`）。
 
@@ -1624,12 +1652,15 @@ class FilePoolLayout(QWidget):
             card: 目标卡片。
             file_path: 卡片对应文件路径（按钮回调绑定用）。
         """
+        edit_icon = str(self._icons_dir / "edit.svg")
         trash_icon = str(self._icons_dir / "trash.svg")
         card.add_action(
-            "重命名",
-            variant="secondary",
+            "",
+            icon=edit_icon,
+            variant="ghost",
             size="sm",
             callback=lambda fp=file_path: self.rename_file_by_path(fp),
+            tooltip="重命名",
         )
         card.add_action(
             "",
@@ -1637,6 +1668,7 @@ class FilePoolLayout(QWidget):
             variant="danger",
             size="sm",
             callback=lambda fp=file_path: self.remove_file(fp),
+            tooltip="从文件池移除",
         )
 
     def add_file(self, file_info: dict) -> None:

@@ -14,8 +14,8 @@ from PySide6.QtWidgets import (
     QApplication, QScrollArea, QFileDialog,
 )
 from PySide6.QtCore import (
-    Qt, Signal, QRectF, QPropertyAnimation, QEasingCurve, Property,
-    QPoint, QEvent, QObject, QTimer, QUrl,
+    Qt, Signal, QRect, QRectF, QPropertyAnimation, QEasingCurve, Property,
+    QPoint, QPointF, QEvent, QObject, QTimer, QUrl,
 )
 from PySide6.QtGui import (
     QPainter, QColor, QPaintEvent, QPen, QFont, QHideEvent, QCloseEvent,
@@ -606,17 +606,34 @@ class AccentColorButton(QWidget):
 
 
 class CustomAccentButton(QWidget):
-    """自定义主题色按钮 — 360° 全色谱渐变圆 + 选中描边。"""
+    """自定义主题色按钮 — 360° 全色谱渐变圆 + 悬停缩放动效 + 选中态指示。"""
 
     clicked = Signal()
 
     def __init__(self, selected: bool = False, parent=None):
         super().__init__(parent)
         self._selected = selected
+        self._custom_color: str = ""
+        self._hovered = False
+        self._hover_progress = 0.0
         self.setFixedSize(40, 40)
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_Hover, True)
         self.setAttribute(Qt.WA_StyledBackground, False)
+        self._update_tooltip()
+
+        self._hover_anim = QPropertyAnimation(self, b"hover_progress", self)
+        self._hover_anim.setDuration(180)
+        self._hover_anim.setEasingCurve(QEasingCurve.InOutCubic)
+
+    @Property(float)
+    def hover_progress(self) -> float:
+        return self._hover_progress
+
+    @hover_progress.setter
+    def hover_progress(self, value: float) -> None:
+        self._hover_progress = max(0.0, min(1.0, float(value)))
+        self.update()
 
     @property
     def selected(self) -> bool:
@@ -624,8 +641,43 @@ class CustomAccentButton(QWidget):
 
     @selected.setter
     def selected(self, value: bool):
-        self._selected = value
+        self._selected = bool(value)
+        self._update_tooltip()
         self.update()
+
+    @property
+    def custom_color(self) -> str:
+        return self._custom_color
+
+    @custom_color.setter
+    def custom_color(self, hex_color: str) -> None:
+        normalized = str(hex_color or "").strip().upper()
+        if normalized != self._custom_color:
+            self._custom_color = normalized
+            self._update_tooltip()
+            self.update()
+
+    def _update_tooltip(self) -> None:
+        if self._selected and self._custom_color.startswith("#"):
+            self.setToolTip(f"自定义主题色 ({self._custom_color})")
+        else:
+            self.setToolTip("自定义主题色")
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_progress)
+        self._hover_anim.setEndValue(1.0)
+        self._hover_anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_progress)
+        self._hover_anim.setEndValue(0.0)
+        self._hover_anim.start()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -640,8 +692,28 @@ class CustomAccentButton(QWidget):
         painter.setClipRect(self.rect())
         rect = QRectF(6, 6, self.width() - 12, self.height() - 12)
 
+        # 与 AccentColorButton 保持一致的悬停缩放反馈
+        scale = 1.0 + 0.1 * self._hover_progress
+        cx = rect.center().x()
+        cy = rect.center().y()
+        sw = rect.width() * scale
+        sh = rect.height() * scale
+        scaled_rect = QRectF(cx - sw / 2, cy - sh / 2, sw, sh)
+
+        # 选中描边
+        if self._selected:
+            ring_color = (
+                QColor(self._custom_color)
+                if self._custom_color.startswith("#")
+                else tm.accent
+            )
+            pen = QPen(ring_color, 3)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(scaled_rect.adjusted(-3, -3, 3, 3))
+
         # 360° 全色谱锥形渐变：红 → 黄 → 绿 → 青 → 蓝 → 紫 → 红
-        gradient = QConicalGradient(rect.center(), 0)
+        gradient = QConicalGradient(scaled_rect.center(), 0)
         gradient.setColorAt(0.0 / 6, QColor("#FF0000"))
         gradient.setColorAt(1.0 / 6, QColor("#FFFF00"))
         gradient.setColorAt(2.0 / 6, QColor("#00FF00"))
@@ -652,14 +724,14 @@ class CustomAccentButton(QWidget):
 
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(gradient))
-        painter.drawEllipse(rect)
+        painter.drawEllipse(scaled_rect)
 
-        # 选中描边
-        if self._selected:
-            pen = QPen(tm.accent, 3)
-            painter.setPen(pen)
-            painter.setBrush(Qt.NoBrush)
-            painter.drawEllipse(rect.adjusted(-3, -3, 3, 3))
+        # 选中自定义色时，中心叠加当前自选色圆点，直观反馈已选色值
+        if self._selected and self._custom_color.startswith("#"):
+            inner_r = scaled_rect.width() * 0.27
+            painter.setPen(QPen(QColor("#FFFFFF"), 1.6))
+            painter.setBrush(QColor(self._custom_color))
+            painter.drawEllipse(scaled_rect.center(), inner_r, inner_r)
         painter.end()
 
 
@@ -1556,9 +1628,9 @@ class AppearanceSettingsPage(QWidget):
         
         面板引用在页面生命周期内持久存在，不因关闭而丢失。
         """
-        # 确保面板存在（只创建一次）
+        # 确保面板存在（只创建一次；主题强调色固定为不透明 #RRGGBB，关闭透明度通道）
         if self._custom_panel is None:
-            self._custom_panel = _ColorPanel(parent=self)
+            self._custom_panel = _ColorPanel(parent=self, alpha_enabled=False)
             self._custom_panel.color_selected.connect(self._on_panel_color_changed)
             self._custom_panel.closed.connect(self._on_panel_closed)
         
@@ -1577,9 +1649,13 @@ class AppearanceSettingsPage(QWidget):
             # 面板可见且未在关闭中 → 关闭
             panel.close_animated()
         else:
-            # 面板隐藏 → 打开
+            # 面板隐藏 → 打开（对齐触发器右侧，空间不足时由面板自动翻转/钳制）
+            anchor_rect = QRect(
+                self._custom_btn.mapToGlobal(QPoint(0, 0)),
+                self._custom_btn.size(),
+            )
             btn_pos = self._custom_btn.mapToGlobal(
-                QPoint(self._custom_btn.width() + 4, 0)
+                QPoint(self._custom_btn.width() + 8, 0)
             )
             
             initial = self._current_accent
@@ -1590,9 +1666,10 @@ class AppearanceSettingsPage(QWidget):
             # 更新按钮状态
             for btn in self._color_buttons:
                 btn.selected = False
+            self._custom_btn.custom_color = initial
             self._custom_btn.selected = True
             
-            panel.show_animated(btn_pos)
+            panel.show_animated(btn_pos, placement="right", anchor_rect=anchor_rect)
             # 安装外部点击事件过滤器（在面板显示后安装）
             self._install_outside_click_filter()
 
@@ -1652,12 +1729,8 @@ class AppearanceSettingsPage(QWidget):
             if self._custom_panel is None or not self._custom_panel.isVisible():
                 return False
             
-            # Check if click is inside the panel
-            panel_global_rect = QRectF(
-                self._custom_panel.mapToGlobal(QPoint(0, 0)),
-                self._custom_panel.size(),
-            )
-            if panel_global_rect.contains(global_pos):
+            # Check if click is inside the visible panel card (excluding shadow margin)
+            if self._custom_panel.card_global_rect().contains(QPointF(global_pos)):
                 # Click inside panel → ignore, let panel handle it
                 return False
             
@@ -1683,6 +1756,7 @@ class AppearanceSettingsPage(QWidget):
         for btn in self._color_buttons:
             btn.selected = False
         if self._custom_btn is not None:
+            self._custom_btn.custom_color = hex_color
             self._custom_btn.selected = True
         # 色板拖动会连续触发：走去抖通道，避免每帧重下发主窗口。
         self.appearance_params_changed.emit()
@@ -1758,6 +1832,11 @@ class AppearanceSettingsPage(QWidget):
             self._ambient_toggle.toggled.disconnect(self._on_ambient_toggled)
             self._ambient_toggle.checked = self._bg_ambient
             self._ambient_toggle.toggled.connect(self._on_ambient_toggled)
+        # 同步自定义强调色按钮与浮动颜色面板主题
+        if self._custom_btn is not None:
+            self._custom_btn.update()
+        if self._custom_panel is not None:
+            self._custom_panel.refresh_theme()
         # 重新应用背景模式相关的可见性/置灰状态
         self._update_bg_ui_state()
 
@@ -1788,11 +1867,13 @@ class AppearanceSettingsPage(QWidget):
                 and btn.color_hex.upper() == saved_accent.upper()
             )
         if self._custom_btn is not None:
-            self._custom_btn.selected = (
+            is_custom = (
                 isinstance(saved_accent, str)
                 and not is_preset
                 and saved_accent.upper() != "AUTO"
             )
+            self._custom_btn.custom_color = saved_accent if is_custom else ""
+            self._custom_btn.selected = is_custom
 
         saved_bg = self._staging_cache.get("appearance.background", {}) or {}
         saved_bg_mode = saved_bg.get("mode", "mica")

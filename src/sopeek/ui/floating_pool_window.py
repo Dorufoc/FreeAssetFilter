@@ -88,7 +88,9 @@ Module constants:
 
 from __future__ import annotations
 
+import ctypes
 import os
+import sys
 from typing import Any, Callable, Optional, Sequence
 
 from PySide6.QtCore import (
@@ -637,6 +639,11 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self._exit_waiters: list[Callable[[], None]] = []
         self._exit_guard: Optional[QTimer] = None
 
+        # 分离全屏宿主协同状态：存在活跃分离全屏窗口时，浮窗暂退至非置顶并
+        # 叠在全屏宿主下方，避免覆盖全屏预览画面；退出全部全屏后自动恢复置顶。
+        self._under_fullscreen = False
+        self._fullscreen_host_ref: Optional[QWidget] = None
+
         # 动画句柄（每次启动前先停旧的，避免叠加）。
         self._morph_anim: Optional[QPropertyAnimation] = None
         self._drag_anim: Optional[QPropertyAnimation] = None
@@ -1147,6 +1154,10 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         if not self._shown_once:
             self._shown_once = True
             self._play_entrance()
+        # 竞态兜底：若浮窗在分离全屏已开启后才被延迟创建并显示，立即让位到
+        # 全屏宿主之下（事件循环下一拍再补同步一次，避免 Qt show 末尾复位 Z 序）。
+        self._sync_with_current_fullscreen_host()
+        QTimer.singleShot(0, self, self._sync_with_current_fullscreen_host)
         if self._shown_diag_logged:
             return
         self._shown_diag_logged = True
@@ -1200,7 +1211,121 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         except RuntimeError:
             pass
         self._collapse_pending = False
+        self._under_fullscreen = False
+        self._fullscreen_host_ref = None
         super().closeEvent(event)
+
+    # ── 分离全屏层级协同（叠在全屏宿主下方 / 退出后恢复置顶）────
+
+    @property
+    def is_under_fullscreen(self) -> bool:
+        """当前是否因分离全屏窗口而退至非置顶叠放层。"""
+        return self._under_fullscreen
+
+    @staticmethod
+    def _native_hwnd(widget: Optional[QWidget]) -> Optional[int]:
+        """安全读取窗口既有原生句柄（不触发 ``winId()`` 强制建窗）。"""
+        if widget is None:
+            return None
+        try:
+            wid = widget.internalWinId()
+        except RuntimeError:
+            return None
+        if not wid:
+            return None
+        hwnd = int(wid)
+        return hwnd if hwnd != 0 else None
+
+    @staticmethod
+    def _win32_set_window_zorder(hwnd: int, insert_after: int) -> bool:
+        """仅调整 Windows 顶层窗口 Z 序，不改几何、不抢焦点、不重建 HWND。"""
+        if sys.platform != "win32" or not hwnd:
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            set_pos = user32.SetWindowPos
+            set_pos.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            set_pos.restype = ctypes.c_int
+            # SWP_NOSIZE (0x0001) | SWP_NOMOVE (0x0002) | SWP_NOACTIVATE (0x0010)
+            flags = 0x0001 | 0x0002 | 0x0010
+            return bool(
+                set_pos(
+                    ctypes.c_void_p(hwnd),
+                    ctypes.c_void_p(insert_after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    flags,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - 平台调用异常不阻断主流程
+            debug(f"[floating_pool] SetWindowPos 调整层级失败：{exc}")
+            return False
+
+    def _apply_fullscreen_zorder(self, fullscreen_host: Optional[QWidget]) -> None:
+        """把当前 ``_under_fullscreen`` 意图落到原生窗口 Z 序。
+
+        使用 Win32 ``SetWindowPos`` 而非 ``setWindowFlag``：修改 Qt 窗口标志
+        会触发原生 HWND 重建（闪烁并丢失 ``WA_DropSiteRegistered`` 拖放站点），
+        直接操作 Z 序可实现零闪烁降级与无损恢复。
+        """
+        self_hwnd = self._native_hwnd(self)
+        if sys.platform == "win32" and self_hwnd is not None:
+            HWND_TOPMOST = -1
+            HWND_NOTOPMOST = -2
+            if fullscreen_host is not None:
+                # 1) 先移除 WS_EX_TOPMOST，离开全局置顶带；
+                self._win32_set_window_zorder(self_hwnd, HWND_NOTOPMOST)
+                # 2) 再精确插入到全屏宿主正下方，避免抢占全屏画面。
+                host_hwnd = self._native_hwnd(fullscreen_host)
+                if host_hwnd is not None:
+                    self._win32_set_window_zorder(self_hwnd, host_hwnd)
+            else:
+                self._win32_set_window_zorder(self_hwnd, HWND_TOPMOST)
+            return
+
+        # 非 Windows 或无原生句柄环境（如 offscreen 测试）做 Qt 层兜底
+        if fullscreen_host is not None:
+            self.lower()
+
+    def _sync_with_current_fullscreen_host(self) -> None:
+        """查询当前是否存在活跃分离全屏宿主并同步自身层级。"""
+        try:
+            from sopeek.ui.layout.preview.fullscreen_host import active_fullscreen_host
+        except Exception:  # noqa: BLE001
+            return
+        host = active_fullscreen_host()
+        if host is not None or self._under_fullscreen:
+            self.sync_zorder_for_fullscreen(host)
+
+    def sync_zorder_for_fullscreen(
+        self, fullscreen_host: Optional[QWidget]
+    ) -> None:
+        """按当前分离全屏宿主同步浮窗叠放层级。
+
+        Args:
+            fullscreen_host: 当前活跃的分离全屏宿主窗口；传入 ``None`` 表示
+                所有分离全屏已退出，浮窗恢复全局置顶。
+        """
+        if fullscreen_host is not None:
+            self._under_fullscreen = True
+            self._fullscreen_host_ref = fullscreen_host
+            self._apply_fullscreen_zorder(fullscreen_host)
+        else:
+            if not self._under_fullscreen:
+                return
+            self._under_fullscreen = False
+            self._fullscreen_host_ref = None
+            self._apply_fullscreen_zorder(None)
 
     def _on_theme_refresh(self, *_args) -> None:
         """主题/配色变化：重绘自身、重注册文字样式并重建全部条目行图标。
@@ -1212,6 +1337,10 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         Args:
             *_args: 主题信号附带参数（未使用）。
         """
+        from shiboken6 import isValid as _isValid
+
+        if not _isValid(self):
+            return
         self._apply_label_styles()
         self.update()
         # 主题 / 配色变化会重新注册子控件 QSS：下一次展开前重新预热一次。

@@ -278,8 +278,9 @@ def test_dialog_enter_from_input_falls_back_to_primary(
 def test_dialog_enter_on_focused_close_button_closes(
     host: QWidget, qapp: Any
 ) -> None:
-    """用户主动把焦点移到标题栏 ✕ 时，Enter 执行关闭而不是找默认按钮。"""
+    """用户主动把焦点移到标题栏关闭按钮时，Enter 执行关闭而不是找默认按钮。"""
     from sopeek.ui.components.styled_dialog import StyledDialog
+    from sopeek.ui.components.styled_icon_button import StyledIconButton
 
     dialog = StyledDialog(
         title="t", body_widget=QWidget(), parent=host, animate=False
@@ -289,11 +290,9 @@ def test_dialog_enter_on_focused_close_button_closes(
     dialog.show()
     qapp.processEvents()
     try:
-        close_btn = next(
-            b
-            for b in dialog.findChildren(QAbstractButton)
-            if b.text().strip() == "✕"
-        )
+        close_btn = dialog.close_button
+        assert isinstance(close_btn, StyledIconButton)
+        assert close_btn.icon_name() == "close"
         close_btn.setFocus()
         qapp.processEvents()
         assert QApplication.focusWidget() is close_btn
@@ -305,6 +304,84 @@ def test_dialog_enter_on_focused_close_button_closes(
         if dialog.isVisible():
             dialog.close_dialog(0)
         dialog.deleteLater()
+        qapp.processEvents()
+
+
+def test_dialog_close_button_uses_styled_icon_button(
+    host: QWidget, qapp: Any
+) -> None:
+    """StyledDialog 右上角关闭按钮必须复用 StyledIconButton，而非手写 QPushButton。"""
+    from sopeek.ui.components.styled_dialog import StyledDialog
+    from sopeek.ui.components.styled_icon_button import StyledIconButton
+
+    dialog = StyledDialog(
+        title="标题", body_widget=QWidget(), parent=host, show_close=True, animate=False
+    )
+    results: list = []
+    dialog.closing.connect(lambda r: results.append(r))
+    dialog.show()
+    qapp.processEvents()
+    try:
+        close_btn = dialog.close_button
+        assert isinstance(close_btn, StyledIconButton)
+        assert close_btn.icon_name() == "close"
+        assert close_btn.objectName() == "DialogCloseButton"
+        assert close_btn.toolTip() == "关闭"
+        assert (close_btn.width(), close_btn.height()) == (32, 32)
+        assert dialog._is_close_button(close_btn) is True
+
+        close_btn.click()
+        qapp.processEvents()
+        assert results == [0]
+    finally:
+        if dialog.isVisible():
+            dialog.close_dialog(0)
+        dialog.deleteLater()
+        qapp.processEvents()
+
+    no_close = StyledDialog(
+        title="无关闭按钮", body_widget=QWidget(), parent=host, show_close=False, animate=False
+    )
+    try:
+        assert no_close.close_button is None
+    finally:
+        no_close.deleteLater()
+        qapp.processEvents()
+
+
+def test_drawer_close_button_uses_styled_icon_button(
+    host: QWidget, qapp: Any
+) -> None:
+    """StyledDrawer 右上角关闭按钮同样复用 StyledIconButton，点击后关闭抽屉。"""
+    from sopeek.ui.components.styled_drawer import StyledDrawer
+    from sopeek.ui.components.styled_icon_button import StyledIconButton
+
+    drawer = StyledDrawer(title="详情", parent=host)
+    close_btn = drawer.close_button
+    assert isinstance(close_btn, StyledIconButton)
+    assert close_btn.icon_name() == "close"
+    assert close_btn.objectName() == "DrawerCloseButton"
+    assert close_btn.toolTip() == "关闭"
+    assert (close_btn.width(), close_btn.height()) == (32, 32)
+
+    drawer.open_drawer()
+    QTest.qWait(350)
+    qapp.processEvents()
+    try:
+        assert drawer.is_open is True
+        close_btn.click()
+        QTest.qWait(350)
+        qapp.processEvents()
+        assert drawer.is_open is False
+    finally:
+        drawer.deleteLater()
+        qapp.processEvents()
+
+    bare_drawer = StyledDrawer(bare=True, parent=host)
+    try:
+        assert bare_drawer.close_button is None
+    finally:
+        bare_drawer.deleteLater()
         qapp.processEvents()
 
 

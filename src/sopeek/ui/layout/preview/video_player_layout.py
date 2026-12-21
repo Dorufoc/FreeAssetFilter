@@ -20,7 +20,6 @@ GNU Affero General Public License for more details.
 import os
 import sys
 import threading
-from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -50,6 +49,7 @@ from layout.preview.fullscreen_host import PreviewFullscreenHost
 from sopeek.core.managers.mpv_manager import MPVManager, MPVState
 from sopeek.core.native.bridges.mpv_player_core import MpvEndFileReason
 from sopeek.core.managers.heartbeat_manager import HeartbeatManager
+from sopeek.core.preview.cover_palette_extractor import extract_cover_palette
 from sopeek.services.media_metadata_service import MediaMetadataService
 from sopeek.utils.app_logger import info, debug, warning, error
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
@@ -103,10 +103,10 @@ class _AudioMetadataTask(QRunnable):
 
     ``run()`` 在 ``thread_pools.pool("interactive")`` 的池线程执行：单次
     ``MediaMetadataService.extract_audio_metadata`` 读取标签/封面/编码参数，
-    并在 worker 内完成封面 64x64 Counter 调色板提取（算法与布局的
-    ``_extract_palette_from_cover`` 逐字一致，仅移线程）。结果经 ``done``
-    信号回主线程，由布局令牌守卫决定是否采纳——快速切换音频时陈旧结果
-    直接丢弃，UI 线程绝不执行 mutagen 解析 / 调色板循环。
+    并在 worker 内完成封面 OKLab 感知聚类与角色化调色板提取（委托给
+    ``_extract_palette_from_cover``）。结果经 ``done`` 信号回主线程，由布局
+    令牌守卫决定是否采纳——快速切换音频时陈旧结果直接丢弃，UI 线程绝不执行
+    mutagen 解析 / 调色板计算。
     """
 
     def __init__(self, file_path: str, token: int) -> None:
@@ -540,6 +540,14 @@ class VideoPlayerLayout(QWidget):
             self._media_load_task.request_cancel()
             self._media_load_task = None
         self._media_ready = False
+        self._is_buffering = False
+        self._duration = 0.0
+        self._current_position = 0.0
+        self._pending_seek_value = None
+        self._last_seek_sent_pos = None
+        self._seek_debounce_timer.stop()
+        # 切换/预热期间立即重置并停表，禁止进度条在加载动画结束前抢跑
+        self._player_bar.reset_playback()
         self._current_file = file_path
         self._current_media_is_audio = bool(is_audio)
         # P7.3：切文件立即释放上一段的视频帧组（帧组只在当前预览期间有意义）。
@@ -834,60 +842,19 @@ class VideoPlayerLayout(QWidget):
 
     @staticmethod
     def _extract_palette_from_cover(cover_data: bytes) -> list[QColor]:
-        """从封面图像数据中抽取 2-5 个主导色。
+        """从封面图像数据中抽取 5 个流体背景角色化主导色。
 
-        实现为轻量级量化：缩放到 64x64 后按 32 步长对 RGB 分桶，
-        返回出现频率最高的颜色。若可抽取颜色少于 2 个则返回空列表，
-        让调用方回退到主题强调色。
+        委托给 :func:`sopeek.core.preview.cover_palette_extractor.extract_cover_palette`：
+        在 OKLab 感知空间完成空间加权聚类、占比×显著性筛选与角色化雕塑。
+        解码失败或无有效像素时返回空列表，由调用方回退主题强调色。
 
         Args:
             cover_data: 封面图像二进制数据（JPEG/PNG）。
 
         Returns:
-            2-5 个 QColor 组成的列表；失败时返回空列表。
+            5 个 QColor 组成的列表；失败时返回空列表。
         """
-        image = QImage.fromData(cover_data)
-        if image.isNull():
-            return []
-
-        image = image.scaled(
-            64, 64, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
-        )
-
-        # 单次转换为 RGBA8888 后直接读像素缓冲，避免逐像素 QColor/pixel()
-        # 跨界调用（旧实现为 4096 次对象构造）。分桶语义与顺序逐项保持：
-        # 行主序遍历、优先出现顺序参与 Counter 平局排序、32 步长分桶、
-        # alpha<=0 跳过。输出与旧实现完全一致（见对拍测试）。
-        rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
-        width, height = rgba.width(), rgba.height()
-        stride = rgba.bytesPerLine()
-        pixels = memoryview(rgba.constBits()).cast("B")
-
-        buckets: Counter = Counter()
-        for y in range(height):
-            row_start = y * stride
-            for x in range(width):
-                i = row_start + x * 4
-                if pixels[i + 3] == 0:
-                    continue
-                key = (
-                    (pixels[i] // 32) * 32,
-                    (pixels[i + 1] // 32) * 32,
-                    (pixels[i + 2] // 32) * 32,
-                )
-                buckets[key] += 1
-
-        if not buckets:
-            return []
-
-        top_colors = buckets.most_common(5)
-        palette = [QColor(r, g, b) for (r, g, b), _ in top_colors]
-
-        if len(palette) == 1:
-            # 单主导色时扩展为类 Apple Music 风格的 5 色类比色板。
-            palette = StyledFluidBackground._build_from_seed(palette[0])
-
-        return palette if len(palette) >= 2 else []
+        return extract_cover_palette(cover_data)
 
     def set_section_styles(self, fill_color: str, border_color: str) -> None:
         """应用面板样式（主题切换时由 MainWindow 调用）"""
@@ -997,6 +964,11 @@ class VideoPlayerLayout(QWidget):
                 self._mpv_manager.bufferingChanged.disconnect(self._on_buffering_changed)
             except (RuntimeError, TypeError):
                 pass
+            if hasattr(self._mpv_manager, "coreIdleChanged"):
+                try:
+                    self._mpv_manager.coreIdleChanged.disconnect(self._on_core_idle_changed)
+                except (RuntimeError, TypeError):
+                    pass
             try:
                 self._mpv_manager.volumeChanged.disconnect(self._on_volume_changed)
             except (RuntimeError, TypeError):
@@ -1058,12 +1030,18 @@ class VideoPlayerLayout(QWidget):
             self._media_load_task.request_cancel()
             self._media_load_task = None
         self._media_ready = False
+        self._is_buffering = False
+        self._duration = 0.0
+        self._current_position = 0.0
+        self._pending_seek_value = None
+        self._last_seek_sent_pos = None
+        self._seek_debounce_timer.stop()
         if self._mpv_manager:
             thread_pools.pool("interactive").start(
                 _ManagerStopTask(self._mpv_manager, self._component_id)
             )
         self._loading_spinner.setVisible(False)
-        self._player_bar.set_playing(False)
+        self._player_bar.reset_playback()
         self._placeholder.setText("拖放视频文件或选择文件以播放")
         self._stack.setCurrentIndex(1)  # Show overlay
 
@@ -1278,6 +1256,7 @@ class VideoPlayerLayout(QWidget):
         self._media_load_token: int = 0
         self._media_load_task: Optional[_MediaLoadTask] = None
         self._media_ready: bool = False
+        self._is_buffering: bool = False
         self._current_media_is_audio = False
         self._fluid_background_loaded: bool = False
         # 音频播放背景效果："fluid"（流体动态背景） | "cover"（封面高斯模糊）
@@ -1512,7 +1491,7 @@ class VideoPlayerLayout(QWidget):
         Returns:
             bool: 操作是否成功
         """
-        if not self._mpv_manager or not self._mpv_manager.is_initialized():
+        if not self._media_ready or not self._mpv_manager or not self._mpv_manager.is_initialized():
             return False
         if self._mpv_manager.is_paused() or not self._mpv_manager.is_playing():
             result = self._mpv_manager.play(component_id=self._component_id)
@@ -1522,6 +1501,8 @@ class VideoPlayerLayout(QWidget):
         result = self._mpv_manager.pause(component_id=self._component_id)
         if result:
             self._player_bar.show_osd("暂停")
+            if self._fullscreen:
+                self._player_bar.reveal_float_bar()
         return result
 
     def seek_forward(self, seconds: float = 5.0) -> bool:
@@ -1694,6 +1675,8 @@ class VideoPlayerLayout(QWidget):
         self._mpv_manager.positionChanged.connect(self._on_position_changed)
         self._mpv_manager.stateChanged.connect(self._on_state_changed)
         self._mpv_manager.bufferingChanged.connect(self._on_buffering_changed)
+        if hasattr(self._mpv_manager, "coreIdleChanged"):
+            self._mpv_manager.coreIdleChanged.connect(self._on_core_idle_changed)
         self._mpv_manager.volumeChanged.connect(self._on_volume_changed)
         self._mpv_manager.mutedChanged.connect(self._on_muted_changed)
         self._mpv_manager.speedChanged.connect(self._on_speed_changed_from_mpv)
@@ -1706,11 +1689,28 @@ class VideoPlayerLayout(QWidget):
 
     # ── Signal Handlers ──
 
+    def _is_mpv_clock_stalled(self) -> bool:
+        """判断当前播放时钟是否应冻结（未就绪 / 缓冲中 / mpv core-idle）。"""
+        if not self._media_ready or self._is_buffering or self._mpv_manager is None:
+            return True
+        getter = getattr(self._mpv_manager, "is_core_idle", None)
+        if callable(getter):
+            try:
+                val = getter()
+                if isinstance(val, bool):
+                    return val
+            except Exception:  # noqa: BLE001 — 状态查询异常按未冻结降级
+                pass
+        return False
+
     def _on_position_changed(self, position: float, duration: float) -> None:
         """MPV 位置变化 → 喂入平滑播放时钟并按需更新时间显示。
 
-        用户拖动进度条时不更新进度显示，避免 MPV 信号与拖动手感冲突。
+        媒体尚未就绪（加载动画可见期间）或用户拖动进度条时不更新进度显示，
+        避免预热阶段提前推进或与拖动手感冲突。
         """
+        if not self._media_ready:
+            return
         self._current_position = position
         self._duration = duration
         if not self._user_interacting:
@@ -1720,12 +1720,15 @@ class VideoPlayerLayout(QWidget):
                 self._player_bar.sync_playback(position, duration)
 
     def _on_state_changed(self, state: MPVState) -> None:
-        """MPV 状态变化 → 更新暂停/播放按钮"""
+        """MPV 状态变化 → 更新暂停/播放按钮（媒体就绪前忽略预热期状态）。"""
+        if not self._media_ready:
+            return
         is_playing = state.is_playing and not state.is_paused
+        self._player_bar.set_clock_paused(self._is_mpv_clock_stalled())
         self._player_bar.set_playing(is_playing)
 
     def _on_buffering_changed(self, is_buffering: bool) -> None:
-        """MPV 缓存缓冲状态变化 → 显示/隐藏「正在缓冲…」圆环。
+        """MPV 缓存缓冲状态变化 → 显示/隐藏「正在缓冲…」圆环并同步时钟冻结。
 
         仅在媒体已就绪后响应（加载阶段由加载遮罩负责）；切页幂等，
         快速抖动时不会反复重建控件。
@@ -1735,10 +1738,50 @@ class VideoPlayerLayout(QWidget):
         """
         if not self._media_ready:
             return
-        if is_buffering:
+        self._is_buffering = bool(is_buffering)
+        if self._is_buffering:
+            self._player_bar.set_clock_paused(True)
             self._show_loading("正在缓冲…")
-        else:
-            self._hide_loading(restore=True)
+            return
+        self._hide_loading(restore=True)
+        stalled = self._is_mpv_clock_stalled()
+        if not stalled and not self._user_interacting and self._mpv_manager is not None:
+            duration = self._mpv_manager.get_duration()
+            position = self._mpv_manager.get_position()
+            if duration is not None and duration > 0:
+                pos = float(position or 0.0)
+                self._duration = duration
+                self._current_position = pos
+                self._player_bar.set_current_time(self._format_time(pos))
+                self._player_bar.set_total_time(self._format_time(duration))
+                self._player_bar.sync_playback(pos, duration)
+        self._player_bar.set_clock_paused(stalled)
+
+    def _on_core_idle_changed(self, is_core_idle: bool) -> None:
+        """MPV ``core-idle`` 变化 → 精确对齐进度条时钟起停。
+
+        视频完成加载（``FILE_LOADED``）到首帧实际开播（``PLAYBACK_RESTART``）
+        之间、以及缓冲/seek 过渡期间 ``core-idle`` 为真；期间冻结墙钟外推，
+        待真正起播瞬间硬对齐到当前播放位置再启动平滑推进。
+        """
+        if not self._media_ready:
+            return
+        stalled = bool(is_core_idle) or self._is_buffering
+        if stalled:
+            self._player_bar.set_clock_paused(True)
+            return
+        if not self._user_interacting and self._mpv_manager is not None:
+            duration = self._mpv_manager.get_duration()
+            position = self._mpv_manager.get_position()
+            if duration is not None and duration > 0:
+                pos = float(position or 0.0)
+                self._duration = duration
+                self._current_position = pos
+                self._player_bar.set_current_time(self._format_time(pos))
+                self._player_bar.set_total_time(self._format_time(duration))
+                # 在时钟仍处于 paused 时同步锚点：非 seek 护城河场景会直接硬对齐到真实 pos
+                self._player_bar.sync_playback(pos, duration)
+        self._player_bar.set_clock_paused(False)
 
     def _on_volume_changed(self, volume: int) -> None:
         """MPV 音量变化 → 更新音量显示"""
@@ -1756,6 +1799,9 @@ class VideoPlayerLayout(QWidget):
 
     def _on_play_pause(self, playing: bool) -> None:
         """播放/暂停按钮点击"""
+        if not self._media_ready or not self._mpv_manager:
+            self._player_bar.set_playing(False)
+            return
         if playing:
             self._mpv_manager.play(component_id=self._component_id)
         else:
@@ -2040,6 +2086,9 @@ class VideoPlayerLayout(QWidget):
             self._fullscreen_host.escapePressed.connect(
                 lambda: self._on_fullscreen_toggled(False)
             )
+            self._fullscreen_host.closed.connect(
+                lambda: self._on_fullscreen_toggled(False)
+            )
             # 全屏宿主失焦时立即隐藏已显示的浮动控制栏
             self._fullscreen_host.activated_changed.connect(
                 self._on_fullscreen_host_active_changed
@@ -2108,9 +2157,9 @@ class VideoPlayerLayout(QWidget):
     def _allow_floating_bar_show(self) -> bool:
         """浮动控制栏可见性守卫回调。
 
-        全屏宿主激活时允许显示；宿主失焦后禁止显示，仅当光标正在
-        控制栏或其弹出菜单上操作时放行（点击控制栏按钮会使焦点短暂
-        转移到 Tool 窗口，需避免误隐藏）。
+        全屏宿主激活时允许显示；宿主失焦后禁止显示，仅当当前处于浮动岛
+        交互链路中（光标在控制岛/弹窗上、拖动进度条、或活动窗口正是控制岛
+        及其弹出菜单）时放行，避免点击控制岛按钮/弹窗时误隐藏。
 
         Returns:
             bool: True 允许显示，False 禁止显示
@@ -2120,7 +2169,11 @@ class VideoPlayerLayout(QWidget):
             return False
         if host.isActiveWindow():
             return True
-        if self._player_bar.is_float_cursor_in_bar_area():
+        if (
+            self._player_bar.is_float_owned_window_active()
+            or self._player_bar.is_float_interacting()
+            or self._player_bar.is_float_cursor_in_bar_area()
+        ):
             return True
         return False
 
@@ -2132,12 +2185,24 @@ class VideoPlayerLayout(QWidget):
         """
         if active or not self._fullscreen:
             return
-        # 正在控制栏/弹窗上操作时不打断交互（点击控制栏按钮会短暂抢走焦点）
-        if not self._player_bar.is_float_cursor_in_bar_area():
+        # 正在控制岛/弹窗上操作或拖动进度条时不打断交互
+        if (
+            not self._player_bar.is_float_owned_window_active()
+            and not self._player_bar.is_float_interacting()
+            and not self._player_bar.is_float_cursor_in_bar_area()
+        ):
             self._player_bar.hide_float_bar()
 
+    def resizeEvent(self, event) -> None:
+        """全屏宿主分辨率或屏幕几何变化时同步居中浮动控制岛。"""
+        super().resizeEvent(event)
+        if self._fullscreen and self._fullscreen_host is not None:
+            screen = self._fullscreen_host.screen() or QApplication.primaryScreen()
+            if screen is not None:
+                self._player_bar.update_floating_geometry(screen.geometry())
+
     def _on_file_loaded(self, file_path: str) -> None:
-        """文件加载完成 → 撤下加载圆环并切换到对应渲染表面。"""
+        """文件加载完成 → 撤下加载圆环、切换渲染表面并同步权威播放进度。"""
         expected = os.path.normcase(os.path.abspath(self._current_file)) if self._current_file else ""
         actual = os.path.normcase(os.path.abspath(file_path)) if file_path else ""
         if expected and actual and expected != actual:
@@ -2145,6 +2210,7 @@ class VideoPlayerLayout(QWidget):
             return
         info(f"文件加载完成: {file_path}")
         self._media_ready = True
+        self._is_buffering = False
         self._hide_loading(restore=False)
         # 文件加载成功后，确保 stack 切到对应的渲染表面。
         # 切换文件时 mpv 会先触发旧文件的 END_FILE，可能导致 stack 被切到 overlay，
@@ -2158,42 +2224,83 @@ class VideoPlayerLayout(QWidget):
             self._stack.setCurrentIndex(0)  # 视频表面
         # OSD 定位目标跟随当前渲染表面（音频模式 → 音频表面，视频模式 → 视频表面）
         self._player_bar.set_osd_target(self._current_preview_widget())
-        # 参考旧 VideoPlayer._initialize_progress_display，延迟初始化进度显示
-        # 每次新文件加载重置重试计数（上一文件耗尽的计数不影响本文件）
-        self._progress_init_attempts = 0
-        QTimer.singleShot(200, self._initialize_progress_display)
+        # 布局切换恢复：文件加载完成后先按挂起快照还原进度与播放/暂停态
+        resumed = self._apply_layout_switch_resume(file_path)
+        # 立即用 mpv 权威状态对齐播放栏（消除加载结束到 200ms 延迟初始化之间的空白与跳动）
+        self._sync_initial_progress_after_loaded(resumed)
         # 文件加载完成后再设置循环模式（避免与 loadfile 命令竞争）
         if self._mpv_manager:
             self._mpv_manager.set_loop("yes", component_id=self._component_id)
         # 后台采集音轨/字幕轨并填充设置弹窗（阻塞式查询，不进 UI 线程）
         self._refresh_player_tracks()
-        # 布局切换恢复：文件加载完成后按挂起快照还原进度与播放/暂停态
-        self._apply_layout_switch_resume(file_path)
 
-    def _apply_layout_switch_resume(self, file_path: str) -> None:
+    def _sync_initial_progress_after_loaded(
+        self, resumed: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """在 ``FILE_LOADED`` 时刻用 mpv 权威状态初始化播放栏进度与时钟。
+
+        若此时时长尚未就绪，则按当前加载令牌调度 ``_initialize_progress_display``
+        延迟重试；一旦就绪立即硬对齐，避免滑块与真实画面产生偏差或回跳。
+        """
+        if self._mpv_manager is None:
+            return
+        duration = self._mpv_manager.get_duration()
+        position = self._mpv_manager.get_position()
+        if resumed is not None:
+            is_playing = bool(resumed.get("was_playing"))
+        else:
+            is_playing = bool(self._mpv_manager.is_playing()) and not bool(
+                self._mpv_manager.is_paused()
+            )
+        stalled = self._is_mpv_clock_stalled() or (not is_playing)
+        self._player_bar.set_clock_paused(stalled)
+        self._player_bar.set_playing(is_playing)
+        if duration is not None and duration > 0:
+            pos = float(resumed.get("position") or 0.0) if resumed else float(position or 0.0)
+            self._duration = duration
+            self._current_position = pos
+            self._player_bar.set_current_time(self._format_time(pos))
+            self._player_bar.set_total_time(self._format_time(duration))
+            if resumed and pos > 0.0:
+                self._player_bar.notify_seek_target(pos, duration)
+            else:
+                self._player_bar.sync_playback(
+                    pos, duration, playing=is_playing, force_snap=True
+                )
+            return
+        # 时长尚未就绪：重置重试计数并携带加载令牌延迟重试
+        self._progress_init_attempts = 0
+        token = self._media_load_token
+        QTimer.singleShot(200, lambda t=token: self._initialize_progress_display(t))
+
+    def _apply_layout_switch_resume(self, file_path: str) -> Optional[Dict[str, Any]]:
         """文件加载完成后应用布局切换恢复快照（进度/暂停态；一次性）。
 
         仅当加载文件与挂起快照路径一致时生效；加载其他文件（用户抢先
         切换等）视为恢复被抢占，快照直接作废丢弃。
+
+        Returns:
+            成功应用时返回快照字典 ``{"position", "was_playing"}``，否则 ``None``。
         """
         pending = self._layout_switch_resume_pending
         if not pending:
-            return
+            return None
         try:
             loaded = os.path.normcase(os.path.abspath(file_path or ""))
         except Exception:  # noqa: BLE001 - 路径规范化失败则作废快照
             loaded = ""
         if loaded != pending.get("file"):
             self._layout_switch_resume_pending = None
-            return
+            return None
         self._layout_switch_resume_pending = None
         if self._mpv_manager is None:
-            return
+            return None
         position = float(pending.get("position") or 0.0)
         if position > 0.0:
             self._mpv_manager.seek(position, component_id=self._component_id)
         if not pending.get("was_playing"):
             self._mpv_manager.pause(component_id=self._component_id)
+        return pending
 
     def _on_file_ended(self, reason: int) -> None:
         """播放结束"""
@@ -2203,6 +2310,8 @@ class VideoPlayerLayout(QWidget):
             debug("文件被 loadfile 替换（REDIRECT），跳过 overlay 切换")
             return
         self._player_bar.set_playing(False)
+        if self._fullscreen:
+            self._player_bar.reveal_float_bar()
         debug(f"播放结束, 原因码: {reason}")
 
     def _on_browse_file(self) -> None:
@@ -2228,23 +2337,36 @@ class VideoPlayerLayout(QWidget):
 
         每 100ms（墙钟周期，与帧率无关）由 HeartbeatManager 调用，读取 MPV
         缓存的位置/时长，确保进度条始终平滑更新（参考旧的 VideoPlayer._heartbeat_sync）。
+        媒体加载完成前不触发同步；若缓存位置/时长未变化且播放栏已有有效时长，
+        不重复喂入陈旧缓存位置（避免把平滑时钟锚点拉回过去引起抖动）。
         """
+        if not self._media_ready:
+            return
         if not self._mpv_manager or not self._mpv_manager.is_initialized():
             return
         if self._user_interacting:
             return
+        self._player_bar.set_clock_paused(self._is_mpv_clock_stalled())
         duration = self._mpv_manager.get_duration()
         position = self._mpv_manager.get_position()
         if duration is not None and duration > 0:
+            pos = float(position or 0.0)
+            changed = (
+                self._player_bar._smooth_duration <= 0
+                or abs(pos - self._current_position) > 1e-4
+                or abs(duration - self._duration) > 1e-4
+            )
+            if not changed:
+                return
             self._duration = duration
-            self._current_position = position or 0.0
-            self._player_bar.set_current_time(self._format_time(position or 0.0))
+            self._current_position = pos
+            self._player_bar.set_current_time(self._format_time(pos))
             self._player_bar.set_total_time(self._format_time(duration))
-            self._player_bar.sync_playback(position or 0.0, duration)
+            self._player_bar.sync_playback(pos, duration)
 
     # ── 工具方法 ──
 
-    def _initialize_progress_display(self) -> None:
+    def _initialize_progress_display(self, token: Optional[int] = None) -> None:
         """初始化进度显示（参考旧 VideoPlayer._initialize_progress_display）
 
         文件加载后延迟调用，确保 MPV 已准备好时长信息。
@@ -2252,7 +2374,9 @@ class VideoPlayerLayout(QWidget):
         次（5s）后放弃——修复此前无限重试在文件永不就绪时持续挂任务的
         问题（审查 3.1#25）；放弃后进度更新由 ``_heartbeat_sync`` 轮询兜底。
         """
-        if not self._mpv_manager:
+        if not self._media_ready or not self._mpv_manager:
+            return
+        if token is not None and token != self._media_load_token:
             return
 
         from shiboken6 import isValid as _isValid
@@ -2266,14 +2390,22 @@ class VideoPlayerLayout(QWidget):
             duration = self._mpv_manager.get_duration()
             position = self._mpv_manager.get_position()
             if duration is not None and duration > 0:
+                pos = float(position or 0.0)
                 self._duration = duration
-                self._current_position = position or 0
-                self._player_bar.set_current_time(self._format_time(position or 0))
+                self._current_position = pos
+                self._player_bar.set_current_time(self._format_time(pos))
                 self._player_bar.set_total_time(self._format_time(duration))
-                self._player_bar.sync_playback(position or 0, duration)
-                debug(f"进度显示已初始化: position={position}, duration={duration}")
+                self._player_bar.set_clock_paused(self._is_mpv_clock_stalled())
+                self._player_bar.sync_playback(
+                    pos,
+                    duration,
+                    force_snap=self._player_bar._smooth_duration <= 0,
+                )
+                debug(f"进度显示已初始化: position={pos}, duration={duration}")
             elif attempts < self._PROGRESS_INIT_MAX_ATTEMPTS:
-                QTimer.singleShot(200, self._initialize_progress_display)
+                QTimer.singleShot(
+                    200, lambda t=token: self._initialize_progress_display(t)
+                )
             else:
                 debug(
                     f"进度显示初始化放弃：{attempts} 次重试后仍未拿到有效时长，"
@@ -2282,7 +2414,9 @@ class VideoPlayerLayout(QWidget):
         except Exception as e:
             warning(f"初始化进度显示失败: {e}")
             if attempts < self._PROGRESS_INIT_MAX_ATTEMPTS:
-                QTimer.singleShot(200, self._initialize_progress_display)
+                QTimer.singleShot(
+                    200, lambda t=token: self._initialize_progress_display(t)
+                )
 
     #: 进度显示初始化最大重试次数（25 × 200ms = 5s，超时放弃；见审查 3.1#25）
     _PROGRESS_INIT_MAX_ATTEMPTS = 25

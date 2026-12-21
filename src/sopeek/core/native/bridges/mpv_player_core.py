@@ -24,7 +24,7 @@ from ctypes import c_void_p, c_int64, c_double, c_char_p, POINTER, Structure, by
 from typing import Optional, Dict, Any, List, Tuple, Union
 from enum import IntEnum
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QMetaObject, QObject, Qt, Signal, Slot
 
 # 导入日志模块
 from sopeek.utils.app_logger import info, debug, warning, error, exception_details, sanitize_path
@@ -498,6 +498,7 @@ class MPVPlayerCore(QObject):
     
     stateChanged = Signal(bool)
     bufferingChanged = Signal(bool)
+    coreIdleChanged = Signal(bool)
     positionChanged = Signal(float, float)
     durationChanged = Signal(float)
     volumeChanged = Signal(int)
@@ -542,6 +543,7 @@ class MPVPlayerCore(QObject):
         self._is_paused: bool = False
         self._is_seeking: bool = False
         self._is_buffering: bool = False
+        self._is_core_idle: bool = True
         self._duration: float = 0.0
         self._position: float = 0.0
         self._volume: int = 100
@@ -557,6 +559,7 @@ class MPVPlayerCore(QObject):
         self._last_emitted_duration: Optional[float] = None
         self._last_emitted_state: Optional[bool] = None
         self._last_emitted_buffering: Optional[bool] = None
+        self._last_emitted_core_idle: Optional[bool] = None
         self._last_emitted_volume: Optional[int] = None
         self._last_emitted_speed: Optional[float] = None
         self._last_emitted_muted: Optional[bool] = None
@@ -582,6 +585,18 @@ class MPVPlayerCore(QObject):
             pass  # 注册失败时静默处理，不影响初始化
         self._max_signals_per_tick = 20
         self._signal_process_count = 0
+        # 生命周期关键信号立即触发主线程泵浦（合并去重，消除 100ms 心跳等待导致的音画/进度启动滞后）
+        self._pump_schedule_lock = threading.Lock()
+        self._immediate_pump_scheduled = False
+        self._immediate_pump_signals = frozenset({
+            "fileLoaded",
+            "fileEnded",
+            "errorOccurred",
+            "coreIdleChanged",
+            "bufferingChanged",
+            "stateChanged",
+            "seekFinished",
+        })
 
         # 诊断计数器
         self._queue_overflow_count: int = 0
@@ -829,6 +844,7 @@ class MPVPlayerCore(QObject):
             ("duration", MpvFormat.DOUBLE),
             ("pause", MpvFormat.FLAG),
             ("paused-for-cache", MpvFormat.FLAG),
+            ("core-idle", MpvFormat.FLAG),
             ("volume", MpvFormat.INT64),
             ("speed", MpvFormat.DOUBLE),
             ("mute", MpvFormat.FLAG),
@@ -878,6 +894,20 @@ class MPVPlayerCore(QObject):
             except Exception as e:
                 warning(f"恢复属性观察失败: {e}")
     
+    def _schedule_immediate_pump(self) -> None:
+        """为主线程调度一次合并去重的即时信号队列泵浦。"""
+        with self._pump_schedule_lock:
+            if self._immediate_pump_scheduled or self._stop_event.is_set():
+                return
+            self._immediate_pump_scheduled = True
+        try:
+            QMetaObject.invokeMethod(
+                self, "_process_signal_queue", Qt.QueuedConnection
+            )
+        except RuntimeError:
+            with self._pump_schedule_lock:
+                self._immediate_pump_scheduled = False
+
     def _enqueue_signal(self, signal_name: str, *args):
         """非阻塞入队信号，队列满时丢弃最旧项，避免工作线程卡死"""
         signal_data = (signal_name, *args)
@@ -900,6 +930,9 @@ class MPVPlayerCore(QObject):
                 enqueued = True
             except queue.Full:
                 pass
+
+        if enqueued and signal_name in self._immediate_pump_signals:
+            self._schedule_immediate_pump()
 
     def _queue_signal_if_changed(self, signal_name: str, *args):
         """仅在值发生变化时入队信号，减少高频重复发射"""
@@ -938,6 +971,14 @@ class MPVPlayerCore(QObject):
                     or self._last_emitted_buffering != buffering
                 ):
                     self._last_emitted_buffering = buffering
+                    should_emit = True
+            elif signal_name == 'coreIdleChanged':
+                core_idle = bool(args[0])
+                if (
+                    self._last_emitted_core_idle is None
+                    or self._last_emitted_core_idle != core_idle
+                ):
+                    self._last_emitted_core_idle = core_idle
                     should_emit = True
             elif signal_name == 'volumeChanged':
                 volume = int(args[0])
@@ -1009,6 +1050,8 @@ class MPVPlayerCore(QObject):
                 self._is_playing = not is_paused
             elif prop_name == "paused-for-cache":
                 self._is_buffering = bool(value) if value is not None else False
+            elif prop_name == "core-idle":
+                self._is_core_idle = bool(value) if value is not None else True
             elif prop_name == "volume" and value is not None:
                 self._volume = int(value)
             elif prop_name == "speed" and value is not None:
@@ -1032,6 +1075,8 @@ class MPVPlayerCore(QObject):
             self._queue_signal_if_changed('stateChanged', self._is_playing)
         elif prop_name == "paused-for-cache":
             self._queue_signal_if_changed('bufferingChanged', self._is_buffering)
+        elif prop_name == "core-idle":
+            self._queue_signal_if_changed('coreIdleChanged', self._is_core_idle)
         elif prop_name == "volume" and value is not None:
             self._queue_signal_if_changed('volumeChanged', self._volume)
         elif prop_name == "speed" and value is not None:
@@ -1076,26 +1121,13 @@ class MPVPlayerCore(QObject):
             return None
 
     def _handle_file_loaded_event(self, mpv_handle: c_void_p):
-        """处理文件加载完成事件"""
-        duration = self._get_property_double(mpv_handle, "duration")
-        debug(f"FILE_LOADED: _get_property_double('duration') = {duration!r}")
-        with self._state_lock:
-            if duration is not None and duration > 0:
-                self._duration = duration
-            # 强制复位 position，防止 stale time-pos 污染
-            self._position = 0.0
-            debug(f"FILE_LOADED: _position=0, _duration={self._duration}")
-            debug(f"FILE_LOADED: duration={duration}, _position=0, _duration={self._duration}")
-        if duration is not None and duration > 0:
-            self._queue_signal_if_changed('durationChanged', self._duration)
-        # 始终发送 positionChanged，确保 UI 控制栏拿到最新的位置和时长
-        with self._state_lock:
-            pos = self._position
-            dur = self._duration
-        self._enqueue_signal('positionChanged', pos, dur)
-        debug(f"FILE_LOADED: 已入队 positionChanged(pos={pos}, dur={dur})")
+        """处理文件加载完成事件。
 
-        # 获取当前的播放状态
+        先完成所有可能阻塞于 VO/解码器初始化的 ``mpv_get_property`` 查询，
+        再一次性更新缓存并按 ``fileLoaded → duration/position/state/coreIdle``
+        顺序入队，避免加载预热期间提前泄露 ``positionChanged`` 导致进度条抢跑。
+        """
+        # 1. 获取并整理当前暂停状态（冷启动时该查询可能等待 VO 初始化完成）
         is_paused = False
         c_value = ctypes.c_int(0)
         result = self._dll_loader.dll.mpv_get_property(
@@ -1110,16 +1142,43 @@ class MPVPlayerCore(QObject):
             self._dll_loader.dll.mpv_set_property_string(mpv_handle, b"pause", b"no")
             is_paused = False
 
+        # 2. 一次性读取最新时长、实时位置与 core-idle 状态
+        duration = self._get_property_double(mpv_handle, "duration")
+        time_pos = self._get_property_double(mpv_handle, "time-pos")
+        core_idle_prop = self._get_property_flag(mpv_handle, "core-idle")
+        is_core_idle = True if core_idle_prop is None else bool(core_idle_prop)
+        pos = float(time_pos) if (time_pos is not None and time_pos >= 0.0) else 0.0
+        debug(
+            f"FILE_LOADED: duration={duration!r}, time_pos={time_pos!r}, "
+            f"core_idle={is_core_idle}"
+        )
+
         with self._state_lock:
+            if duration is not None and duration > 0:
+                self._duration = duration
+            self._position = pos
             self._is_paused = is_paused
             self._is_playing = not is_paused
             self._is_buffering = False
+            self._is_core_idle = is_core_idle
+            dur = self._duration
+            is_playing = self._is_playing
+            current_file = self._current_file
+            self._last_emitted_position = pos
+            self._last_emitted_duration = dur if dur > 0 else self._last_emitted_duration
+            self._last_emitted_state = is_playing
+            self._last_emitted_core_idle = is_core_idle
 
-        # 将信号放入队列，由主线程处理
+        # 3. 先发 fileLoaded 解锁 UI 就绪门控，再同批下发权威时长/位置/状态
+        self._enqueue_signal('fileLoaded', current_file)
+        if dur > 0:
+            self._enqueue_signal('durationChanged', dur)
+        self._enqueue_signal('positionChanged', pos, dur)
+        debug(f"FILE_LOADED: 已入队 positionChanged(pos={pos}, dur={dur})")
         # 使用 _enqueue_signal 而非 _queue_signal_if_changed，确保文件切换时始终刷新UI状态
-        self._enqueue_signal('stateChanged', self._is_playing)
+        self._enqueue_signal('stateChanged', is_playing)
         self._queue_signal_if_changed('bufferingChanged', False)
-        self._enqueue_signal('fileLoaded', self._current_file)
+        self._enqueue_signal('coreIdleChanged', is_core_idle)
     
     def _handle_end_file_event(self, mpv_handle: c_void_p, event: MpvEvent):
         """处理文件播放结束事件（深拷贝 event.data，防止下个 mpv_wait_event 回收）"""
@@ -1136,8 +1195,10 @@ class MPVPlayerCore(QObject):
             self._is_playing = False
             self._is_paused = False
             self._is_buffering = False
+            self._is_core_idle = True
         self._queue_signal_if_changed('stateChanged', False)
         self._queue_signal_if_changed('bufferingChanged', False)
+        self._queue_signal_if_changed('coreIdleChanged', True)
         
         if reason == MpvEndFileReason.ERROR:
             # 使用安全的错误信息，不包含敏感路径
@@ -1301,11 +1362,13 @@ class MPVPlayerCore(QObject):
                 self._is_playing = False
                 self._is_paused = False
                 self._is_buffering = False
+                self._is_core_idle = True
                 self._position = 0.0
                 self._duration = 0.0
             # 发出状态变化信号，更新 _last_emitted_state，防止后续信号被抑制
             self._queue_signal_if_changed('stateChanged', False)
             self._queue_signal_if_changed('bufferingChanged', False)
+            self._queue_signal_if_changed('coreIdleChanged', True)
             
             cmd_args = [b"loadfile", file_path.encode('utf-8'), None]
             cmd_array = (c_char_p * len(cmd_args))(*cmd_args)
@@ -1376,7 +1439,9 @@ class MPVPlayerCore(QObject):
                 with self._state_lock:
                     self._is_playing = False
                     self._is_paused = False
+                    self._is_core_idle = True
                     self._position = 0.0
+                self._queue_signal_if_changed('coreIdleChanged', True)
             return result >= 0
         except Exception as e:
             if not self._stop_event.is_set():
@@ -2125,8 +2190,11 @@ class MPVPlayerCore(QObject):
         
         return False
     
+    @Slot()
     def _process_signal_queue(self):
         """处理信号队列（在主线程中执行）"""
+        with self._pump_schedule_lock:
+            self._immediate_pump_scheduled = False
         self._signal_process_count = 0
         try:
             while self._signal_process_count < self._max_signals_per_tick:
@@ -2153,6 +2221,9 @@ class MPVPlayerCore(QObject):
                     elif signal_name == 'bufferingChanged':
                         _, is_buffering = signal_data
                         self.bufferingChanged.emit(is_buffering)
+                    elif signal_name == 'coreIdleChanged':
+                        _, is_core_idle = signal_data
+                        self.coreIdleChanged.emit(is_core_idle)
                     elif signal_name == 'volumeChanged':
                         _, volume = signal_data
                         self.volumeChanged.emit(volume)
@@ -2660,6 +2731,23 @@ class MPVPlayerCore(QObject):
         """直接读取缓存的暂停状态"""
         with self._state_lock:
             return self._is_paused
+
+    def is_core_idle(self) -> bool:
+        """获取 mpv ``core-idle`` 状态（``True`` 表示当前未实际推进播放时钟）。
+
+        加载预热、首帧未出、缓冲、seek 过渡或暂停期间均为 ``True``，
+        直到 ``PLAYBACK_RESTART`` 实际起播后才变为 ``False``。
+
+        Returns:
+            bool: 是否处于核心空闲态。
+        """
+        with self._state_lock:
+            return self._is_core_idle
+
+    def is_core_idle_cached(self) -> bool:
+        """直接读取缓存的 ``core-idle`` 状态。"""
+        with self._state_lock:
+            return self._is_core_idle
     
     def is_muted(self) -> bool:
         """
@@ -2884,6 +2972,7 @@ class MPVPlayerCore(QObject):
             self._initialized = False
             self._is_playing = False
             self._is_paused = False
+            self._is_core_idle = True
 
     
     def _async_cleanup(self, timeout=3.0):
@@ -2898,6 +2987,7 @@ class MPVPlayerCore(QObject):
                 self._initialized = False
                 self._is_playing = False
                 self._is_paused = False
+                self._is_core_idle = True
 
             # info("异步清理完成")
         except Exception as e:

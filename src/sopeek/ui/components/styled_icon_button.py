@@ -15,13 +15,14 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QEasingCurve, QEvent, Property, QPropertyAnimation, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QPainter, QPaintEvent
+from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QAbstractButton, QWidget
 
 from sopeek.ui.components.icon_utils import render_icon
 from sopeek.ui.components.paint_utils import render_soft_shadow
 from sopeek.ui.components.styled_button import (
     compute_press_inset,
+    derive_accent_border,
     lerp_color,
     lerp_float,
 )
@@ -75,6 +76,8 @@ class StyledIconButton(QAbstractButton):
         self._variant = variant if variant in self.VARIANTS else "ghost"
         self._hovered = False
         self._pressed = False
+        # 焦点描边只在「键盘操作引起的焦点切换」时显示（与 StyledButton 一致）。
+        self._focus_visible = False
         self._hover_progress = 0.0
         self._press_progress = 0.0
         self._hover_anim = QPropertyAnimation(self, b"hover_progress", self)
@@ -253,11 +256,19 @@ class StyledIconButton(QAbstractButton):
             return None
 
         if self._variant == "subtle":
+            if tm.is_dark_theme():
+                if pressed:
+                    return tm.alpha_of(tm.text, 10)
+                if hovered:
+                    return QColor(tm.hover_veil)
+                return tm.alpha_of(tm.text, 5)
+            # 浅色模式：与 StyledButton secondary 保持一致的清亮浅白底，
+            # 避免低透明黑灰底透出底层软阴影而发灰发脏。
             if pressed:
-                return tm.alpha_of(tm.text, 10)
+                return QColor(243, 244, 246, 225)
             if hovered:
-                return QColor(tm.hover_veil)
-            return tm.alpha_of(tm.text, 5)
+                return QColor(255, 255, 255, 245)
+            return QColor(255, 255, 255, 218)
 
         # ghost
         if checked:
@@ -345,10 +356,10 @@ class StyledIconButton(QAbstractButton):
             else:
                 sh_color = QColor(0, 0, 0, 255)
                 if is_dark:
-                    sh_alpha = lerp_float(lerp_float(0.18, 0.26, hover_t), 0.10, press_sh_t)
+                    sh_alpha = lerp_float(lerp_float(0.18, 0.24, hover_t), 0.10, press_sh_t)
                 else:
-                    sh_alpha = lerp_float(lerp_float(0.08, 0.13, hover_t), 0.04, press_sh_t)
-                sh_offset_y = lerp_float(lerp_float(0.8, 1.2, hover_t), 0.4, press_sh_t)
+                    sh_alpha = lerp_float(lerp_float(0.05, 0.08, hover_t), 0.03, press_sh_t)
+                sh_offset_y = lerp_float(lerp_float(0.8, 1.1, hover_t), 0.4, press_sh_t)
 
             sw = int(round(base_w))
             sh = int(round(base_h))
@@ -376,6 +387,55 @@ class StyledIconButton(QAbstractButton):
             painter.setPen(Qt.NoPen)
             painter.setBrush(background)
             painter.drawRoundedRect(draw_rect, draw_radius, draw_radius)
+            # 实体感变体统一添加 1px 细描边，保持与 StyledButton 风格一致
+            if enabled and self._variant == "accent":
+                border_normal = derive_accent_border(
+                    tm.accent, is_dark=is_dark, hovered=False
+                )
+                border_hover = derive_accent_border(
+                    tm.accent_hover, is_dark=is_dark, hovered=True
+                )
+                border_color = lerp_color(border_normal, border_hover, hover_t)
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(border_color, 1.0))
+                painter.drawRoundedRect(
+                    draw_rect.adjusted(0.5, 0.5, -0.5, -0.5),
+                    max(1.0, draw_radius - 0.5),
+                    max(1.0, draw_radius - 0.5),
+                )
+                painter.setPen(Qt.NoPen)
+            elif enabled and self._variant == "subtle":
+                border_normal = (
+                    tm.alpha_of(tm.mid, 24) if is_dark else QColor(0, 0, 0, 12)
+                )
+                border_hover = (
+                    tm.alpha_of(tm.mid, 34) if is_dark else QColor(0, 0, 0, 20)
+                )
+                border_color = lerp_color(border_normal, border_hover, hover_t)
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(border_color, 1.0))
+                painter.drawRoundedRect(
+                    draw_rect.adjusted(0.5, 0.5, -0.5, -0.5),
+                    max(1.0, draw_radius - 0.5),
+                    max(1.0, draw_radius - 0.5),
+                )
+                painter.setPen(Qt.NoPen)
+
+        if self._focus_visible and self.hasFocus() and enabled:
+            ring_color = (
+                QColor(255, 255, 255, 220)
+                if self._variant == "accent"
+                else QColor(tm.accent)
+            )
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(ring_color, 2))
+            ring_inset = 1.5
+            painter.drawRoundedRect(
+                draw_rect.adjusted(ring_inset, ring_inset, -ring_inset, -ring_inset),
+                max(1.0, draw_radius - ring_inset),
+                max(1.0, draw_radius - ring_inset),
+            )
+            painter.setPen(Qt.NoPen)
 
         content_scale = (
             max(0.90, min(1.04, (base_h - inset * 2.0) / base_h))
@@ -435,12 +495,42 @@ class StyledIconButton(QAbstractButton):
         if getattr(event, "type", lambda: None)() == QEvent.Type.EnabledChange and not self.isEnabled():
             self._hovered = False
             self._pressed = False
+            self._focus_visible = False
             self._hover_anim.stop()
             self._press_anim.stop()
             self._hover_progress = 0.0
             self._press_progress = 0.0
             self.update()
         super().changeEvent(event)  # type: ignore[arg-type]
+
+    def focusInEvent(self, event: object) -> None:
+        """获得焦点时按焦点来源决定是否显示键盘焦点描边。
+
+        仅 ``Tab`` / ``Shift+Tab`` / 快捷键等键盘焦点切换才显示描边；
+        程序化落焦（``OtherFocusReason``）与鼠标点击（``MouseFocusReason``）
+        不显示。
+
+        Args:
+            event: Qt 焦点事件（携带 ``reason()``）。
+        """
+        reason = getattr(event, "reason", lambda: None)()
+        self._focus_visible = reason in (
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+            Qt.FocusReason.ShortcutFocusReason,
+        )
+        self.update()
+        super().focusInEvent(event)  # type: ignore[arg-type]
+
+    def focusOutEvent(self, event: object) -> None:
+        """失去焦点时清除键盘焦点描边标记。
+
+        Args:
+            event: Qt 焦点事件。
+        """
+        self._focus_visible = False
+        self.update()
+        super().focusOutEvent(event)  # type: ignore[arg-type]
 
     def _on_theme_changed(self, _theme: str = "") -> None:
         """主题切换后重绘（颜色在绘制时取 ``tm`` 令牌）。

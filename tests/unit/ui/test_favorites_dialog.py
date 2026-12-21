@@ -196,3 +196,48 @@ def test_action_bar_uses_styled_button_svgs(qapp, tmp_path: Path):
     assert view._act_delete_btn._svg_icon_path.endswith("trash.svg")
 
 
+def test_construction_emits_no_toplevel_window_flash(qapp, tmp_path: Path):
+    """构造 FavoritesDialogContent 时不得有子控件以顶层窗口身份短暂弹出。
+
+    回归保护：过去 ``QStackedLayout()`` 在挂载到父布局前调用 ``addWidget``，
+    会触发首项 ``FavoritesListWidget`` 在无父控件状态下执行 ``show()``，
+    导致打开收藏夹弹窗前桌面闪烁一个 256×192 的原生小窗口。
+    """
+    from PySide6.QtCore import QEvent, QObject
+    from PySide6.QtWidgets import QWidget
+
+    flashed_windows: list[tuple[str, str]] = []
+
+    class _TopLevelWatcher(QObject):
+        def eventFilter(self, obj, event):
+            ev_type = event.type()
+            if ev_type in (
+                QEvent.Type.Show,
+                QEvent.Type.PlatformSurface,
+                QEvent.Type.WinIdChange,
+            ):
+                if isinstance(obj, QWidget) and obj.isWindow():
+                    flashed_windows.append((ev_type.name, type(obj).__name__))
+            return False
+
+    watcher = _TopLevelWatcher()
+    qapp.installEventFilter(watcher)
+    try:
+        d1 = tmp_path / "fav_dir"
+        d1.mkdir()
+        view_non_empty = FavoritesDialogContent(
+            favorites=[{"name": "目录", "path": str(d1)}],
+            current_path=str(tmp_path),
+        )
+        view_empty = FavoritesDialogContent(favorites=[], current_path="All")
+    finally:
+        qapp.removeEventFilter(watcher)
+
+    assert flashed_windows == []
+    assert not view_non_empty.list_widget.isWindow()
+    assert view_non_empty.list_widget.parentWidget() is view_non_empty._card
+    assert not view_empty.list_widget.isWindow()
+    assert view_empty.list_widget.parentWidget() is view_empty._card
+
+
+

@@ -5,14 +5,16 @@ from PySide6.QtWidgets import (
     QApplication, QSizePolicy, QProgressBar, QLayout,
 )
 from PySide6.QtCore import (
-    Qt, Signal, QRect, QRectF, QPoint, QPointF, QSize, QPropertyAnimation,
-    QVariantAnimation, QAbstractAnimation, QEasingCurve, QTimer, QEvent,
+    Qt, Signal, Property, QRect, QRectF, QPoint, QPointF, QSize,
+    QPropertyAnimation, QVariantAnimation, QAbstractAnimation, QEasingCurve,
+    QTimer, QEvent,
 )
 from PySide6.QtGui import (
     QPainter, QPaintEvent, QFont, QFontMetrics, QMouseEvent, QKeyEvent,
-    QPen, QCursor, QColor, QPixmap, QPainterPath,
+    QPen, QCursor, QColor, QPixmap, QPainterPath, QRegion,
 )
 from dataclasses import dataclass
+import math
 from typing import Callable, Optional
 import time
 
@@ -1470,35 +1472,148 @@ class _OSDWidget(QWidget):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  Float Container
+#  Float Container — 全屏浮动岛容器
 # ═══════════════════════════════════════════════════════════════
+
+_ISLAND_RADIUS = 14           # 浮动岛圆角（与 FloatingPoolWindow 面板 14px 对齐）
+_ISLAND_SHADOW_BLUR = 20      # 预烘焙软阴影模糊直径（px）
+_ISLAND_SHADOW_OFFSET_Y = 6   # 软阴影垂直下偏移（px，增强悬浮层深感）
+_ISLAND_SHADOW_MIN_PAD = 12   # 传给 shadow_padding 的最小透明边距（px）
+_ISLAND_BOTTOM_GAP = 28       # 浮动岛底边距屏幕底边的呼吸间距（px）
+_ISLAND_MIN_WIDTH = 560       # 浮动岛常规最小宽度（小屏按屏幕宽度自动钳制）
+_ISLAND_MAX_WIDTH = 960       # 浮动岛最大宽度（宽屏下保持灵动浮动岛比例）
+_ISLAND_WIDTH_RATIO = 0.62    # 浮动岛相对屏幕宽度的默认占比
+_ISLAND_SLIDE_Y = 20.0        # 入场自下而上 / 出场向下轻落的位移距离（px）
+_ISLAND_SCALE_MIN = 0.94      # 隐藏态缩放倍率（0.94 ↔ 1.00，锚定于岛底边中点）
+_ISLAND_SHOW_MS = 260         # 入场满程时长（ms）
+_ISLAND_HIDE_MS = 180         # 出场满程时长（ms）
+
+_FLOAT_POLL_MS = 50               # 鼠标位置与状态轮询间隔（ms，低开销高灵敏）
+_FLOAT_MOVE_THRESHOLD_PX = 6.0    # 画面内唤醒控制岛的光标位移防抖阈值（px）
+_FLOAT_BOTTOM_ZONE_PX = 110       # 屏幕底部边缘唤醒热区高度（px）
+_FLOAT_IDLE_HIDE_MS = 2500        # 离开/静止后自动收起的空闲超时（ms）
+_FLOAT_INITIAL_HIDE_MS = 2600     # 刚进入全屏时的初始展示时长（ms）
+
+
+def _island_enter_curve() -> QEasingCurve:
+    """浮动岛入场非线性减速曲线：起步干脆、落位轻盈，无过冲回弹。"""
+    return _bezier_curve(0.16, 1.0, 0.3, 1.0)
+
+
+def _island_exit_curve() -> QEasingCurve:
+    """浮动岛出场非线性加速曲线：顺滑轻落、收尾利落。"""
+    return _bezier_curve(0.4, 0.0, 1.0, 1.0)
 
 
 class _FloatContainer(QWidget):
-    """轻量浮动容器——包裹 StyledPlayerBar 实现底部悬浮"""
+    """全屏模式下的底部浮动岛容器。
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+    视觉与动效设计对齐项目浮层体系（``FloatingPanel`` / ``_PlayerPopup`` /
+    ``FloatingPoolWindow``）：
+    - 独立居中悬浮岛，14px 圆角、半透明主题底板、1px ``card_border`` 描边与
+      预烘焙柔和阴影（``render_soft_shadow``）；
+    - 入场 / 出场由单一 ``revealProgress`` 属性驱动，同步编排「垂直位移
+      (20px) + 底边锚定微缩放 (0.94↔1.00) + 非线性透明度」，并支持中途平滑
+      反向接续；
+    - 动画过渡期采用高 DPI 离屏快照统一变换合成，消除逐帧布局抖动与 Windows
+      ``WS_EX_LAYERED`` 窗口透明度失步问题，动画落位后立即切换回真实交互控件。
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        flags = Qt.Tool | Qt.FramelessWindowHint
+        # 若存在宿主窗口则作为 owned Tool 窗口，天然置身全屏宿主与任务栏之上，
+        # 且切到其他应用时不会抢占别的程序界面；仅无宿主兜底时退回置顶标志。
+        if parent is None:
+            flags |= Qt.WindowStaysOnTopHint
+        super().__init__(parent, flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setFocusPolicy(Qt.NoFocus)
 
         self._content: Optional[QWidget] = None
+        self._radius = _ISLAND_RADIUS
+        self._pad_x = shadow_padding(_ISLAND_SHADOW_BLUR, _ISLAND_SHADOW_MIN_PAD)
+        self._pad_top = self._pad_x
+        self._pad_bottom = _ISLAND_BOTTOM_GAP
 
-        # 淡入淡出动画
-        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
-        self._fade_anim.setDuration(200)
-        self._fade_anim.finished.connect(self._on_fade_finished)
-        self._fade_pending_hide = False
+        self._shadow_key: Optional[tuple] = None
+        self._shadow_pix = QPixmap()
+        self._anim_snapshot = QPixmap()
 
-        # 布局
+        # 非线性组合动画状态（0.0 = 完全隐藏，1.0 = 完全展开就位）
+        self._reveal_progress = 0.0
+        self._target_visible = False
+        self._anim_direction = 1  # +1 入场，-1 出场
+        self._reveal_anim = QPropertyAnimation(self, b"revealProgress", self)
+        self._reveal_anim.finished.connect(self._on_reveal_finished)
+
         self._layout = QVBoxLayout(self)
-        self._layout.setContentsMargins(0, 0, 0, 0)
-        self._layout.setAlignment(Qt.AlignBottom)
+        self._layout.setContentsMargins(
+            self._pad_x, self._pad_top, self._pad_x, self._pad_bottom
+        )
+        self._layout.setSpacing(0)
+
+        self._theme_conn = tm.theme_changed.connect(self._on_theme_changed)
+        self._colors_conn = tm.colors_updated.connect(self._on_theme_changed)
+
+    def _get_reveal_progress(self) -> float:
+        return self._reveal_progress
+
+    def _set_reveal_progress(self, value: float) -> None:
+        clamped = max(0.0, min(1.0, float(value)))
+        if clamped == self._reveal_progress:
+            return
+        self._reveal_progress = clamped
+        self.update()
+
+    revealProgress = Property(float, _get_reveal_progress, _set_reveal_progress)
+
+    # ── 几何与定位 ─────────────────────────────────────────────
+
+    def island_rect(self) -> QRectF:
+        """返回浮动岛卡片在容器内的本地矩形（不含透明阴影与动效边距）。"""
+        w = max(0, self.width() - 2 * self._pad_x)
+        h = max(0, self.height() - self._pad_top - self._pad_bottom)
+        return QRectF(float(self._pad_x), float(self._pad_top), float(w), float(h))
+
+    def island_global_rect(self) -> QRect:
+        """返回浮动岛卡片在屏幕全局坐标中的矩形（用于精确命中测试）。"""
+        local = self.island_rect().toRect()
+        return local.translated(self.pos())
+
+    def position_on_screen(self, screen_geometry: QRect, bar_height: int) -> QRect:
+        """按屏幕尺寸计算居中浮动岛几何并放置容器。
+
+        Args:
+            screen_geometry: 目标全屏屏幕的完整几何矩形。
+            bar_height: 内部播放控制条高度（px）。
+
+        Returns:
+            QRect: 浮动岛卡片自身的屏幕全局矩形。
+        """
+        screen_w = max(320, screen_geometry.width())
+        max_allowed = max(320, screen_w - 48)
+        preferred = int(round(screen_w * _ISLAND_WIDTH_RATIO))
+        island_w = min(max_allowed, max(_ISLAND_MIN_WIDTH, min(preferred, _ISLAND_MAX_WIDTH)))
+        island_h = max(40, int(bar_height))
+
+        island_x = screen_geometry.x() + (screen_geometry.width() - island_w) // 2
+        screen_bottom = screen_geometry.y() + screen_geometry.height()
+        island_y = screen_bottom - _ISLAND_BOTTOM_GAP - island_h
+
+        container_w = island_w + 2 * self._pad_x
+        container_h = self._pad_top + island_h + self._pad_bottom
+        container_x = island_x - self._pad_x
+        container_y = island_y - self._pad_top
+
+        self.setGeometry(container_x, container_y, container_w, container_h)
+        self._shadow_key = None
+        return QRect(island_x, island_y, island_w, island_h)
+
+    # ── 内容管理 ───────────────────────────────────────────────
 
     def set_content(self, widget: QWidget) -> None:
-        """设置容器内容"""
+        """设置容器承载的控制栏控件。"""
         if self._content:
             self._layout.removeWidget(self._content)
         self._content = widget
@@ -1506,35 +1621,270 @@ class _FloatContainer(QWidget):
         self._layout.addWidget(widget)
 
     def clear_content(self) -> None:
-        """移除内容"""
+        """移除承载的控制栏控件并停止在途动画。"""
+        self._reveal_anim.stop()
+        self._anim_snapshot = QPixmap()
         if self._content:
+            self._layout.removeWidget(self._content)
             self._content.setParent(None)
             self._content = None
 
-    def _on_fade_finished(self) -> None:
-        """动画完成回调：根据标志执行操作"""
-        if self._fade_pending_hide:
-            self._fade_pending_hide = False
-            self.hide()
+    def cleanup(self) -> None:
+        """销毁前断开全局主题信号连接，防止已弃容器残留回调。"""
+        self._reveal_anim.stop()
+        self._anim_snapshot = QPixmap()
+        for attr in ("_theme_conn", "_colors_conn"):
+            conn = getattr(self, attr, None)
+            if conn is not None:
+                try:
+                    from PySide6.QtCore import QObject
+                    QObject.disconnect(conn)
+                except (RuntimeError, TypeError):
+                    pass
+                setattr(self, attr, None)
+
+    # ── 动效快照与组合非线性动画 ────────────────────────────────
+
+    def _capture_snapshot(self) -> None:
+        """为当前控制栏内容抓取高 DPI 透明背景离屏快照，供过渡动画合成。"""
+        content = self._content
+        if content is None:
+            self._anim_snapshot = QPixmap()
+            return
+        card = self.island_rect().toRect()
+        if card.width() <= 0 or card.height() <= 0:
+            self._anim_snapshot = QPixmap()
+            return
+        if content.geometry() != card:
+            content.setGeometry(card)
+        if content.layout() is not None:
+            content.layout().activate()
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        pix = QPixmap(
+            max(1, int(round(card.width() * dpr))),
+            max(1, int(round(card.height() * dpr))),
+        )
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.transparent)
+        content.render(
+            pix,
+            QPoint(0, 0),
+            QRegion(),
+            QWidget.RenderFlag.DrawChildren,
+        )
+        self._anim_snapshot = pix
+
+    def _is_animating(self) -> bool:
+        return self._reveal_anim.state() == QAbstractAnimation.Running
+
+    def settle_visible(self) -> None:
+        """立即结束入场动画并落位到完全可见交互态。"""
+        self._reveal_anim.stop()
+        self._target_visible = True
+        self._reveal_progress = 1.0
+        self._anim_snapshot = QPixmap()
+        if self._content is not None:
+            self._content.setVisible(True)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self.update()
 
     def show_with_animation(self) -> None:
-        """淡入显示"""
-        self._fade_pending_hide = False
-        self.setWindowOpacity(0.0)
-        self.show()
+        """以「上浮位移 + 底边微缩放 + 淡入」非线性动画显示浮动岛。
+
+        支持从隐藏动画中途反向平滑接续，无归零闪烁。
+        """
+        if self._target_visible and (
+            self._is_animating() or (self.isVisible() and self._reveal_progress >= 0.999)
+        ):
+            self.raise_()
+            return
+
+        self._target_visible = True
+        self._anim_direction = 1
+        self._reveal_anim.stop()
+
+        start = self._reveal_progress if self.isVisible() else 0.0
+        if start >= 0.999:
+            self.settle_visible()
+            return
+
+        self._capture_snapshot()
+        if self._content is not None:
+            self._content.setVisible(False)
+
+        self._reveal_progress = start
+        if not self.isVisible():
+            self.show()
         self.raise_()
-        self._fade_anim.stop()
-        self._fade_anim.setStartValue(0.0)
-        self._fade_anim.setEndValue(1.0)
-        self._fade_anim.start()
+
+        duration = max(80, int(round(_ISLAND_SHOW_MS * (1.0 - start))))
+        self._reveal_anim.setDuration(duration)
+        self._reveal_anim.setEasingCurve(_island_enter_curve())
+        self._reveal_anim.setStartValue(start)
+        self._reveal_anim.setEndValue(1.0)
+        self._reveal_anim.start()
 
     def hide_with_animation(self) -> None:
-        """淡出隐藏"""
-        self._fade_pending_hide = True
-        self._fade_anim.stop()
-        self._fade_anim.setStartValue(1.0)
-        self._fade_anim.setEndValue(0.0)
-        self._fade_anim.start()
+        """以「轻落位移 + 微缩 + 淡出」非线性动画隐藏浮动岛。
+
+        支持从入场动画中途平滑反向收回。
+        """
+        if not self._target_visible and (not self.isVisible() or self._is_animating()):
+            return
+
+        self._target_visible = False
+        self._anim_direction = -1
+        self._reveal_anim.stop()
+
+        if not self.isVisible() or self._reveal_progress <= 0.001:
+            self._reveal_progress = 0.0
+            self._anim_snapshot = QPixmap()
+            self.hide()
+            return
+
+        start = self._reveal_progress
+        if self._anim_snapshot.isNull() or (
+            self._content is not None and self._content.isVisible()
+        ):
+            self._capture_snapshot()
+        if self._content is not None:
+            self._content.setVisible(False)
+
+        duration = max(60, int(round(_ISLAND_HIDE_MS * start)))
+        self._reveal_anim.setDuration(duration)
+        self._reveal_anim.setEasingCurve(_island_exit_curve())
+        self._reveal_anim.setStartValue(start)
+        self._reveal_anim.setEndValue(0.0)
+        self._reveal_anim.start()
+
+    def _on_reveal_finished(self) -> None:
+        if self._target_visible:
+            self._reveal_progress = 1.0
+            self._anim_snapshot = QPixmap()
+            if self._content is not None:
+                self._content.setVisible(True)
+            self.update()
+        else:
+            self._reveal_progress = 0.0
+            self._anim_snapshot = QPixmap()
+            self.hide()
+
+    # ── 绘制与主题刷新 ─────────────────────────────────────────
+
+    def _on_theme_changed(self, *_args) -> None:
+        self._shadow_key = None
+        if self._is_animating():
+            self._capture_snapshot()
+        self.update()
+
+    def _paint_shadow(self, painter: QPainter, card: QRectF) -> None:
+        w, h = int(round(card.width())), int(round(card.height()))
+        if w <= 0 or h <= 0:
+            return
+        dark = tm.is_dark_theme()
+        key = (w, h, dark)
+        if key != self._shadow_key:
+            shadow_color = QColor(0, 0, 0, 128 if dark else 56)
+            self._shadow_pix = render_soft_shadow(
+                w, h, self._radius, _ISLAND_SHADOW_BLUR, shadow_color, self._pad_x
+            )
+            self._shadow_key = key
+        pix = self._shadow_pix
+        if pix.isNull():
+            return
+        pad = (pix.width() - w) // 2
+        painter.drawPixmap(
+            QPointF(card.x() - pad, card.y() - pad + _ISLAND_SHADOW_OFFSET_Y),
+            pix,
+        )
+
+    def _paint_island_surface(self, painter: QPainter, card: QRectF) -> None:
+        """绘制浮动岛软阴影、半透明圆角底板与 1px 主题描边。"""
+        self._paint_shadow(painter, card)
+        r = float(self._radius)
+        dark = tm.is_dark_theme()
+
+        # 半透明圆角底板（与项目浮层口径一致：深色略通透、浅色更稳实）
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(tm.alpha_of(tm.surface, 92 if dark else 95))
+        painter.drawRoundedRect(card, r, r)
+
+        # 1px 外描边：遵循项目 card_border 规范
+        painter.setPen(QPen(tm.card_border, 1.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), r, r)
+
+        # 深色模式下补充极轻的内轮廓高光，使浮动岛在纯黑视频黑边上依然轮廓清晰
+        if dark:
+            painter.setPen(QPen(tm.alpha_of(tm.white, 10), 1.0))
+            painter.drawRoundedRect(
+                card.adjusted(1.5, 1.5, -1.5, -1.5), max(1.0, r - 1.0), max(1.0, r - 1.0)
+            )
+
+    def _effective_opacity(self, progress: float) -> float:
+        """将线性进度映射到非线性不透明度，使入场迅速通透、出场干净利落。"""
+        p = max(0.0, min(1.0, float(progress)))
+        if self._anim_direction >= 0:
+            return min(1.0, p ** 0.72)
+        return max(0.0, p ** 1.2)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        card = self.island_rect()
+        if card.width() <= 0 or card.height() <= 0:
+            return
+        p = self._reveal_progress
+        if p <= 0.001 and not self._target_visible:
+            return
+
+        painter = QPainter(self)
+        if not painter.isActive():
+            return
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+
+            in_transition = self._is_animating() or p < 0.999
+            if in_transition:
+                alpha = self._effective_opacity(p)
+                if alpha <= 0.001:
+                    return
+                offset_y = (1.0 - p) * _ISLAND_SLIDE_Y
+                scale = _ISLAND_SCALE_MIN + (1.0 - _ISLAND_SCALE_MIN) * p
+                pivot = QPointF(card.center().x(), card.bottom())
+
+                painter.save()
+                painter.setOpacity(alpha)
+                painter.translate(pivot.x(), pivot.y() + offset_y)
+                painter.scale(scale, scale)
+                painter.translate(-pivot.x(), -pivot.y())
+
+                self._paint_island_surface(painter, card)
+
+                if not self._anim_snapshot.isNull():
+                    clip = QPainterPath()
+                    clip.addRoundedRect(card, float(self._radius), float(self._radius))
+                    painter.setClipPath(clip)
+                    painter.drawPixmap(card.topLeft(), self._anim_snapshot)
+
+                painter.restore()
+            else:
+                self._paint_island_surface(painter, card)
+        finally:
+            if painter.isActive():
+                painter.end()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        # 入场动画中途用户点击岛区：立即落位至交互态，不拖滞操作
+        if self._target_visible and self._is_animating():
+            if self.island_rect().contains(event.position()):
+                self.settle_visible()
+        super().mousePressEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._shadow_key = None
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1606,7 +1956,8 @@ class StyledPlayerBar(QWidget):
         self._last_audio_tracks: list[dict] = []
         self._last_subtitle_tracks: list[dict] = []
 
-        # ── 浮动模式状态（全屏自动隐藏） ──
+        # ── 浮动模式状态（全屏自动隐藏浮动岛） ──
+        self._floating_mode: bool = False
         self._float_container: Optional[_FloatContainer] = None
         self._float_target_widget: Optional[QWidget] = None
         self._float_target_rect: Optional[QRect] = None
@@ -1618,6 +1969,9 @@ class StyledPlayerBar(QWidget):
         self._float_popup_open = False
         self._float_popup_widgets: set[QWidget] = set()
         self._float_focus_guard: Optional[Callable[[], bool]] = None  # 浮动模式可见性守卫
+        self._float_last_cursor_pos: Optional[QPoint] = None
+        self._float_move_accum: float = 0.0
+        self._float_was_in_bottom_zone: bool = False
 
         # ── 平滑进度时钟（纯 UI 墙钟外推，与 mpv seek 解耦，零额外 IPC） ──
         self._smooth_duration: float = 0.0
@@ -1626,6 +1980,7 @@ class StyledPlayerBar(QWidget):
         self._smooth_target_pos: float = 0.0
         self._smooth_anchor_ts: float = 0.0
         self._smooth_interacting: bool = False
+        self._smooth_clock_paused: bool = False
         self._seek_guard_target: Optional[float] = None
         self._seek_guard_until: float = 0.0
         self._smooth_timer = QTimer(self)
@@ -1655,6 +2010,7 @@ class StyledPlayerBar(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(4)
+        self._main_layout = layout
 
         # ===== Left Group =====
         left_group = QWidget()
@@ -1771,11 +2127,20 @@ class StyledPlayerBar(QWidget):
         self._smooth_interacting = True
         self._seek_guard_target = None
         self._smooth_timer.stop()
+        # 拖动进度条期间锁定浮动岛常显，避免光标轻微移出岛缘时控制栏消失
+        if self._float_container is not None:
+            if self._float_hide_timer:
+                self._float_hide_timer.stop()
+            if not self._float_bar_visible:
+                self._show_float_bar()
         self.progress_pressed.emit()
 
     def _on_progress_released(self):
         self._smooth_interacting = False
         self._update_smooth_timer()
+        if self._float_container is not None and self._float_hide_timer is not None:
+            if not self._float_popup_open and not self._is_float_cursor_in_bar_area():
+                self._float_hide_timer.start(_FLOAT_IDLE_HIDE_MS)
         self.progress_released.emit()
 
     @staticmethod
@@ -1788,7 +2153,12 @@ class StyledPlayerBar(QWidget):
 
     def _settle_smooth_anchor(self, now: float) -> None:
         """把当前墙钟外推位置结算为新的基准锚点（切换播放态/倍速前调用）。"""
-        if self._playing and self._smooth_anchor_ts > 0 and self._smooth_duration > 0:
+        if (
+            self._playing
+            and not self._smooth_clock_paused
+            and self._smooth_anchor_ts > 0
+            and self._smooth_duration > 0
+        ):
             projected = self._smooth_target_pos + (now - self._smooth_anchor_ts) * self._smooth_speed
             self._smooth_target_pos = max(0.0, min(self._smooth_duration, projected))
         self._smooth_anchor_ts = now
@@ -1796,6 +2166,7 @@ class StyledPlayerBar(QWidget):
     def _update_smooth_timer(self) -> None:
         should_run = (
             self._playing
+            and not self._smooth_clock_paused
             and not self._smooth_interacting
             and self._smooth_duration > 0
             and self.isVisible()
@@ -1809,6 +2180,7 @@ class StyledPlayerBar(QWidget):
     def _on_smooth_tick(self) -> None:
         if (
             not self._playing
+            or self._smooth_clock_paused
             or self._smooth_interacting
             or self._smooth_duration <= 0
             or not self.isVisible()
@@ -1841,9 +2213,11 @@ class StyledPlayerBar(QWidget):
             # 上一次弹窗刚被本次按下的外部点击收起，释放不再重新打开
             return
 
+        popup_parent = self._float_container if self._float_container is not None else None
         self._volume_popup = _VolumePopup(
             volume=self._volume,
             muted=self._muted,
+            parent=popup_parent,
         )
         self._volume_popup.volume_changed.connect(self._on_volume_slider)
         self._volume_popup.mute_toggled.connect(self._on_mute_toggle)
@@ -1869,7 +2243,11 @@ class StyledPlayerBar(QWidget):
         if self._popup_just_dismissed(self._speed_popup):
             return
 
-        self._speed_popup = _SpeedPopup(current_speed=self._current_speed)
+        popup_parent = self._float_container if self._float_container is not None else None
+        self._speed_popup = _SpeedPopup(
+            current_speed=self._current_speed,
+            parent=popup_parent,
+        )
         self._speed_popup.speed_selected.connect(self._on_speed_selected)
 
         btn_global = self._speed_btn.mapToGlobal(QPoint(0, 0))
@@ -1892,7 +2270,8 @@ class StyledPlayerBar(QWidget):
         if self._popup_just_dismissed(self._settings_popup):
             return
 
-        self._settings_popup = _SettingsPopup()
+        popup_parent = self._float_container if self._float_container is not None else None
+        self._settings_popup = _SettingsPopup(parent=popup_parent)
         self._settings_popup.setting_changed.connect(self._on_popup_setting)
         self._settings_popup.add_subtitle_requested.connect(self.add_subtitle_requested.emit)
         # 用缓存数据填充新弹窗
@@ -1968,31 +2347,37 @@ class StyledPlayerBar(QWidget):
 
     def _on_theme_changed_icons(self):
         """Theme changed → clear SVG caches and repaint all StyledButtons"""
+        from shiboken6 import isValid as _isValid
+        if not _isValid(self):
+            return
         for btn in [self._play_btn, self._vol_btn, self._speed_btn, self._settings_btn, self._fs_btn]:
-            btn._svg_content_cache.clear()
-            btn.update()
+            if _isValid(btn):
+                btn._svg_content_cache.clear()
+                btn.update()
 
     # ── Event overrides ───────────────────────────────────────
 
     def enterEvent(self, event):
-        """鼠标进入控制栏 → 重置空闲定时器"""
+        """鼠标进入控制栏 → 浮动模式下锁定常显，悬停期间不自动隐藏。"""
         super().enterEvent(event)
-        if self._float_container is not None:
-            if not self._float_popup_open:
-                if self._float_hide_timer:
-                    self._float_hide_timer.start(6000)
+        if self._float_container is not None and self._float_hide_timer is not None:
+            self._float_hide_timer.stop()
 
     def leaveEvent(self, event):
-        """鼠标离开控制栏 → 可能移到了弹窗上"""
+        """鼠标离开控制栏 → 若非交互锁定状态则启动空闲自动收起计时。"""
         super().leaveEvent(event)
-        if self._float_container is not None:
-            if not self._is_float_cursor_in_bar_area() and not self._float_popup_open:
-                if self._float_hide_timer and self._float_container.isVisible():
-                    self._float_hide_timer.start(3000)
+        if self._float_container is not None and self._float_hide_timer is not None:
+            if (
+                not self._is_float_cursor_in_bar_area()
+                and not self._float_popup_open
+                and not self._smooth_interacting
+                and self._float_bar_visible
+            ):
+                self._float_hide_timer.start(_FLOAT_IDLE_HIDE_MS)
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self._playing and self._smooth_duration > 0:
+        if self._playing and not self._smooth_clock_paused and self._smooth_duration > 0:
             self._smooth_anchor_ts = time.monotonic()
             self._smooth_target_pos = self._smooth_pos
         self._update_smooth_timer()
@@ -2004,6 +2389,10 @@ class StyledPlayerBar(QWidget):
     # ── Paint ──────────────────────────────────────────────────
 
     def paintEvent(self, event: QPaintEvent):
+        # 浮动岛模式下由 _FloatContainer 统一绘制圆角底板、描边与柔和阴影，
+        # 控制栏本体保持透明，避免方角矩形或顶部横线破坏浮动岛轮廓。
+        if self._floating_mode:
+            return
         painter = QPainter(self)
         if not painter.isActive():
             return
@@ -2045,19 +2434,66 @@ class StyledPlayerBar(QWidget):
             self._smooth_target_pos = self._smooth_pos
             self._smooth_anchor_ts = time.monotonic()
 
+    def reset_playback(self) -> None:
+        """重置播放进度与平滑时钟（切换文件/停止播放/加载等待前调用）。
+
+        立即停表并归零进度条、时间标签与播放按钮状态，防止加载预热期
+        平滑时钟沿旧文件时长或提前到达的元数据继续推进。
+        """
+        self._smooth_timer.stop()
+        self._playing = False
+        self._smooth_clock_paused = False
+        self._smooth_duration = 0.0
+        self._smooth_pos = 0.0
+        self._smooth_target_pos = 0.0
+        self._smooth_anchor_ts = 0.0
+        self._seek_guard_target = None
+        self._seek_guard_until = 0.0
+        self._progress = 0.0
+        self._progress_slider.value = 0.0
+        self._current_time = "00:00"
+        self._time_current.setText("00:00")
+        self._total_time = "00:00"
+        self._time_total.setText("00:00")
+        self._play_btn.set_svg_icon(f"{self._icons_dir}/play.svg")
+        self._play_btn.setToolTip("播放")
+
+    def set_clock_paused(self, paused: bool) -> None:
+        """暂停或恢复平滑进度时钟外推（不影响播放/暂停按钮图标）。
+
+        用于解码预热、首帧未出（``core-idle``）或网络/缓存缓冲阶段：
+        保持按钮呈现逻辑播放态，同时阻止墙钟把滑块提前推离真实画面位置。
+
+        Args:
+            paused: ``True`` 冻结墙钟外推；``False`` 从当前锚点恢复推进。
+        """
+        paused = bool(paused)
+        if paused == self._smooth_clock_paused:
+            return
+        now = time.monotonic()
+        if paused:
+            self._settle_smooth_anchor(now)
+            self._smooth_clock_paused = True
+        else:
+            self._smooth_clock_paused = False
+            self._smooth_anchor_ts = now
+            self._smooth_target_pos = self._smooth_pos
+        self._update_smooth_timer()
+
     def sync_playback(
         self,
         position: float,
         duration: float,
         playing: Optional[bool] = None,
         speed: Optional[float] = None,
+        force_snap: bool = False,
     ) -> None:
         """同步 mpv 权威播放锚点，交由本地 ~60fps 墙钟平滑推进。
 
         - 与实际 seek 解耦：seek 护城河期间忽略尚未到达目标的过期回包，
           彻底避免松手/快进后进度条弹回旧位置；
         - 小漂移交给 ``_on_smooth_tick`` 指数追赶，大跳变（seek/切章/暂停）
-          立即硬对齐。
+          或 ``force_snap=True``（新媒体就绪/恢复时钟）立即硬对齐。
         """
         if duration is None or duration <= 0:
             return
@@ -2086,7 +2522,12 @@ class StyledPlayerBar(QWidget):
             return
 
         jump_threshold = max(0.5, self._smooth_duration * 0.015)
-        if not self._playing or abs(pos - self._smooth_pos) > jump_threshold:
+        if (
+            force_snap
+            or not self._playing
+            or self._smooth_clock_paused
+            or abs(pos - self._smooth_pos) > jump_threshold
+        ):
             self._smooth_pos = pos
             ratio = pos / self._smooth_duration
             self._progress = ratio
@@ -2206,17 +2647,21 @@ class StyledPlayerBar(QWidget):
         self._play_btn.setToolTip("暂停" if playing else "播放")
         self._update_smooth_timer()
 
-    # ── 浮动模式（全屏自动隐藏控制栏） ──────────────────────────
+    # ── 浮动模式（全屏浮动岛 + 自动隐藏） ───────────────────────
 
     def enter_floating_mode(self, target_widget: QWidget, screen_geometry: QRect) -> None:
-        """进入浮动模式（全屏时调用）
+        """进入全屏浮动岛模式。
 
         Args:
-            target_widget: 鼠标检测目标控件（全屏视频表面）
-            screen_geometry: 屏幕几何尺寸（用于定位和底部区域检测）
+            target_widget: 鼠标检测与宿主归属目标控件（全屏视频/音频表面）。
+            screen_geometry: 屏幕几何尺寸（用于居中定位浮动岛与热区检测）。
         """
         if self._float_container is not None:
+            self.update_floating_geometry(screen_geometry)
             return
+
+        # 切入全屏浮动岛前收起内嵌态打开的弹窗，避免旧 owner 弹窗错位
+        self._close_other_popups()
 
         # 1. 记下当前父控件，用于退出时恢复
         self._float_parent = self.parentWidget()
@@ -2229,50 +2674,70 @@ class StyledPlayerBar(QWidget):
         if self._float_parent_layout:
             self._float_parent_layout.removeWidget(self)
 
-        # 3. 创建浮动容器
-        self._float_container = _FloatContainer()
+        # 3. 切换为浮动岛外观（透明背景 + 更舒展的左右内边距）
+        self._floating_mode = True
+        self._main_layout.setContentsMargins(16, 8, 16, 8)
+
+        # 4. 创建 owned 浮动岛容器并居中定位在目标屏幕底部
+        owner = target_widget.window() if target_widget is not None else None
+        self._float_container = _FloatContainer(owner)
         self._float_container.set_content(self)
+        self._float_container.position_on_screen(screen_geometry, self.height())
 
-        # 4. 设置位置：底部居中，margin=30，底部留 20px 间距
-        bar_height = self.height()
-        margin = 30
-        container_width = screen_geometry.width() - margin * 2
-        container_x = screen_geometry.x() + margin
-        container_y = screen_geometry.bottom() - bar_height - 20
-        self._float_container.setGeometry(
-            container_x, container_y, container_width, bar_height + 10
-        )
-
-        # 5. 设置目标区域（用于鼠标检测）
+        # 5. 设置目标区域（用于鼠标检测与底部热区判定）
         self._float_target_widget = target_widget
-        self._float_target_rect = screen_geometry
+        self._float_target_rect = QRect(screen_geometry)
 
-        # 6. 启动自动隐藏
+        # 6. 启动自动隐藏状态机
         self._start_float_auto_hide()
 
-        # 7. 淡入显示
+        # 7. 以非线性「位移 + 缩放 + 透明度」组合动画入场
+        self._float_bar_visible = True
         self._float_container.show_with_animation()
+        self.floating_bar_shown.emit()
+
+    def update_floating_geometry(self, screen_geometry: QRect) -> None:
+        """全屏期间屏幕尺寸/位置变化时重新居中定位浮动岛。"""
+        if self._float_container is None:
+            return
+        self._float_target_rect = QRect(screen_geometry)
+        self._float_container.position_on_screen(screen_geometry, self.height())
 
     def exit_floating_mode(self) -> None:
-        """退出浮动模式，恢复正常布局"""
+        """退出全屏浮动岛模式，恢复正常内嵌布局。"""
         if self._float_container is None:
             return
 
-        # 1. 停止自动隐藏
+        # 1. 关闭浮动期间打开的全部弹窗并释放引用，避免容器销毁后残留悬空对象
+        for attr in ("_volume_popup", "_speed_popup", "_settings_popup"):
+            popup = getattr(self, attr, None)
+            if popup is not None:
+                try:
+                    popup.hide()
+                    popup.deleteLater()
+                except RuntimeError:
+                    pass
+                setattr(self, attr, None)
+        self._float_popup_widgets.clear()
+
+        # 2. 停止自动隐藏
         self._stop_float_auto_hide()
 
-        # 2. 清理焦点守卫
+        # 3. 清理焦点守卫
         self._float_focus_guard = None
 
-        # 3. 从容器中取出内容
+        # 4. 从容器中取出内容并恢复内嵌外观
         self._float_container.clear_content()
+        self._floating_mode = False
+        self._main_layout.setContentsMargins(12, 8, 12, 8)
 
-        # 4. 销毁容器
+        # 5. 断开容器主题信号并销毁容器
+        self._float_container.cleanup()
         self._float_container.hide()
         self._float_container.deleteLater()
         self._float_container = None
 
-        # 5. 恢复到原父控件
+        # 6. 恢复到原父控件
         if self._float_parent_layout:
             self.setParent(self._float_parent)
             self._float_parent_layout.addWidget(self)
@@ -2282,33 +2747,38 @@ class StyledPlayerBar(QWidget):
         self._float_parent = None
         self._float_parent_layout = None
         self._float_target_widget = None
+        self._float_target_rect = None
         self.show()
+        self.update()
 
     def _start_float_auto_hide(self) -> None:
-        """启动自动隐藏：鼠标跟踪 + 空闲定时器"""
-        # 空闲检测定时器（3秒无鼠标到底部则隐藏）
+        """启动浮动岛自动隐藏状态机：高灵敏光标跟踪 + 空闲倒计时。"""
         self._float_hide_timer = QTimer(self)
         self._float_hide_timer.setSingleShot(True)
-        self._float_hide_timer.setInterval(3000)
+        self._float_hide_timer.setInterval(_FLOAT_IDLE_HIDE_MS)
         self._float_hide_timer.timeout.connect(self._on_float_idle_timeout)
 
-        # 显示状态（默认显示）
         self._float_bar_visible = True
+        self._float_popup_open = False
+        self._float_last_cursor_pos = QCursor.pos()
+        self._float_move_accum = 0.0
+        self._float_was_in_bottom_zone = self._is_cursor_in_bottom_zone(
+            self._float_last_cursor_pos
+        )
 
-        # 启动鼠标检测定时器（每 200ms 检测一次鼠标位置）
+        # 50ms 轻量轮询：兼容 MPV WA_NativeWindow 吞掉 Qt MouseMove 的场景，
+        # 仅做 O(1) 坐标计算，交互响应迅速且无明显 CPU 开销。
         self._float_mouse_timer = QTimer(self)
-        self._float_mouse_timer.setInterval(200)
+        self._float_mouse_timer.setInterval(_FLOAT_POLL_MS)
         self._float_mouse_timer.timeout.connect(self._check_float_mouse_position)
         self._float_mouse_timer.start()
 
-        # 先显示控制栏，启动隐藏计时
-        self._float_hide_timer.start()
-
-        # 跟踪控制栏弹出菜单可见性（防止菜单打开时隐藏）
-        self._float_popup_open = False
+        # 进入全屏时短暂展示浮动岛，若用户未将光标停在岛上则自动收回
+        if not self._is_float_cursor_in_bar_area():
+            self._float_hide_timer.start(_FLOAT_INITIAL_HIDE_MS)
 
     def _stop_float_auto_hide(self) -> None:
-        """停止自动隐藏"""
+        """停止自动隐藏状态机并重置内部状态。"""
         if self._float_mouse_timer:
             self._float_mouse_timer.stop()
             self._float_mouse_timer.deleteLater()
@@ -2319,58 +2789,129 @@ class StyledPlayerBar(QWidget):
             self._float_hide_timer = None
         self._float_bar_visible = True
         self._float_popup_open = False
+        self._float_last_cursor_pos = None
+        self._float_move_accum = 0.0
+        self._float_was_in_bottom_zone = False
 
     def set_float_focus_guard(self, guard: Optional[Callable[[], bool]]) -> None:
         """设置浮动控制栏可见性守卫。
 
         守卫返回 False 时：鼠标移动/底部区域检测不会唤出控制栏；
-        已显示的控制栏（光标不在控制栏或弹窗上）会在下一次鼠标
-        检测轮询中立即隐藏。guard 为 None 时恢复默认行为（无焦点限制）。
+        已显示的控制栏（无交互锁定且光标不在控制栏或弹窗上）会在下一次
+        检测中立即隐藏。guard 为 None 时恢复默认行为（无焦点限制）。
 
         Args:
-            guard: 无参可调用对象，返回 True 表示允许显示，False 表示禁止显示
+            guard: 无参可调用对象，返回 True 表示允许显示，False 表示禁止显示。
         """
         self._float_focus_guard = guard
 
     def is_float_cursor_in_bar_area(self) -> bool:
-        """检查光标是否在浮动控制栏自身或已注册弹窗上。
+        """检查光标是否在浮动岛卡片本体或已打开弹窗上。
 
         Returns:
-            bool: 光标是否在控制栏区域内
+            bool: 光标是否在控制岛或弹窗交互区域内。
         """
         return self._is_float_cursor_in_bar_area()
 
-    def hide_float_bar(self) -> None:
-        """立即隐藏浮动控制栏（用于全屏宿主失焦等场景）。
+    def is_float_interacting(self) -> bool:
+        """检查当前是否处于浮动岛强交互锁定态（拖动进度条或弹窗打开）。"""
+        return bool(self._smooth_interacting or self._update_float_popup_state())
 
-        若音量/速度/设置弹窗打开会一并关闭，避免悬浮弹窗残留在
-        全屏画面上。
+    def is_float_owned_window_active(self) -> bool:
+        """检查当前应用活动窗口是否为浮动岛容器或其弹出菜单之一。"""
+        active = QApplication.activeWindow()
+        if active is None:
+            return False
+        if self._float_container is not None and active is self._float_container:
+            return True
+        for popup in list(self._float_popup_widgets):
+            try:
+                if popup is not None and popup.isVisible() and active is popup:
+                    return True
+            except RuntimeError:
+                self._float_popup_widgets.discard(popup)
+        return False
+
+    def _show_float_bar(self) -> None:
+        """以动画显示浮动岛并同步可见态与信号。"""
+        if self._float_container is None:
+            return
+        if not self._float_bar_visible:
+            self._float_bar_visible = True
+            self._float_container.show_with_animation()
+            self.floating_bar_shown.emit()
+        elif not self._float_container.isVisible():
+            self._float_container.show_with_animation()
+
+    def reveal_float_bar(self, duration_ms: int = _FLOAT_IDLE_HIDE_MS) -> None:
+        """主动唤醒浮动岛（如全屏下暂停、播放结束等状态变化时）。
+
+        若当前焦点守卫不允许则静默忽略；唤醒后若光标不在岛上且无交互锁定，
+        按 ``duration_ms`` 启动空闲自动收起计时。
+
+        Args:
+            duration_ms: 无后续交互时自动收起的超时时间（ms）。
         """
         if self._float_container is None:
             return
-        if self._float_popup_open:
+        if self._float_focus_guard is not None and not self._float_focus_guard():
+            return
+        self._show_float_bar()
+        if self._float_hide_timer is None:
+            return
+        if self.is_float_interacting() or self._is_float_cursor_in_bar_area():
+            self._float_hide_timer.stop()
+        else:
+            self._float_hide_timer.start(max(500, int(duration_ms)))
+
+    def hide_float_bar(self) -> None:
+        """立即收起浮动岛（用于全屏宿主失焦等场景）。
+
+        若音量/速度/设置弹窗打开会一并关闭，避免悬浮弹窗残留在画面上。
+        """
+        if self._float_container is None:
+            return
+        if self._float_hide_timer is not None:
+            self._float_hide_timer.stop()
+        if self._float_popup_open or self._update_float_popup_state():
             self._close_other_popups()
-        if self._float_bar_visible:
+            self._float_popup_open = False
+        if self._float_bar_visible or self._float_container.isVisible():
             self._float_bar_visible = False
             self._float_container.hide_with_animation()
             self.floating_bar_hidden.emit()
 
+    def _is_cursor_in_bottom_zone(self, cursor_pos: QPoint) -> bool:
+        """判断光标是否落在目标全屏屏幕的底部边缘唤醒热区内。"""
+        target_geo = self._float_target_rect
+        if target_geo is None or not target_geo.contains(cursor_pos):
+            return False
+        screen_bottom = target_geo.y() + target_geo.height()
+        return cursor_pos.y() >= (screen_bottom - _FLOAT_BOTTOM_ZONE_PX)
+
     def _is_float_cursor_in_bar_area(self) -> bool:
-        """检查光标是否在控制栏自身或已注册弹窗上"""
-        if not self._float_container or not self._float_container.isVisible():
+        """检查光标是否在浮动岛卡片本体（不含透明阴影外缘）或已注册弹窗上。"""
+        container = self._float_container
+        if container is None or not container.isVisible():
             return False
         cursor_pos = QCursor.pos()
 
-        # 检查控制栏自身（通过 _FloatContainer 的全局几何）
-        container_geo = self._float_container.frameGeometry()
-        if container_geo.contains(cursor_pos):
+        # 使用浮动岛卡片自身的全局矩形（加 4px 宽容边防止擦边闪烁），
+        # 不把透明阴影外围当作控制栏悬停区。
+        island_geo = container.island_global_rect().adjusted(-4, -4, 4, 4)
+        if island_geo.contains(cursor_pos):
             return True
 
-        # 检查所有已注册弹窗
+        # 检查所有已注册且可见的弹出菜单（使用卡片矩形）
         for popup in list(self._float_popup_widgets):
             try:
                 if popup and popup.isVisible():
-                    if popup.frameGeometry().contains(cursor_pos):
+                    if hasattr(popup, "card_rect"):
+                        origin = popup.mapToGlobal(QPoint(0, 0))
+                        popup_geo = popup.card_rect().toRect().translated(origin)
+                    else:
+                        popup_geo = popup.frameGeometry()
+                    if popup_geo.contains(cursor_pos):
                         return True
             except RuntimeError:
                 self._float_popup_widgets.discard(popup)
@@ -2378,7 +2919,7 @@ class StyledPlayerBar(QWidget):
         return False
 
     def _update_float_popup_state(self) -> bool:
-        """轮询所有已注册弹窗的可见性，更新 _float_popup_open"""
+        """轮询所有已注册弹窗的可见性。"""
         for popup in list(self._float_popup_widgets):
             try:
                 if popup and popup.isVisible():
@@ -2388,69 +2929,95 @@ class StyledPlayerBar(QWidget):
         return False
 
     def _check_float_mouse_position(self) -> None:
-        """检查鼠标位置：控制栏区域或底部 100px → 显示/保持控制栏"""
+        """高灵敏浮动岛状态机：处理画面移动唤醒、底部热区、悬停/拖拽锁定与空闲收起。"""
         if not self._float_container or not self._float_target_widget:
             return
 
-        # 焦点守卫：全屏宿主失焦时禁止唤出控制栏；
-        # 已显示的控制栏（光标不在控制栏/弹窗上）在此立即隐藏
+        # 同步弹窗可见状态
+        popup_open = self._update_float_popup_state()
+        was_popup_open = self._float_popup_open
+        self._float_popup_open = popup_open
+
+        interacting = self._smooth_interacting or popup_open
+
+        # 焦点守卫：全屏宿主失焦且不在控制岛交互链路中时禁止唤出，已显示的立即收起
         if self._float_focus_guard is not None and not self._float_focus_guard():
-            if self._float_bar_visible and not self._is_float_cursor_in_bar_area():
-                self._float_bar_visible = False
-                self._float_container.hide_with_animation()
-                self.floating_bar_hidden.emit()
+            if (
+                not interacting
+                and not self._is_float_cursor_in_bar_area()
+                and not self.is_float_owned_window_active()
+            ):
+                if self._float_bar_visible:
+                    self._float_bar_visible = False
+                    if self._float_hide_timer is not None:
+                        self._float_hide_timer.stop()
+                    self._float_container.hide_with_animation()
+                    self.floating_bar_hidden.emit()
             return
 
-        cursor_pos = QCursor.pos()
         target_geo = self._float_target_rect
         if target_geo is None:
             return
 
-        # 轮询弹窗可见性（替代不存在的 visibilityChanged 信号）
-        popup_open = self._update_float_popup_state()
-        if popup_open:
-            self._float_popup_open = True
-            # 弹窗打开时暂停隐藏
-            if self._float_hide_timer:
+        cursor_pos = QCursor.pos()
+        in_screen = target_geo.contains(cursor_pos)
+
+        # 计算光标位移（防微震防抖：静止帧清零累计，连续移动 ≥ 6px 触发唤醒）
+        meaningful_move = False
+        if self._float_last_cursor_pos is None:
+            self._float_last_cursor_pos = cursor_pos
+            self._float_move_accum = 0.0
+        else:
+            dx = cursor_pos.x() - self._float_last_cursor_pos.x()
+            dy = cursor_pos.y() - self._float_last_cursor_pos.y()
+            dist = math.hypot(dx, dy)
+            if dist >= 1.0:
+                self._float_last_cursor_pos = cursor_pos
+                if in_screen:
+                    self._float_move_accum += dist
+                    if self._float_move_accum >= _FLOAT_MOVE_THRESHOLD_PX:
+                        meaningful_move = True
+                        self._float_move_accum = 0.0
+                else:
+                    self._float_move_accum = 0.0
+            else:
+                self._float_move_accum = 0.0
+
+        in_bottom_zone = self._is_cursor_in_bottom_zone(cursor_pos)
+        entered_bottom_zone = in_bottom_zone and not self._float_was_in_bottom_zone
+        self._float_was_in_bottom_zone = in_bottom_zone
+
+        in_bar = self._is_float_cursor_in_bar_area()
+
+        # 1) 强交互锁定（悬停浮动岛 / 拖动进度条 / 弹出菜单打开）：保持常显，不启动隐藏计时
+        if interacting or in_bar:
+            self._show_float_bar()
+            if self._float_hide_timer is not None:
                 self._float_hide_timer.stop()
             return
 
-        # 弹窗全部关闭后重置状态
-        if self._float_popup_open:
-            self._float_popup_open = False
+        # 2) 画面内有效鼠标移动或刚滑入底部边缘热区：立即唤醒并刷新空闲收起计时
+        if meaningful_move or entered_bottom_zone:
+            self._show_float_bar()
+            if self._float_hide_timer is not None:
+                self._float_hide_timer.start(_FLOAT_IDLE_HIDE_MS)
+            return
 
-        # 光标是否在控制栏自身或弹窗上
-        is_in_bar = self._is_float_cursor_in_bar_area()
-
-        # 底部检测区域：底部 100px（用于从外部唤醒控制栏）
-        bottom_zone_bottom = target_geo.bottom()
-        bottom_zone_top = bottom_zone_bottom - 100
-        is_in_bottom_zone = (
-            cursor_pos.x() >= target_geo.left()
-            and cursor_pos.x() <= target_geo.right()
-            and cursor_pos.y() >= bottom_zone_top
-            and cursor_pos.y() <= bottom_zone_bottom
-        )
-
-        if is_in_bar or is_in_bottom_zone:
-            # 显示控制栏（如果隐藏）
-            if not self._float_bar_visible:
-                self._float_bar_visible = True
-                self._float_container.show_with_animation()
-                self.floating_bar_shown.emit()
-
-            # 根据位置决定超时策略
-            if is_in_bar:
-                self._float_hide_timer.start(6000)   # 光标在栏上 → 6s 后隐藏
-            else:
-                self._float_hide_timer.start(3000)   # 光标在底部区域但不在栏上 → 3s
-        # 光标既不在栏也不在底部 → 让空闲定时器到期后隐藏
+        # 3) 弹窗刚关闭 / 光标刚离开岛区且当前仍可见：若倒计时未运行则补启动
+        if self._float_bar_visible and self._float_hide_timer is not None:
+            if was_popup_open or not self._float_hide_timer.isActive():
+                self._float_hide_timer.start(_FLOAT_IDLE_HIDE_MS)
 
     def _on_float_idle_timeout(self) -> None:
-        """空闲超时 → 隐藏控制栏"""
-        if self._float_popup_open:
-            # 有弹出菜单打开，延迟隐藏
-            self._float_hide_timer.start(1000)
+        """空闲超时 → 若无交互锁定则以非线性动画收起浮动岛。"""
+        if (
+            self._smooth_interacting
+            or self._update_float_popup_state()
+            or self._is_float_cursor_in_bar_area()
+        ):
+            # 光标在岛上、正在拖进度条或弹窗仍打开：不隐藏
+            return
+        if self._float_container is None:
             return
         self._float_bar_visible = False
         self._float_container.hide_with_animation()

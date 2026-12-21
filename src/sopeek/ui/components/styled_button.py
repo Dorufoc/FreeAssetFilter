@@ -89,6 +89,41 @@ def lerp_float(a: float, b: float, t: float) -> float:
     """线性插值两个浮点数。"""
     return float(a) + (float(b) - float(a)) * float(t)
 
+
+def derive_accent_border(
+    base: QColor,
+    *,
+    is_dark: bool,
+    hovered: bool = False,
+) -> QColor:
+    """由强调色派生同色系描边色（不同明度与饱和度）。
+
+    浅色模式略压暗并微提饱和度以形成 WinUI 3 风格的利落边缘；
+    深色模式略提亮并控制透明度以增强暗背景下的层次辨识度。
+
+    Args:
+        base: 强调色基色（如 ``tm.accent``）。
+        is_dark: 当前是否为深色主题。
+        hovered: 是否为悬停态。
+
+    Returns:
+        QColor: 派生出的同色系描边颜色。
+    """
+    h, s, l, _a = base.getHslF()
+    if h < 0.0:
+        h = 0.0
+    if is_dark:
+        new_s = min(1.0, s * (1.08 if hovered else 1.04))
+        new_l = min(0.95, l + (0.12 if hovered else 0.08))
+        alpha = 195 if hovered else 160
+    else:
+        new_s = min(1.0, s * (1.14 if hovered else 1.08))
+        new_l = max(0.05, l * (0.74 if hovered else 0.82))
+        alpha = 235 if hovered else 210
+    color = QColor.fromHslF(h, new_s, new_l)
+    color.setAlpha(alpha)
+    return color
+
 # 按钮配色映射缓存：(is_dark) → color_map。主题切换时以 is_dark_theme()
 # 为 key 自动失效，避免每次 paintEvent 重复解析主题颜色；并监听
 # theme_changed / colors_updated 兜底清空（覆盖同主题重设、强调色单独
@@ -127,6 +162,12 @@ class StyledButton(QPushButton):
             ("primary", "bg_active"): tm.accent_active,
             ("primary", "text"): tm.white,
             ("primary", "shadow"): tm.alpha_of(tm.black, 26),
+            ("primary", "border"): derive_accent_border(
+                tm.accent, is_dark=tm.is_dark_theme(), hovered=False
+            ),
+            ("primary", "border_hover"): derive_accent_border(
+                tm.accent_hover, is_dark=tm.is_dark_theme(), hovered=True
+            ),
             # secondary：深色保持半透明中性层；浅色采用 WinUI 3 风格的清亮浅白底 +
             # 细腻低透明描边，避免黑灰半透明底叠加在浅色背景上发灰发脏。
             ("secondary", "bg"): (
@@ -144,12 +185,12 @@ class StyledButton(QPushButton):
             ("secondary", "text"): tm.text,
             ("secondary", "text_hover"): tm.text,
             ("secondary", "border"): (
-                tm.alpha_of(tm.mid, 40) if tm.is_dark_theme()
-                else QColor(0, 0, 0, 22)
+                tm.alpha_of(tm.mid, 28) if tm.is_dark_theme()
+                else QColor(0, 0, 0, 12)
             ),
             ("secondary", "border_hover"): (
-                tm.alpha_of(tm.mid, 60) if tm.is_dark_theme()
-                else QColor(0, 0, 0, 38)
+                tm.alpha_of(tm.mid, 38) if tm.is_dark_theme()
+                else QColor(0, 0, 0, 20)
             ),
             ("ghost", "bg"): tm.transparent,
             # ghost hover/active：两种模式保持相同透明度。

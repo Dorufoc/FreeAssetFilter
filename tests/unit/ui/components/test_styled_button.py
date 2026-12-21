@@ -12,6 +12,7 @@ from sopeek.ui.components.styled_button import (
     StyledButton,
     TARGET_PRESS_INSET_PX,
     compute_press_inset,
+    derive_accent_border,
     lerp_color,
 )
 from sopeek.ui.components.styled_icon_button import StyledIconButton
@@ -44,6 +45,26 @@ def test_compute_press_inset_overshoot_control() -> None:
     assert compute_press_inset(32, 32, -0.2, allow_overshoot=False) == 0.0
     assert compute_press_inset(32, 32, -0.2, allow_overshoot=True) < 0.0
     assert compute_press_inset(0, 32, 1.0) == 0.0
+
+
+def test_derive_accent_border_tracks_theme_and_hover() -> None:
+    """强调按钮描边色应保持同色相，浅色压暗微提饱和，深色提亮。"""
+    base = QColor.fromHslF(0.56, 0.58, 0.48)
+    light_normal = derive_accent_border(base, is_dark=False, hovered=False)
+    light_hover = derive_accent_border(base, is_dark=False, hovered=True)
+    dark_normal = derive_accent_border(base, is_dark=True, hovered=False)
+    dark_hover = derive_accent_border(base, is_dark=True, hovered=True)
+
+    # 浅色模式：明度低于基色，饱和度不低于基色，hover 进一步加深
+    assert light_normal.lightnessF() < base.lightnessF()
+    assert light_normal.saturationF() >= base.saturationF()
+    assert light_hover.lightnessF() < light_normal.lightnessF()
+    # 深色模式：明度高于基色，hover 进一步提亮
+    assert dark_normal.lightnessF() > base.lightnessF()
+    assert dark_hover.lightnessF() > dark_normal.lightnessF()
+    # 灰阶基色（h < 0）不应抛出异常
+    gray = QColor(128, 128, 128)
+    assert derive_accent_border(gray, is_dark=False).isValid()
 
 
 def test_lerp_color_handles_transparent_endpoints() -> None:
@@ -220,3 +241,27 @@ def test_styled_icon_button_animations_and_shadow_variants(qapp) -> None:
         btn.deleteLater()
 
     qapp.processEvents()
+
+
+def test_styled_icon_button_keyboard_focus_visible(qapp) -> None:
+    """StyledIconButton 仅在键盘聚焦时开启 focus-visible 描边，失焦与禁用后复位。"""
+    from PySide6.QtGui import QFocusEvent
+
+    btn = StyledIconButton("close", size="lg", shape="square", variant="ghost", tooltip="关闭")
+    btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    btn.show()
+    qapp.processEvents()
+    try:
+        btn.focusInEvent(QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.MouseFocusReason))
+        assert btn._focus_visible is False
+
+        btn.setFocus(Qt.FocusReason.TabFocusReason)
+        qapp.processEvents()
+        assert btn._focus_visible is True
+        assert not btn.grab().isNull()
+
+        btn.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut, Qt.FocusReason.OtherFocusReason))
+        assert btn._focus_visible is False
+    finally:
+        btn.deleteLater()
+        qapp.processEvents()

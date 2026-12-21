@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import (
     Qt, Signal, QRectF, QPropertyAnimation, QEasingCurve, QTimer,
     Property, QParallelAnimationGroup, QVariantAnimation, QEvent,
+    QAbstractAnimation,
 )
 from PySide6.QtGui import (
     QPainter, QColor, QPaintEvent, QFont, QFontMetrics,
@@ -22,6 +23,7 @@ from theme import tm
 from components.styled_button import StyledButton
 
 from sopeek.core.managers.frame_scheduler import frame_scheduler
+from sopeek.utils.animation_settings import is_animation_enabled
 from components.file_card_core import (
     MEDIA_ICON_SCALE,
     format_card_tooltip,
@@ -342,6 +344,11 @@ class _CardOverlayWidget(QWidget):
         self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:
+        # 横向卡片采用与收藏夹弹窗一致的透明行内操作栏：
+        # 卡片本体绘制统一的 tm.hover_veil，文字区右侧自动避让按钮宽度，
+        # 不再额外叠加不透明 tm.surface 遮罩，避免在浅色/Mica/预览态上发灰。
+        if not self._vertical:
+            return
         if self._overlay_opacity <= 0.0:
             return
         g = tm.surface
@@ -350,10 +357,7 @@ class _CardOverlayWidget(QWidget):
         w = max(1, self.width())
         h = max(1, self.height())
         edge = max(0.0, min(1.0, 1.0 - self._overlay_slide))
-        if self._vertical:
-            gradient = QLinearGradient(0.0, edge * h, 0.0, float(h))
-        else:
-            gradient = QLinearGradient(edge * w, 0.0, float(w), 0.0)
+        gradient = QLinearGradient(0.0, edge * h, 0.0, float(h))
         gradient.setColorAt(0.0, transparent)
         gradient.setColorAt(0.2, transparent)
         gradient.setColorAt(0.8, solid)
@@ -453,6 +457,7 @@ class StyledInfoCard(QWidget):
         self._hovered = False
         self._pressed = False
         self._overlay_opacity = 0.0
+        self._overlay_target = 0.0
         # 0=遮罩完全在卡片进入侧外（横向右缘 / 纵向下缘），
         # 1=完全就位（横向从右侧、纵向从底部滑入）
         self._overlay_slide = 0.0
@@ -487,14 +492,14 @@ class StyledInfoCard(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._keyboard_focused = False
 
-        # Hover animation (media scale + overlay fade)
+        # Hover animation (overlay fade — 对齐收藏夹弹窗与文件选择器 120ms OutCubic)
         self._hover_anim = QPropertyAnimation(self, b"overlay_opacity")
-        self._hover_anim.setDuration(400)
+        self._hover_anim.setDuration(120)
         self._hover_anim.setEasingCurve(QEasingCurve.OutCubic)
 
-        # Overlay slide animation — 遮罩整体从右侧平移进入/滑出
+        # Overlay slide animation — 遮罩进度同步
         self._slide_anim = QPropertyAnimation(self, b"overlay_slide")
-        self._slide_anim.setDuration(400)
+        self._slide_anim.setDuration(120)
         self._slide_anim.setEasingCurve(QEasingCurve.OutCubic)
 
         # Card press scale animation
@@ -983,7 +988,8 @@ class StyledInfoCard(QWidget):
             return
 
         colors = self._style_colors
-        self._hover_anim.stop()
+        # 进入框选选中态时收起悬浮操作层（避免多选时误触编辑/移除按钮）
+        self._animate_overlay(0.0)
 
         # 创建并行动画组
         if not hasattr(self, "_select_anim_group"):
@@ -1046,7 +1052,7 @@ class StyledInfoCard(QWidget):
             self._init_style_colors()
             return
 
-        self._hover_anim.stop()
+        # 预览态允许保留 hover 覆盖层与右侧操作按钮，此处不得打断 _hover_anim。
         if hasattr(self, "_select_anim_group"):
             self._select_anim_group.stop()
         if hasattr(self, "_deselect_anim_group"):
@@ -1130,6 +1136,7 @@ class StyledInfoCard(QWidget):
         variant: str = "secondary",
         size: str = "sm",
         callback=None,
+        tooltip: str = "",
     ):
         """Add an action button to the hover overlay.
 
@@ -1139,8 +1146,9 @@ class StyledInfoCard(QWidget):
             variant: 按钮变体（primary/secondary/ghost/danger/info），传给 StyledButton。
             size: 按钮尺寸（sm/default/lg），传给 StyledButton。
             callback: 点击回调。
+            tooltip: 悬停提示文案（同时作为无障碍名称兜底）。
         """
-        self._actions.append((text, icon, variant, size, callback))
+        self._actions.append((text, icon, variant, size, callback, str(tooltip or "")))
         self._rebuild_overlay()
 
     def clear_actions(self):
@@ -1182,6 +1190,9 @@ class StyledInfoCard(QWidget):
         self._file_path = path
 
     def set_overlay_enabled(self, enabled: bool):
+        enabled = bool(enabled)
+        if self._overlay_enabled == enabled:
+            return
         self._overlay_enabled = enabled
         self._rebuild_overlay()
         self.update()
@@ -1404,10 +1415,10 @@ class StyledInfoCard(QWidget):
         self._overlay_widget.setGeometry(self.rect())
 
         if self._layout_mode == "horizontal":
-            # Horizontal row — buttons right-aligned
+            # Horizontal row — 对齐收藏夹弹窗行内操作栏：右侧垂直居中、4px 紧凑间距、10px 右内边距
             layout = QHBoxLayout(self._overlay_widget)
-            layout.setContentsMargins(16, 0, 16, 0)
-            layout.setSpacing(8)
+            layout.setContentsMargins(12, 0, 10, 0)
+            layout.setSpacing(4)
             layout.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         else:
             # Vertical: 2x2 grid
@@ -1420,8 +1431,15 @@ class StyledInfoCard(QWidget):
             bottom_row = QHBoxLayout()
             bottom_row.setSpacing(8)
 
-            for i, (text, icon, variant, size, callback) in enumerate(self._actions):
+            for i, action in enumerate(self._actions):
+                text, icon, variant, size, callback = action[:5]
+                tooltip = action[5] if len(action) > 5 else ""
                 btn = StyledButton(text, variant=variant, size=size, icon=icon)
+                if tooltip:
+                    btn.setToolTip(tooltip)
+                    btn.setAccessibleName(tooltip)
+                elif text:
+                    btn.setAccessibleName(text)
                 if callback:
                     # QPushButton.clicked 携带 bool 参数，连接到一个丢弃多余参数的 lambda，
                     # 避免 bool 被透传给仅接受 file_path 字符串的回调函数。
@@ -1436,12 +1454,19 @@ class StyledInfoCard(QWidget):
             if self._actions and len(self._actions) > 2:
                 layout.addLayout(bottom_row)
             layout.addStretch()
-            # Initially hidden; hover animates overlay_opacity 0 → 1.
             self._overlay_widget.setVisible(False)
+            self._update_overlay_visibility()
             return
 
-        for text, icon, variant, size, callback in self._actions:
+        for action in self._actions:
+            text, icon, variant, size, callback = action[:5]
+            tooltip = action[5] if len(action) > 5 else ""
             btn = StyledButton(text, variant=variant, size=size, icon=icon)
+            if tooltip:
+                btn.setToolTip(tooltip)
+                btn.setAccessibleName(tooltip)
+            elif text:
+                btn.setAccessibleName(text)
             if callback:
                 # QPushButton.clicked 携带 bool 参数，连接到一个丢弃多余参数的 lambda，
                 # 避免 bool 被透传给仅接受 file_path 字符串的回调函数。
@@ -1449,16 +1474,46 @@ class StyledInfoCard(QWidget):
             self._overlay_buttons.append(btn)
             layout.addWidget(btn)
 
-        # Initially hidden; hover animates overlay_opacity 0 → 1.
+        # Initially hidden; hover / overlay_opacity controls visibility.
         self._overlay_widget.setVisible(False)
+        self._update_overlay_visibility()
+
+    def _should_show_overlay_widget(self) -> bool:
+        """判断右侧操作按钮层当前是否应可见。
+
+        - 离开动画（向 0 淡出）期间立即隐藏按钮，避免快速扫过列表时多张卡片同时残留按钮；
+        - 鼠标悬停在卡片上（非禁用、非框选选中）或外部直接把 ``overlay_opacity`` 设为 > 0.01 时显示。
+        """
+        if not self._overlay_widget or self._disabled or self._is_selected:
+            return False
+        if (
+            self._hover_anim.state() == QAbstractAnimation.Running
+            and self._overlay_target <= 0.01
+        ):
+            return False
+        return self._hovered or self._overlay_opacity > 0.01
+
+    def _horizontal_action_reserve(self) -> int:
+        """计算横向卡片展开右侧操作栏时文字区需要避让的右侧宽度（px）。"""
+        if not self._overlay_buttons:
+            return 0
+        spacing = 4
+        right_margin = 10
+        text_gap = 8
+        buttons_w = sum(
+            max(btn.width(), btn.sizeHint().width()) for btn in self._overlay_buttons
+        )
+        gaps_w = spacing * max(0, len(self._overlay_buttons) - 1)
+        return right_margin + buttons_w + gaps_w + text_gap
 
     def _update_overlay_visibility(self):
-        """Sync the overlay widget's painted fade + visibility with _overlay_opacity."""
+        """Sync the overlay widget's painted fade + visibility with hover/opacity state."""
         if not self._overlay_widget:
             return
-        visible = self._overlay_opacity > 0.01 and not self._disabled
+        visible = self._should_show_overlay_widget()
         self._overlay_widget.setVisible(visible)
         if visible:
+            self._overlay_widget.raise_()
             self._overlay_widget.set_fade(self._overlay_opacity, self._overlay_slide)
 
     def _update_overlay_geometry(self):
@@ -1569,22 +1624,28 @@ class StyledInfoCard(QWidget):
     # ── Animations ────────────────────────────────────────────
 
     def _animate_overlay(self, target: float):
-        """同时驱动遮罩淡入淡出与滑入/滑出（opacity + slide 同步）。
-
-        滑入方向随卡片形态：横向从右侧、纵向从底部。
-        """
+        """驱动 hover 覆盖层平滑过渡（120ms OutCubic，与收藏夹弹窗/文件选择器一致）。"""
+        self._overlay_target = float(target)
         self._hover_anim.stop()
         self._slide_anim.stop()
-        d = abs(target - self._overlay_opacity)
-        duration = max(50, int(400 * d))
+        if not is_animation_enabled("card_hover", default=True):
+            self._overlay_opacity = self._overlay_target
+            self._overlay_slide = self._overlay_target
+            self._update_overlay_visibility()
+            self._sync_overlay_fade()
+            self.update()
+            return
+        d = abs(self._overlay_target - self._overlay_opacity)
+        duration = max(30, int(120 * d))
         self._hover_anim.setDuration(duration)
         self._hover_anim.setStartValue(self._overlay_opacity)
-        self._hover_anim.setEndValue(target)
+        self._hover_anim.setEndValue(self._overlay_target)
         self._hover_anim.start()
         self._slide_anim.setDuration(duration)
         self._slide_anim.setStartValue(self._overlay_slide)
-        self._slide_anim.setEndValue(target)
+        self._slide_anim.setEndValue(self._overlay_target)
         self._slide_anim.start()
+        self._update_overlay_visibility()
 
     def _animate_card_scale(self, target: float, duration: int = 120, easing=QEasingCurve.OutCubic):
         self._card_scale_anim.stop()
@@ -1715,52 +1776,21 @@ class StyledInfoCard(QWidget):
 
             painter.setPen(Qt.NoPen)
 
-            # hover 反馈（所有状态统一）：infocard 背景 G 色（surface）渐变遮罩 + 淡入淡出。
-            # 渐变方向随卡片形态：横向卡从左透明到右实色、从右侧滑入；纵向卡从
-            # 上透明到下实色、从底部滑入（New 布局网格瓦片为纵向形态）。
-            # 渐变映射（相对卡片尺寸）：0–0.2 全透明，0.2–0.8 渐变到 G 色，0.8–1.0 保持 G 色。
-            # 绘制条件含动画进行中：鼠标移出（_hovered=False）时动画仍反向滑出/淡出，不会直接消失
-            if (self._hovered or self._overlay_slide > 0.01 or self._overlay_opacity > 0.01) and not self._disabled:
-                is_vertical = self._layout_mode == "vertical"
-                painter.save()
-                # 遮罩受整卡圆角裁切：clip 用整卡 (0,0,w,h) 圆角，
-                # 滑入过程中进入侧边缘轮廓与卡片圆角完全重合，不会遮盖卡片圆角
-                # （按 (w,h,radius) 缓存的路径，尺寸变化即生成新键）
-                painter.setClipPath(_get_hover_clip_path(w, h, radius))
-                if self._overlay_opacity >= 1.0:
-                    # 静止（淡入完成）态：透明度恒为 base alpha，渐变按
-                    # (w, h, 方向, alpha, 主题代次) 缓存；动画期间仍逐帧构造
-                    hover_grad = _get_hover_gradient(
-                        w, h, is_vertical, int(colors["hover_overlay"].alpha())
-                    )
-                    painter.setBrush(QBrush(hover_grad))
-                else:
-                    # 透明度随动画进度缩放（拷贝共享缓存色，不修改缓存对象）
-                    overlay_color = QColor(colors["hover_overlay"])
-                    overlay_color.setAlpha(
-                        int(colors["hover_overlay"].alpha() * self._overlay_opacity)
-                    )
-                    if is_vertical:
-                        # 纵向卡：顶部透明 → 底部实色，遮罩从底部向上滑入
-                        hover_grad = QLinearGradient(0, 0, 0, h)
-                    else:
-                        # 横向卡：左侧透明 → 右侧实色，遮罩从右侧向左滑入
-                        hover_grad = QLinearGradient(0, 0, w, 0)
-                    hover_grad.setColorAt(0.0, tm.transparent)
-                    hover_grad.setColorAt(0.2, tm.transparent)
-                    hover_grad.setColorAt(0.8, overlay_color)
-                    hover_grad.setColorAt(1.0, overlay_color)
-                    painter.setBrush(QBrush(hover_grad))
-                # 面板尺寸与卡片同轮廓（整卡 (0,0,w,h)），随 slide 平移；
-                # 无论滑入滑出，进入侧轮廓始终由整卡圆角 clip 决定，与卡片圆角完全重合
-                if is_vertical:
-                    y_shift = h * (1.0 - self._overlay_slide)
-                    panel_rect = QRectF(0, y_shift, w, h)
-                else:
-                    x_shift = w * (1.0 - self._overlay_slide)
-                    panel_rect = QRectF(x_shift, 0, w, h)
-                painter.drawRoundedRect(panel_rect, radius, radius)
-                painter.restore()
+            # hover 反馈（与收藏夹弹窗 FavoritesListWidget / 文件选择器 FileCardDelegate 一致）：
+            # 整卡平滑叠加 tm.hover_veil 圆角覆盖层；框选选中态保留独立虚线/填充，不叠加。
+            if (
+                (self._hovered or self._overlay_opacity > 0.003)
+                and not self._disabled
+                and not self._is_selected
+            ):
+                hover_progress = max(0.0, min(1.0, float(self._overlay_opacity)))
+                hover_alpha = int(round(colors["hover_overlay"].alpha() * hover_progress))
+                if hover_alpha > 0:
+                    hover_color = QColor(colors["hover_overlay"])
+                    hover_color.setAlpha(hover_alpha)
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(hover_color)
+                    painter.drawRoundedRect(draw_rect, radius, radius)
 
             # ── Media Area ──
             media_size = config["media_size"]
@@ -1824,7 +1854,13 @@ class StyledInfoCard(QWidget):
                 # 文字块整体垂直居中，与文件选择器 list 模式卡片排列一致
                 text_block_h = self._calc_text_height(config)
                 text_y = (h - text_block_h) / 2.0 + self._y_offset
-                text_w = w - text_x - padding
+                # 右侧操作按钮层可见时自动收缩文字宽度避让按钮（对齐收藏夹弹窗排版）
+                right_reserve = (
+                    max(padding, self._horizontal_action_reserve())
+                    if self._should_show_overlay_widget()
+                    else padding
+                )
+                text_w = max(0.0, w - text_x - right_reserve)
                 text_h = text_block_h
             else:
                 text_x = padding + self._x_offset

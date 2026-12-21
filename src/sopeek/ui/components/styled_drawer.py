@@ -15,14 +15,13 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QScrollArea,
     QApplication,
 )
 from PySide6.QtCore import (
     Qt, Signal, Property, QPropertyAnimation, QEasingCurve, QPoint, QEvent,
 )
-from PySide6.QtGui import QFont, QCursor, QMouseEvent, QPainter, QPaintEvent, QColor
+from PySide6.QtGui import QFont, QMouseEvent, QPainter, QPaintEvent, QColor
 
 # ── 打开态抽屉登记表 ────────────────────────────────────────────
 #: 当前处于打开态的抽屉（按打开顺序，末尾为最顶层）。
@@ -64,6 +63,7 @@ def close_top_drawer() -> bool:
 
 from theme import tm
 from components.paint_utils import render_soft_shadow, shadow_padding
+from components.styled_icon_button import StyledIconButton
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
 
 SIZE_CONFIG: dict[str, dict[str, int]] = {
@@ -177,6 +177,8 @@ class StyledDrawer(QWidget):
         self._is_open = False
         self._animating = False
         self._bare = bare
+        #: 抽屉头部右上角关闭按钮（``bare=False`` 时创建，复用 StyledIconButton）
+        self._close_btn: Optional[StyledIconButton] = None
         #: 左右面板宽度上限的动态提供者（见 set_panel_width_limit）。
         self._panel_width_limit_provider: Optional[Callable[[], int]] = None
 
@@ -311,18 +313,33 @@ class StyledDrawer(QWidget):
 
         hdr_layout.addSpacing(12)
 
-        close_btn = QPushButton("✕")
-        close_btn.setFixedSize(32, 32)
-        close_btn.setCursor(QCursor(Qt.PointingHandCursor))
-        register_widget_qss(close_btn,(
-            f"QPushButton {{ background: transparent; border: none; border-radius: 6px;"
-            f" color: {tm.qss_color(tm.text_secondary)}; font-size: 18px; font-weight: 300; }}"
-            f"QPushButton:hover {{ background-color: {tm.qss_color(tm.alpha_of(tm.text if not tm.is_dark_theme() else tm.mid, 20))}; color: {tm.text.name()}; }}"
-        ))
-        close_btn.clicked.connect(self.close_drawer)
-        hdr_layout.addWidget(close_btn, alignment=Qt.AlignTop)
+        self._close_btn = self._make_close_button()
+        hdr_layout.addWidget(self._close_btn, alignment=Qt.AlignTop)
 
         parent_layout.addWidget(header)
+
+    def _make_close_button(self) -> StyledIconButton:
+        """创建抽屉头部右上角关闭按钮（使用 Style UI 的 ``StyledIconButton``）。
+
+        Returns:
+            StyledIconButton: 32×32 的 ghost 方形关闭图标按钮。
+        """
+        close_btn = StyledIconButton(
+            "close",
+            size="lg",
+            shape="square",
+            variant="ghost",
+            tooltip="关闭",
+        )
+        close_btn.setObjectName("DrawerCloseButton")
+        close_btn.setAccessibleName("关闭")
+        close_btn.clicked.connect(self.close_drawer)
+        return close_btn
+
+    @property
+    def close_button(self) -> Optional[StyledIconButton]:
+        """返回抽屉头部右上角关闭按钮（``bare=True`` 时为 ``None``）。"""
+        return self._close_btn
 
     # ── Body ──
 

@@ -336,3 +336,75 @@ def test_pill_hover_starts_eased_transition_animation(
     assert animation is not None
     assert animation.duration() == 130
     assert animation.easingCurve().type() == QEasingCurve.OutCubic
+
+
+def test_hash_controls_detach_opacity_effect_at_rest_and_render_during_overscroll(
+    panel: Tuple[FileInfoPanel, str], qapp: Any
+) -> None:
+    """展开完成后哈希控件不常驻 QGraphicsEffect，边界弹性动画期间仍正常渲染。"""
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QGraphicsOpacityEffect
+    from sopeek.ui.components.styled_scroll_area import _ContentOverscrollEffect
+
+    widget, _path = panel
+    widget._detail["status"] = "done"
+    widget._detail["rows"] = [(f"字段{i}", "一些测试内容") for i in range(15)]
+    widget.resize(480, 260)
+    qapp.processEvents()
+
+    # 展开完成后：按钮可见且不挂载 QGraphicsEffect
+    widget._toggle_fold()
+    qapp.processEvents()
+    btn = widget._canvas._hash_button
+    assert btn.isVisible()
+    assert btn.graphicsEffect() is None
+    assert widget._canvas._hash_progress.graphicsEffect() is None
+
+    # 折叠中间帧按需挂载，回到 1.0 或 0.0 立即卸载
+    widget._fold_progress = 0.5
+    widget._sync_canvas()
+    assert isinstance(btn.graphicsEffect(), QGraphicsOpacityEffect)
+    assert btn.graphicsEffect().opacity() == pytest.approx(0.5)
+
+    widget._fold_progress = 1.0
+    widget._sync_canvas()
+    assert btn.graphicsEffect() is None
+
+    # 滚到底部并模拟边界弹性动画（viewport 挂载 _ContentOverscrollEffect）
+    bar = widget._scroll_area.verticalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(bar.maximum())
+    qapp.processEvents()
+
+    vp = widget._scroll_area.viewport()
+    effect = _ContentOverscrollEffect(vp)
+    effect.set_offset(0.0, -10.0)
+    vp.setGraphicsEffect(effect)
+    qapp.processEvents()
+
+    # 弹性动画期间即使遇到折叠中间帧也不嵌套挂载子 effect
+    widget._fold_progress = 0.5
+    widget._sync_canvas()
+    assert btn.graphicsEffect() is None
+    widget._fold_progress = 1.0
+    widget._sync_canvas()
+    bar.setValue(bar.maximum())
+    qapp.processEvents()
+
+    img_shown = widget.grab().toImage().convertToFormat(QImage.Format_ARGB32)
+    btn.hide()
+    effect.set_offset(0.0, -11.0)
+    effect.set_offset(0.0, -10.0)
+    qapp.processEvents()
+    img_hidden = widget.grab().toImage().convertToFormat(QImage.Format_ARGB32)
+
+    vp.setGraphicsEffect(None)
+    btn.show()
+
+    diff = sum(
+        1
+        for y in range(img_shown.height())
+        for x in range(img_shown.width())
+        if img_shown.pixel(x, y) != img_hidden.pixel(x, y)
+    )
+    assert diff > 0

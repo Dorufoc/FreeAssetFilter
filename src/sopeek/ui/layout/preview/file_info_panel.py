@@ -407,7 +407,8 @@ class _InfoCanvas(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         # 哈希区的内嵌 Style 控件：空闲时只显示「计算哈希值」次选按钮，
-        # 点击后在同一位置换成进度条；两者都随折叠进度淡入淡出。
+        # 点击后在同一位置换成进度条；折叠过渡期间按需挂载透明度效果，
+        # 静态展开/隐藏态保持原生绘制，避免与滚动区弹性回弹效果嵌套冲突。
         self._hash_button = StyledButton(
             "计算哈希值",
             variant="secondary",
@@ -415,9 +416,6 @@ class _InfoCanvas(QWidget):
             parent=self,
         )
         self._hash_button.clicked.connect(self._on_hash_button_clicked)
-        self._hash_button_effect = QGraphicsOpacityEffect(self._hash_button)
-        self._hash_button_effect.setOpacity(0.0)
-        self._hash_button.setGraphicsEffect(self._hash_button_effect)
         self._hash_button.hide()
 
         self._hash_progress = StyledProgress(
@@ -430,9 +428,6 @@ class _InfoCanvas(QWidget):
         self._hash_progress.setAttribute(
             Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
         )
-        self._hash_progress_effect = QGraphicsOpacityEffect(self._hash_progress)
-        self._hash_progress_effect.setOpacity(0.0)
-        self._hash_progress.setGraphicsEffect(self._hash_progress_effect)
         self._hash_progress.hide()
 
     def _on_hash_button_clicked(self, checked: bool = False) -> None:
@@ -900,6 +895,39 @@ class _InfoCanvas(QWidget):
             content_bottom += self.PAD_BOTTOM
         return max(0, content_bottom)
 
+    def _has_viewport_graphics_effect(self) -> bool:
+        """滚动区视口当前是否挂载了 QGraphicsEffect（如边界弹性回弹）。"""
+        try:
+            viewport = self._panel._scroll_area.viewport()
+            return viewport is not None and viewport.graphicsEffect() is not None
+        except RuntimeError:
+            return False
+
+    def _apply_control_opacity(self, widget: QWidget, opacity: float) -> None:
+        """按需管理子控件透明度效果，避免常驻 QGraphicsEffect。
+
+        Qt 的 QGraphicsEffect 不支持父子嵌套：当滚动区视口在边界弹性动画
+        期间挂载 ``_ContentOverscrollEffect`` 时，仍挂着
+        ``QGraphicsOpacityEffect`` 的子控件会被 ``sourcePixmap()`` 跳过绘制
+        而整块消失；同时在 ``QScrollArea`` 滚动期间常驻效果也会引发局部重绘
+        异常。因此仅在折叠过渡中间帧（``0 < opacity < 1`` 且视口无效果）
+        临时挂载，完全可见或隐藏时立即卸载，恢复原生绘制。
+        """
+        clamped = max(0.0, min(1.0, float(opacity)))
+        need_effect = (
+            0.0 < clamped < 0.999
+            and not self._has_viewport_graphics_effect()
+        )
+        if not need_effect:
+            if widget.graphicsEffect() is not None:
+                widget.setGraphicsEffect(None)
+            return
+        effect = widget.graphicsEffect()
+        if not isinstance(effect, QGraphicsOpacityEffect):
+            effect = QGraphicsOpacityEffect(widget)
+            widget.setGraphicsEffect(effect)
+        effect.setOpacity(clamped)
+
     def _sync_hash_controls(self) -> None:
         """按当前条目同步哈希区 Style 控件的位置、显隐与折叠淡入透明度。"""
         panel = self._panel
@@ -914,17 +942,17 @@ class _InfoCanvas(QWidget):
             percent = max(0, min(100, int(panel._hash.get("percent", 0) or 0)))
             self._hash_progress.value = percent / 100.0
             self._hash_progress.set_label("正在计算哈希值", f"{percent}%")
-        for widget, effect, item in (
-            (self._hash_button, self._hash_button_effect, button_item),
-            (self._hash_progress, self._hash_progress_effect, progress_item),
+        for widget, item in (
+            (self._hash_button, button_item),
+            (self._hash_progress, progress_item),
         ):
             if item is None or panel._file_info is None:
-                effect.setOpacity(0.0)
+                self._apply_control_opacity(widget, 0.0)
                 widget.hide()
                 continue
             opacity = progress if item.reveal else 1.0
             widget.setGeometry(item.rect)
-            effect.setOpacity(opacity)
+            self._apply_control_opacity(widget, opacity)
             widget.setVisible(opacity > 0.0)
             if opacity > 0.0:
                 widget.raise_()
