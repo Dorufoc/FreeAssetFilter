@@ -39,7 +39,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from components._styled_fluid_cpu import render_static_frame
-from components._styled_fluid_math import hsv_shift, wrap_phase
+from components._styled_fluid_math import ease_in_out_cubic, hsv_shift, mix_rgb, wrap_phase
 from sopeek.core.managers.heartbeat_manager import HeartbeatManager
 from sopeek.ui.theme import tm
 
@@ -148,13 +148,16 @@ class StyledFluidBackground(QWidget):
     # evolving uniformly with no periodic sprint.
     _NOISE_ORBIT_RAD_PER_SEC = 2.0 * math.pi / 16.0
 
-    # Palette breathing rate in phase cycles per second (~8 s per
-    # inhale-exhale cycle) and drift amplitudes. These are tuned so the
-    # color wash visibly breathes within a few seconds of playback.
-    _PALETTE_BREATH_PER_SEC = 0.12
-    _PALETTE_DRIFT_HUE = 18.0
-    _PALETTE_DRIFT_SAT = 10.0
-    _PALETTE_DRIFT_VAL = 7.0
+    # Palette breathing rate in phase cycles per second (~12 s per
+    # inhale-exhale cycle) and restrained drift amplitudes for calm,
+    # Apple Music-like silk color flow.
+    _PALETTE_BREATH_PER_SEC = 0.085
+    _PALETTE_DRIFT_HUE = 10.0
+    _PALETTE_DRIFT_SAT = 6.0
+    _PALETTE_DRIFT_VAL = 5.0
+
+    #: 切歌时背景调色板平滑交叉过渡时长（秒）。
+    _PALETTE_TRANSITION_DURATION_S = 0.80
 
     # Parameters for analogous palette generation from a single seed color.
     # Tuned for Apple Music-like backgrounds: high saturation, deep-to-mid
@@ -163,34 +166,35 @@ class StyledFluidBackground(QWidget):
     _SAT_MULS = (1.30, 1.38, 1.22, 1.15, 1.45)
     _VAL_MULS = (0.78, 0.92, 1.00, 0.66, 0.58)
 
-    # Normalised blob parameters for the GPU/CPU shared model. ``speed`` is
-    # in orbit cycles per second; ~8-15 s per lap so blobs drift with a
-    # clearly visible lava-lamp flow instead of an almost-static wash.
+    # Normalised blob parameters for the GPU/CPU shared model. Wide, slow
+    # non-repeating Lissajous orbits (~18-28 s per cycle) let the liquid
+    # color clouds sweep gently across the whole canvas instead of staying
+    # pinned in the four corners.
     _FLUID_BLOBS: ClassVar[list[dict[str, Any]]] = [
-        {"base": QPointF(0.16, 0.20), "orbit": QPointF(0.14, 0.10),
-         "radius": 0.46, "scale_x": 1.34, "scale_y": 1.06,
-         "phase": 0.0, "speed": 0.105, "opacity": 0.72, "color_index": 0},
-        {"base": QPointF(0.84, 0.24), "orbit": QPointF(0.13, 0.11),
-         "radius": 0.40, "scale_x": 1.20, "scale_y": 1.34,
-         "phase": 1.1, "speed": 0.090, "opacity": 0.62, "color_index": 1},
-        {"base": QPointF(0.30, 0.80), "orbit": QPointF(0.11, 0.12),
-         "radius": 0.42, "scale_x": 1.28, "scale_y": 1.20,
-         "phase": 2.2, "speed": 0.075, "opacity": 0.56, "color_index": 2},
-        {"base": QPointF(0.78, 0.72), "orbit": QPointF(0.14, 0.10),
-         "radius": 0.36, "scale_x": 1.42, "scale_y": 1.10,
-         "phase": 3.0, "speed": 0.100, "opacity": 0.54, "color_index": 3},
-        {"base": QPointF(0.50, 0.46), "orbit": QPointF(0.10, 0.10),
-         "radius": 0.38, "scale_x": 1.10, "scale_y": 1.52,
-         "phase": 4.1, "speed": 0.065, "opacity": 0.44, "color_index": 4},
-        {"base": QPointF(0.60, 0.16), "orbit": QPointF(0.09, 0.08),
-         "radius": 0.28, "scale_x": 1.30, "scale_y": 0.88,
-         "phase": 0.8, "speed": 0.115, "opacity": 0.42, "color_index": 2},
-        {"base": QPointF(0.20, 0.58), "orbit": QPointF(0.10, 0.06),
-         "radius": 0.26, "scale_x": 0.96, "scale_y": 1.24,
-         "phase": 2.8, "speed": 0.110, "opacity": 0.38, "color_index": 1},
-        {"base": QPointF(0.84, 0.52), "orbit": QPointF(0.07, 0.09),
-         "radius": 0.22, "scale_x": 1.12, "scale_y": 1.12,
-         "phase": 5.0, "speed": 0.125, "opacity": 0.34, "color_index": 0},
+        {"base": QPointF(0.34, 0.34), "orbit": QPointF(0.28, 0.24),
+         "radius": 0.50, "scale_x": 1.34, "scale_y": 1.06,
+         "phase": 0.2, "phase_y": 1.3, "freq_y": 0.77, "speed": 0.052, "opacity": 0.72, "color_index": 0},
+        {"base": QPointF(0.68, 0.32), "orbit": QPointF(0.26, 0.26),
+         "radius": 0.46, "scale_x": 1.20, "scale_y": 1.34,
+         "phase": 1.7, "phase_y": 0.4, "freq_y": 1.23, "speed": 0.044, "opacity": 0.62, "color_index": 1},
+        {"base": QPointF(0.36, 0.68), "orbit": QPointF(0.30, 0.24),
+         "radius": 0.46, "scale_x": 1.28, "scale_y": 1.20,
+         "phase": 3.1, "phase_y": 2.4, "freq_y": 0.83, "speed": 0.039, "opacity": 0.56, "color_index": 2},
+        {"base": QPointF(0.66, 0.68), "orbit": QPointF(0.26, 0.22),
+         "radius": 0.44, "scale_x": 1.42, "scale_y": 1.10,
+         "phase": 4.6, "phase_y": 3.8, "freq_y": 1.17, "speed": 0.048, "opacity": 0.54, "color_index": 3},
+        {"base": QPointF(0.50, 0.46), "orbit": QPointF(0.18, 0.16),
+         "radius": 0.40, "scale_x": 1.10, "scale_y": 1.52,
+         "phase": 4.1, "phase_y": 1.2, "freq_y": 0.89, "speed": 0.036, "opacity": 0.44, "color_index": 4},
+        {"base": QPointF(0.60, 0.16), "orbit": QPointF(0.14, 0.12),
+         "radius": 0.30, "scale_x": 1.30, "scale_y": 0.88,
+         "phase": 0.8, "phase_y": 2.1, "freq_y": 1.11, "speed": 0.056, "opacity": 0.42, "color_index": 2},
+        {"base": QPointF(0.20, 0.58), "orbit": QPointF(0.14, 0.10),
+         "radius": 0.28, "scale_x": 0.96, "scale_y": 1.24,
+         "phase": 2.8, "phase_y": 0.6, "freq_y": 0.91, "speed": 0.050, "opacity": 0.38, "color_index": 1},
+        {"base": QPointF(0.84, 0.52), "orbit": QPointF(0.12, 0.14),
+         "radius": 0.24, "scale_x": 1.12, "scale_y": 1.12,
+         "phase": 5.0, "phase_y": 4.0, "freq_y": 1.09, "speed": 0.058, "opacity": 0.34, "color_index": 0},
     ]
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -203,6 +207,10 @@ class StyledFluidBackground(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_NoSystemBackground, True)
         self._palette: list[QColor] = []
+        # 切歌平滑调色板过渡状态（从旧配色插值到新配色，避免背景墙硬跳）
+        self._transition_from: list[QColor] | None = None
+        self._transition_elapsed: float = 0.0
+        self._transition_duration: float = self._PALETTE_TRANSITION_DURATION_S
         self._mode = "accent"
         self._loaded = False
         self._suspended = False
@@ -234,7 +242,12 @@ class StyledFluidBackground(QWidget):
         """
         return [QColor(c) for c in self._palette]
 
-    def set_custom_colors(self, colors: list[QColor]) -> None:
+    def set_custom_colors(
+        self,
+        colors: list[QColor],
+        *,
+        animate: bool = True,
+    ) -> None:
         """Set a custom palette from 1-5 QColor values.
 
         The input colors are mapped to an internal palette of exactly 5
@@ -251,34 +264,96 @@ class StyledFluidBackground(QWidget):
 
         Args:
             colors: A list of 1-5 QColor objects.
+            animate: When True and the GPU renderer is already active and
+                visible, smoothly crossfade from the currently displayed
+                palette to the new palette instead of hard-cutting.
         """
         if not self._is_valid_color_list(colors):
-            self.use_accent_theme()
+            self.use_accent_theme(animate=animate)
             return
 
-        self._palette = self._build_palette(colors)
-        self._mode = "custom"
-        self._rebuild_if_cpu()
-        self.update()
+        new_palette = self._build_palette(colors)
+        self._apply_palette_update(new_palette, mode="custom", animate=animate)
 
-    def use_accent_theme(self) -> None:
+    def use_accent_theme(self, *, animate: bool = True) -> None:
         """Derive the 5-color palette from ``tm.accent``.
 
         The class-level colors_updated slot is kept so that it can be
         disconnected reliably in :meth:`unload`. Theme signal connections
         themselves are established in :meth:`load` using
         ``Qt.UniqueConnection``.
+
+        Args:
+            animate: Whether to crossfade when the GPU renderer is live.
         """
-        self._palette = self._build_from_seed(tm.accent)
-        self._mode = "accent"
+        new_palette = self._build_from_seed(tm.accent)
         slot = self._on_colors_updated
         try:
             tm.colors_updated.connect(slot, type=Qt.UniqueConnection)
         except RuntimeError:
             pass
         self._colors_updated_slot = slot
-        self._rebuild_if_cpu()
+        self._apply_palette_update(new_palette, mode="accent", animate=animate)
+
+    def _apply_palette_update(
+        self,
+        new_palette: list[QColor],
+        *,
+        mode: str,
+        animate: bool,
+    ) -> None:
+        """应用新调色板：GPU 活跃时启动平滑过渡，否则即时生效。"""
+        can_animate = (
+            animate
+            and self._loaded
+            and not self._suspended
+            and self._renderer == "gpu"
+            and self._gpu_widget is not None
+            and len(self._palette) == self._PALETTE_SIZE
+            and self.isVisible()
+        )
+        if can_animate:
+            current_display = self._display_palette()
+            same = all(
+                a.rgba() == b.rgba() for a, b in zip(current_display, new_palette)
+            )
+            if not same:
+                self._transition_from = [QColor(c) for c in current_display]
+                self._transition_elapsed = 0.0
+                self._transition_duration = self._PALETTE_TRANSITION_DURATION_S
+            else:
+                self._transition_from = None
+                self._transition_elapsed = 0.0
+        else:
+            self._transition_from = None
+            self._transition_elapsed = 0.0
+
+        self._palette = new_palette
+        self._mode = mode
+        if self._renderer == "gpu" and self._loaded and not self._suspended:
+            self._sync_gpu_widget()
+        else:
+            self._rebuild_if_cpu()
         self.update()
+
+    def _display_palette(self) -> list[QColor]:
+        """返回当前帧应当显示的有效调色板（过渡期间为平滑插值色）。"""
+        if (
+            self._transition_from is None
+            or len(self._transition_from) != len(self._palette)
+            or self._transition_duration <= 0.0
+        ):
+            return self._palette
+        t = self._transition_elapsed / self._transition_duration
+        if t >= 1.0:
+            self._transition_from = None
+            self._transition_elapsed = 0.0
+            return self._palette
+        eased = ease_in_out_cubic(t)
+        return [
+            mix_rgb(src, dst, eased)
+            for src, dst in zip(self._transition_from, self._palette)
+        ]
 
     def renderer(self) -> str | None:
         """Return the active renderer name.
@@ -328,6 +403,8 @@ class StyledFluidBackground(QWidget):
         if not self._loaded:
             return
         self._suspended = True
+        self._transition_from = None
+        self._transition_elapsed = 0.0
         self._stop_animation()
         self._release_gpu_widget()
         self._static_pixmap = None
@@ -391,6 +468,8 @@ class StyledFluidBackground(QWidget):
         ``deleteLater()``.
         """
         self._loaded = False
+        self._transition_from = None
+        self._transition_elapsed = 0.0
         self._stop_animation()
         self._release_gpu_widget()
         self._static_pixmap = None
@@ -816,6 +895,11 @@ class StyledFluidBackground(QWidget):
             self._time_state = self._create_time_state()
         else:
             self._time_state = self._advance_time_state(self._time_state, delta)
+        if self._transition_from is not None:
+            self._transition_elapsed += max(0.0, min(0.25, float(delta)))
+            if self._transition_elapsed >= self._transition_duration:
+                self._transition_from = None
+                self._transition_elapsed = 0.0
         self._sync_gpu_widget()
         self._gpu_widget.update()
 
@@ -825,12 +909,14 @@ class StyledFluidBackground(QWidget):
             return
 
         state = self._time_state
+        # 切歌过渡期间使用当前插值色，平滑融入新曲目色彩
+        active_palette = self._display_palette()
         # Sinusoidal drift: hue/sat/value breathe smoothly and return to the
         # base palette each cycle, avoiding the visible color snap a linear
         # wrapped phase would produce.
         drift = math.sin(state.palette_phase * 2.0 * math.pi)
         drifted_palette = []
-        for color in self._palette:
+        for color in active_palette:
             # 低饱和/无彩色按原饱和度比例衰减色相与饱和度漂移，避免纯黑白灰
             # 封面在呼吸周期内因 h=-1 被钳成 0° 而周期性泛红。
             sat_scale = min(1.0, max(0, color.hsvSaturation()) / 24.0)
@@ -848,13 +934,16 @@ class StyledFluidBackground(QWidget):
         blob_colors: list[int] = []
 
         for i, blob in enumerate(self._FLUID_BLOBS[:4]):
-            # Constant angular velocity. Easing here made every (initially
-            # phase-synchronized) blob sweep its whole orbit in a short
-            # mid-cycle burst, so the first cycle end twitched the entire
-            # scene at once before the phases drifted apart.
-            angle = blob["phase"] + state.blob_phases[i] * 2.0 * math.pi
-            cx = blob["base"].x() + math.sin(angle) * blob["orbit"].x()
-            cy = blob["base"].y() + math.cos(angle) * blob["orbit"].y()
+            # Wide non-repeating Lissajous drift: constant angular velocity
+            # with irrational-like X/Y frequency ratio keeps color clouds
+            # gliding organically across the entire viewport.
+            angle_x = blob["phase"] + state.blob_phases[i] * 2.0 * math.pi
+            angle_y = (
+                blob.get("phase_y", blob["phase"])
+                + state.blob_phases[i] * 2.0 * math.pi * blob.get("freq_y", 1.0)
+            )
+            cx = blob["base"].x() + math.sin(angle_x) * blob["orbit"].x()
+            cy = blob["base"].y() + math.cos(angle_y) * blob["orbit"].y()
             blob_centers.append((cx, cy))
             blob_radii.append(float(blob["radius"]))
             blob_colors.append(int(blob["color_index"]) % self._PALETTE_SIZE)

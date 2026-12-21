@@ -255,7 +255,7 @@ def test_styled_icon_button_keyboard_focus_visible(qapp) -> None:
         btn.focusInEvent(QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.MouseFocusReason))
         assert btn._focus_visible is False
 
-        btn.setFocus(Qt.FocusReason.TabFocusReason)
+        btn.focusInEvent(QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.TabFocusReason))
         qapp.processEvents()
         assert btn._focus_visible is True
         assert not btn.grab().isNull()

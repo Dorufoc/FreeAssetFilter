@@ -49,7 +49,10 @@ from layout.preview.fullscreen_host import PreviewFullscreenHost
 from sopeek.core.managers.mpv_manager import MPVManager, MPVState
 from sopeek.core.native.bridges.mpv_player_core import MpvEndFileReason
 from sopeek.core.managers.heartbeat_manager import HeartbeatManager
-from sopeek.core.preview.cover_palette_extractor import extract_cover_palette
+from sopeek.core.preview.cover_palette_extractor import (
+    extract_cover_palette,
+    extract_palette_from_qimage,
+)
 from sopeek.services.media_metadata_service import MediaMetadataService
 from sopeek.utils.app_logger import info, debug, warning, error
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
@@ -99,21 +102,30 @@ class _AudioMetadataSignals(QObject):
 
 
 class _AudioMetadataTask(QRunnable):
-    """音频元数据 + 封面调色板后台池任务（todo-30，沿 file_info_panel worker 模式）。
+    """音频元数据 + 封面解码/调色板后台池任务（todo-30，沿 file_info_panel worker 模式）。
 
     ``run()`` 在 ``thread_pools.pool("interactive")`` 的池线程执行：单次
     ``MediaMetadataService.extract_audio_metadata`` 读取标签/封面/编码参数，
-    并在 worker 内完成封面 OKLab 感知聚类与角色化调色板提取（委托给
-    ``_extract_palette_from_cover``）。结果经 ``done`` 信号回主线程，由布局
-    令牌守卫决定是否采纳——快速切换音频时陈旧结果直接丢弃，UI 线程绝不执行
-    mutagen 解析 / 调色板计算。
+    并在 worker 内一次性解码封面 ``QImage``（同时完成 OKLab 调色板提取与
+    768px 展示尺寸限幅），主线程只需轻量 ``QPixmap.fromImage``，彻底避免
+    高分辨率内嵌封面在切歌瞬间阻塞 UI 线程导致掉帧。
     """
 
-    def __init__(self, file_path: str, token: int) -> None:
+    #: 后台预缩放封面的最长边像素上限（覆盖 200% DPI 下的大封面而不卡主线程）。
+    _MAX_COVER_EDGE_PX: int = 768
+
+    def __init__(
+        self,
+        file_path: str,
+        token: int,
+        *,
+        animate: bool = False,
+    ) -> None:
         super().__init__()
         self.setAutoDelete(True)
         self._file_path = file_path
         self._token = token
+        self._animate = bool(animate)
         self._signals = _AudioMetadataSignals()
 
     @property
@@ -144,18 +156,36 @@ class _AudioMetadataTask(QRunnable):
             meta = {}
 
         cover_data: Optional[bytes] = meta.get("cover_data")
+        cover_image: Optional[QImage] = None
         palette: list = []
         if cover_data:
-            # 调色板算法逐字保留，仅移 worker 线程执行（结果经 Signal(object)
-            # 跨线程回传，QPixmap 构造仍留主线程）。
-            palette = VideoPlayerLayout._extract_palette_from_cover(cover_data)
+            decoded = QImage.fromData(cover_data)
+            if not decoded.isNull():
+                # 单次解码同时完成调色板提取与展示封面限幅，零重复解码、零主线程卡顿
+                palette = extract_palette_from_qimage(decoded)
+                max_edge = self._MAX_COVER_EDGE_PX
+                if decoded.width() > max_edge or decoded.height() > max_edge:
+                    cover_image = decoded.scaled(
+                        max_edge,
+                        max_edge,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                else:
+                    cover_image = decoded
+
+        raw_title = str(meta.get("title", "") or "").strip()
+        if not raw_title and self._file_path:
+            raw_title = Path(self._file_path).stem
 
         result: Dict[str, Any] = {
-            "title": meta.get("title", ""),
+            "title": raw_title,
             "artist": meta.get("artist", ""),
             "album": meta.get("album", ""),
             "cover_data": cover_data,
+            "cover_image": cover_image,
             "palette": palette,
+            "animate": self._animate,
         }
         self._signals.done.emit(self._token, result)
 
@@ -499,8 +529,11 @@ class VideoPlayerLayout(QWidget):
         self._stack.setCurrentIndex(1)
 
     def _restore_media_surface(self) -> None:
-        """根据当前媒体模式恢复视频/音频渲染页（媒体未就绪时保持覆盖页）。"""
+        """根据当前媒体模式恢复视频/音频渲染页（媒体未就绪且非音频热切换时保持覆盖页）。"""
         if not self._media_ready:
+            if self._audio_hot_switching and self._current_media_is_audio:
+                self._stack.setCurrentIndex(self._audio_surface_index)
+                return
             self._stack.setCurrentIndex(1)
             return
         if self._current_media_is_audio:
@@ -518,7 +551,8 @@ class VideoPlayerLayout(QWidget):
         """异步加载并播放视频/音频文件。
 
         文件加载/起播的阻塞 MPVManager 调用在后台池任务执行；本方法立即返回
-        ``True``（请求已受理）。加载失败经覆盖页错误文本异步呈现。
+        ``True``（请求已受理）。当已在音频播放表面上切换到新音频（热切换）
+        时，停留在音频表面并平滑过渡封面、歌曲信息与背景墙，不闪过加载动画。
 
         Args:
             file_path: 文件路径
@@ -531,8 +565,20 @@ class VideoPlayerLayout(QWidget):
             warning(f"文件不存在: {file_path}")
             return False
 
-        # 切换文件：令牌递增使在途轨道/加载结果失效
+        # 记录切歌前的状态以判定是否属于“音频热切换”（不闪回加载动画）
         previous_file = self._current_file
+        was_audio = self._current_media_is_audio
+        was_ready = self._media_ready
+        was_hot_switching = self._audio_hot_switching
+        is_audio_hot_switch = (
+            bool(is_audio)
+            and bool(previous_file)
+            and bool(was_audio)
+            and self._stack.currentIndex() == self._audio_surface_index
+            and bool(was_ready or was_hot_switching)
+        )
+
+        # 切换文件：令牌递增使在途轨道/加载结果失效
         self._tracks_token += 1
         self._media_load_token += 1
         token = self._media_load_token
@@ -541,37 +587,41 @@ class VideoPlayerLayout(QWidget):
             self._media_load_task = None
         self._media_ready = False
         self._is_buffering = False
+        self._audio_hot_switching = is_audio_hot_switch
         self._duration = 0.0
         self._current_position = 0.0
         self._pending_seek_value = None
         self._last_seek_sent_pos = None
         self._seek_debounce_timer.stop()
-        # 切换/预热期间立即重置并停表，禁止进度条在加载动画结束前抢跑
+        # 切换/预热期间立即重置并停表，禁止进度条在加载完成前抢跑
         self._player_bar.reset_playback()
         self._current_file = file_path
         self._current_media_is_audio = bool(is_audio)
         # P7.3：切文件立即释放上一段的视频帧组（帧组只在当前预览期间有意义）。
         if previous_file and previous_file != file_path:
             self._release_frame_caches(keep_path=file_path)
-            # 清掉上一首的封面与主色，避免新音频元数据到达前闪出旧封面
-            if self._cover_background is not None:
+            # 非热切换场景才立即清空旧封面；音频热切换保留旧画面直到新元数据平滑过渡
+            if not is_audio_hot_switch and self._cover_background is not None:
                 self._cover_background.clear()
 
         # 切换文件时使仍在途的音频元数据任务失效
         self._audio_meta_token += 1
 
         if self._mpv_manager is None:
+            self._audio_hot_switching = False
             self._show_error("无法初始化播放器")
             return False
 
         if not self._ensure_core_ready():
+            self._audio_hot_switching = False
             self._show_error("无法初始化播放器")
             return False
 
         if is_audio:
-            self._show_loading("正在加载音频…")
+            if not is_audio_hot_switch:
+                self._show_loading("正在加载音频…")
             # 音频元数据/封面异步采集与媒体加载并行，UI 立即返回
-            self._update_audio_metadata(file_path)
+            self._update_audio_metadata(file_path, animate=is_audio_hot_switch)
             # 频谱预生成：首次播放生成并落盘，后续播放直接读缓存
             self._prepare_spectrum(file_path)
         else:
@@ -614,6 +664,7 @@ class VideoPlayerLayout(QWidget):
         self._media_load_task = None
         if not ok:
             self._media_ready = False
+            self._audio_hot_switching = False
             self._show_error(message or "无法加载文件")
 
     @property
@@ -768,19 +819,20 @@ class VideoPlayerLayout(QWidget):
         info("MPV 核心重新初始化成功")
         return True
 
-    def _update_audio_metadata(self, file_path: str) -> None:
+    def _update_audio_metadata(self, file_path: str, *, animate: bool = False) -> None:
         """异步读取音频标签/封面并刷新流体背景与音乐信息面板。
 
-        元数据解析（单次 mutagen 打开）与封面调色板提取移至 QRunnable
-        后台任务，携带自增 token 防止快速切换音频时陈旧结果回写覆盖新文件。
-        调用立即返回，不阻塞 UI 线程（todo-30）。
+        元数据解析（单次 mutagen 打开）、封面预解码与 OKLab 调色板提取均在
+        QRunnable 后台任务执行，携带自增 token 防止快速切换音频时陈旧结果
+        回写覆盖新文件。调用立即返回，不阻塞 UI 线程（todo-30）。
 
         Args:
             file_path: 音频文件路径。
+            animate: 是否在结果到达时启用热切歌平滑过渡动画。
         """
         self._audio_meta_token += 1
         token = self._audio_meta_token
-        task = _AudioMetadataTask(file_path, token)
+        task = _AudioMetadataTask(file_path, token, animate=animate)
         task.done.connect(lambda t, result: self._on_audio_metadata_done(t, result))
         # 完成后从在途列表移除（信号参数按 signal 签名 (int, object)）
         task.done.connect(lambda _t, _r, tk=task: self._untrack_audio_meta_task(tk))
@@ -798,12 +850,13 @@ class VideoPlayerLayout(QWidget):
     def _on_audio_metadata_done(self, token: int, result: Dict[str, Any]) -> None:
         """后台音频元数据结果回写（主线程）。
 
-        令牌守卫：token 与当前自增值不一致时直接丢弃陈旧结果。QPixmap
-        仅在 GUI 线程构造（worker 只产出像素/调色板数据）。
+        令牌守卫：token 与当前自增值不一致时直接丢弃陈旧结果。封面优先使用
+        后台线程已解码并限幅的 ``QImage`` 构造 ``QPixmap``，避免主线程解码
+        高分辨率封面导致切歌掉帧。
 
         Args:
             token: 发起任务时的令牌。
-            result: worker 回传的 ``{title, artist, album, cover_data, palette}``。
+            result: worker 回传的 ``{title, artist, album, cover_data, cover_image, palette, animate}``。
         """
         from shiboken6 import isValid as _isValid
         if not _isValid(self):
@@ -813,32 +866,43 @@ class VideoPlayerLayout(QWidget):
 
         title = str(result.get("title", ""))
         artist = str(result.get("artist", ""))
+        album = str(result.get("album", ""))
         cover_data: Optional[bytes] = result.get("cover_data")
+        cover_image: Optional[QImage] = result.get("cover_image")
         palette = result.get("palette", [])
+        animate = bool(result.get("animate", False))
 
-        # 流体背景配色：worker 已提取主色直接应用，无主色回退主题强调色
+        # 优先采用后台已解码限幅的 QImage（微秒级转 QPixmap）；无预解码图时兼容回退
+        pixmap: Optional[QPixmap] = None
+        if isinstance(cover_image, QImage) and not cover_image.isNull():
+            candidate = QPixmap.fromImage(cover_image)
+            if not candidate.isNull():
+                pixmap = candidate
+        elif cover_data:
+            candidate = QPixmap()
+            if candidate.loadFromData(cover_data):
+                pixmap = candidate
+
+        # 流体背景配色：热切换时平滑过渡到新配色，冷启动直接就位
         if len(palette) >= 2:
-            self._fluid_background.set_custom_colors(palette)
+            self._fluid_background.set_custom_colors(palette, animate=animate)
         else:
-            self._fluid_background.use_accent_theme()
-        # 封面模糊背景：使用同一份主色调生成半透明遮罩
+            self._fluid_background.use_accent_theme(animate=animate)
+
+        # 封面模糊背景：原子更新封面与主色遮罩（热切换时平滑交叉淡入）
         if self._cover_background is not None:
-            self._cover_background.set_palette(palette)
+            self._cover_background.set_track_visuals(
+                pixmap, palette, animate=animate
+            )
 
-        # 音乐信息面板
-        self._music_info_panel.set_title(title)
-        self._music_info_panel.set_artist(artist)
-
-        pixmap = QPixmap()
-        if cover_data and pixmap.loadFromData(cover_data):
-            self._music_info_panel.set_cover_pixmap(pixmap)
-            if self._cover_background is not None:
-                self._cover_background.set_cover_pixmap(pixmap)
-        else:
-            self._music_info_panel.set_placeholder()
-            # 无内嵌封面：封面背景层退化为主题色静态渐变（不启用流体动画）
-            if self._cover_background is not None:
-                self._cover_background.set_cover_pixmap(None)
+        # 音乐信息面板：原子更新封面与三级文本（热切换时平滑过渡）
+        self._music_info_panel.set_track_info(
+            title,
+            artist,
+            album,
+            pixmap,
+            animate=animate,
+        )
 
     @staticmethod
     def _extract_palette_from_cover(cover_data: bytes) -> list[QColor]:
@@ -914,6 +978,7 @@ class VideoPlayerLayout(QWidget):
             self._media_load_task.request_cancel()
             self._media_load_task = None
         self._media_ready = False
+        self._audio_hot_switching = False
         self._loading_spinner.setVisible(False)
         if self._fullscreen:
             self._exit_fullscreen()
@@ -1031,6 +1096,7 @@ class VideoPlayerLayout(QWidget):
             self._media_load_task = None
         self._media_ready = False
         self._is_buffering = False
+        self._audio_hot_switching = False
         self._duration = 0.0
         self._current_position = 0.0
         self._pending_seek_value = None
@@ -1257,6 +1323,7 @@ class VideoPlayerLayout(QWidget):
         self._media_load_task: Optional[_MediaLoadTask] = None
         self._media_ready: bool = False
         self._is_buffering: bool = False
+        self._audio_hot_switching: bool = False
         self._current_media_is_audio = False
         self._fluid_background_loaded: bool = False
         # 音频播放背景效果："fluid"（流体动态背景） | "cover"（封面高斯模糊）
@@ -2211,6 +2278,7 @@ class VideoPlayerLayout(QWidget):
         info(f"文件加载完成: {file_path}")
         self._media_ready = True
         self._is_buffering = False
+        self._audio_hot_switching = False
         self._hide_loading(restore=False)
         # 文件加载成功后，确保 stack 切到对应的渲染表面。
         # 切换文件时 mpv 会先触发旧文件的 END_FILE，可能导致 stack 被切到 overlay，

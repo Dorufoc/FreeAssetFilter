@@ -17,6 +17,7 @@ GNU Affero General Public License for more details.
 from __future__ import annotations
 
 import math
+import time
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QRect, Qt
@@ -33,6 +34,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from components.custom_background import blur_pixmap, compute_cover_geometry
+from sopeek.core.managers.heartbeat_manager import HeartbeatManager
 from theme import tm
 
 #: 遮罩整体不透明度（0~1）。取主色后叠加半透明层，保留封面色彩氛围
@@ -173,6 +175,15 @@ class StyledCoverBackground(QWidget):
         self._cached_rect: QRect = QRect()
         self._cache_key: tuple[int, int, int, int] | None = None
 
+        # 切歌平滑交叉淡入淡出状态（仅过渡期 480ms 内启用心跳，静止 0 开销）
+        self._prev_pixmap: Optional[QPixmap] = None
+        self._prev_rect: QRect = QRect()
+        self._prev_palette: list[QColor] = []
+        self._transition_start: float = 0.0
+        self._transition_duration: float = 0.48
+        self._transition_progress: float = 1.0
+        self._animating: bool = False
+
         # 背景层只做视觉呈现，不拦截音频表面上的鼠标事件。
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         # 始终铺满绘制，允许 Qt 跳过底层重绘。
@@ -222,11 +233,98 @@ class StyledCoverBackground(QWidget):
         self._palette = valid
         self.update()
 
+    def set_track_visuals(
+        self,
+        pixmap: Optional[QPixmap],
+        colors: list[QColor],
+        *,
+        animate: bool = True,
+    ) -> None:
+        """原子更新封面模糊背景与主色遮罩，可选启用平滑交叉过渡。"""
+        can_animate = (
+            animate
+            and self.isVisible()
+            and self.width() > 0
+            and self.height() > 0
+            and (self._cached_pixmap is not None or bool(self._palette))
+        )
+        if can_animate:
+            self._prev_pixmap = (
+                QPixmap(self._cached_pixmap)
+                if self._cached_pixmap is not None and not self._cached_pixmap.isNull()
+                else None
+            )
+            self._prev_rect = QRect(self._cached_rect)
+            self._prev_palette = [QColor(c) for c in self._palette]
+        else:
+            self._stop_transition()
+
+        valid = [
+            QColor(color)
+            for color in colors
+            if isinstance(color, QColor) and color.isValid()
+        ]
+        self._palette = valid
+        if pixmap is None or pixmap.isNull():
+            self._cover_source = None
+        else:
+            self._cover_source = QPixmap(pixmap)
+        self._invalidate_cache()
+
+        if can_animate:
+            self._start_transition()
+        else:
+            self.update()
+
     def clear(self) -> None:
         """清空封面与遮罩取色，回到主题色静态渐变。"""
+        self._stop_transition()
         self._cover_source = None
         self._palette = []
         self._invalidate_cache()
+        self.update()
+
+    def _tick_id(self) -> str:
+        return f"styled_cover_bg_transition_{id(self)}"
+
+    def _start_transition(self) -> None:
+        self._transition_start = time.monotonic()
+        self._transition_progress = 0.0
+        self._animating = True
+        try:
+            HeartbeatManager().register_tick_callback(
+                self._tick_id(),
+                self._on_transition_tick,
+                priority=3,
+                every_n_ticks=1,
+                owner=self,
+                use_fast_tick=True,
+            )
+        except ValueError:
+            pass
+        self.update()
+
+    def _stop_transition(self) -> None:
+        if self._animating:
+            self._animating = False
+            try:
+                HeartbeatManager().unregister_tick_callback(self._tick_id())
+            except Exception:  # noqa: BLE001
+                pass
+        self._prev_pixmap = None
+        self._prev_rect = QRect()
+        self._prev_palette = []
+        self._transition_progress = 1.0
+
+    def _on_transition_tick(self) -> None:
+        if not self._animating:
+            return
+        p = (time.monotonic() - self._transition_start) / max(0.05, self._transition_duration)
+        if p >= 1.0:
+            self._stop_transition()
+            self.update()
+            return
+        self._transition_progress = p
         self.update()
 
     # ------------------------------------------------------------------
@@ -349,7 +447,7 @@ class StyledCoverBackground(QWidget):
     # 绘制
     # ------------------------------------------------------------------
 
-    def _overlay_colors(self) -> list[QColor]:
+    def _overlay_colors(self, palette_override: Optional[list[QColor]] = None) -> list[QColor]:
         """生成遮罩渐变用的半透明颜色列表。
 
         颜色取自已提取的主色调/主色系（最多 3 个），并分别向主题背景色
@@ -358,7 +456,8 @@ class StyledCoverBackground(QWidget):
         Returns:
             list[QColor]: 1~3 个带 alpha 的遮罩颜色。
         """
-        palette = self._palette or [QColor(tm.accent)]
+        src = palette_override if palette_override is not None else self._palette
+        palette = src or [QColor(tm.accent)]
         dark = tm.is_dark_theme()
         backdrop = QColor(0, 0, 0) if dark else QColor(255, 255, 255)
         mix_ratio = _DARK_MIX if dark else _LIGHT_MIX
@@ -386,13 +485,17 @@ class StyledCoverBackground(QWidget):
         gradient.setColorAt(1.0, _mix(surface, accent, 0.18))
         painter.fillRect(self.rect(), QBrush(gradient))
 
-    def _paint_overlay(self, painter: QPainter) -> None:
+    def _paint_overlay(
+        self,
+        painter: QPainter,
+        palette_override: Optional[list[QColor]] = None,
+    ) -> None:
         """在主色遮罩上按对角方向铺渐变。
 
         Args:
             painter: 调用方的画笔。
         """
-        colors = self._overlay_colors()
+        colors = self._overlay_colors(palette_override)
         if not colors:
             return
         if len(colors) == 1:
@@ -407,13 +510,26 @@ class StyledCoverBackground(QWidget):
         painter.fillRect(self.rect(), QBrush(gradient))
 
     def paintEvent(self, event: QPaintEvent | None = None) -> None:
-        """绘制模糊封面 + 主色半透明遮罩；无封面时绘制主题色渐变。
+        """绘制模糊封面 + 主色半透明遮罩；支持切歌平滑交叉淡入淡出。
 
         Args:
             event: Qt 绘制事件。
         """
         painter = QPainter(self)
         try:
+            if self._animating and self._transition_progress < 1.0:
+                # 先画旧封面/底色作为底层，再按缓动透明度叠画新封面
+                if self._prev_pixmap is not None and not self._prev_pixmap.isNull():
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+                    painter.drawPixmap(self._prev_rect.topLeft(), self._prev_pixmap)
+                    self._paint_overlay(painter, self._prev_palette)
+                else:
+                    self._paint_fallback(painter)
+
+                p = max(0.0, min(1.0, self._transition_progress))
+                eased = p * p * (3.0 - 2.0 * p)
+                painter.setOpacity(eased)
+
             if not self.has_cover():
                 self._paint_fallback(painter)
                 return
@@ -427,6 +543,10 @@ class StyledCoverBackground(QWidget):
             self._paint_overlay(painter)
         finally:
             painter.end()
+
+    def hideEvent(self, event) -> None:
+        self._stop_transition()
+        super().hideEvent(event)
 
     def resizeEvent(self, event: QResizeEvent | None = None) -> None:
         """尺寸变化：使模糊缓存失效并重绘。

@@ -1,22 +1,26 @@
 #version 450
 
-// 流体背景片元着色器：软 SDF 团块 + 噪声域扭曲 + 9 抽样软模糊 + 主题叠加。
-// 该源码经 Qt Shader Baker 编译为 fluid.frag.qsb；顶点着色器见 fluid.vert
-// （对应 fluid.vert.qsb）。编译命令（每个文件单独执行一次）：
+// Apple Music 风格多色卷曲液态丝绸流体片元着色器（v3：迭代域扭曲 + 多色立体流带）：
+//   告别“大圆球加权平均成一片均匀渐变”的平淡观感，改用：
+//   1. 三层递归流体域扭曲（Iterative FBM / Curl-like Domain Warping）：
+//      真实构造出如颜料搅动、丝绸褶皱、极光波带般的卷曲流体拓扑，
+//      即使单帧静态也能一眼看出丰富流动轨迹与立体层次；
+//   2. 清晰分明的多色交织与深浅反差：
+//      - u_palette[3] (Deep Anchor) 铺陈蜿蜒深邃的流动暗谷（提供强烈质感纵深）；
+//      - u_palette[0] (Primary) 与 u_palette[1] (Secondary) 沿两组正交卷曲流道交错盘绕；
+//      - u_palette[4] (Atmospheric Mid) 织入细腻流光丝带褶皱；
+//      - u_palette[2] (Luminous Accent) 点亮流动波峰脊线 + 游弋高光色团；
+//   3. 4 个紧凑高纯度动态游弋色团（随 Lissajous 轨迹穿行画面，与流纹实时纠缠）；
+//   4. 微妙丝绸流纹折光高光（由势场有限差分近似流面法线，赋予液态玻璃/绸缎质感）；
+//   5. 中心聚焦暗角 + 主题遮罩 + 细腻防色带颗粒。
+//
+// 编译命令：
 //   pyside6-qsb --glsl "330" --hlsl "50" -o fluid.vert.qsb fluid.vert
 //   pyside6-qsb --glsl "330" --hlsl "50" -o fluid.frag.qsb fluid.frag
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 fragColor;
 
-// std140 布局（QRhi 要求所有 uniform 走 uniform block）：
-//   偏移   0: u_resolution_time      xy = 分辨率(像素)，z = 时间(秒)
-//   偏移  16: u_noise_offset         xy = 噪声漂移
-//   偏移  32: u_overlay_color        rgba = 主题叠加色
-//   偏移  48: u_palette[5]           rgb = 调色板
-//   偏移 128: u_blob_centers[4]      xy = 团块中心
-//   偏移 192: u_blob_radii_colors[4] x = 半径，y = 调色板索引
-// 总大小 256 字节，与 _FluidGPUShaderWidget._UNIFORM_BLOCK_SIZE 保持一致。
 layout(std140, binding = 0) uniform Params {
     vec4 u_resolution_time;
     vec4 u_noise_offset;
@@ -29,17 +33,7 @@ layout(std140, binding = 0) uniform Params {
 #define PALETTE_SIZE 5
 #define BLOB_COUNT 4
 
-// ── 伪随机与噪声 ────────────────────────────────────────────────────────
-// 旧实现：value noise + ``fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453)``。
-// 两个固有缺陷会在域扭曲（domain warp）上留下轴对齐的矩形痕迹：
-//   1. ``uv * 2.0`` 只有 2×2 个 cell，cell 边界是贯穿半个屏幕的直线；
-//      smoothstep 插值在边界处导数为 0，两侧形成一个平台折角（亮度断层）。
-//      ``t * 0.12`` 让边界缓慢平移，当它扫过画面中线（t≈25s）时，整块
-//      色域看上去就像一块被错误裁切的矩形叠加层。
-//   2. sin-hash 在大参数下依赖平台的范围归约，相邻 cell 的哈希相关性增强，
-//      进一步把噪声推向低频大块。
-// 现在改为 PCG 整数哈希 + 梯度噪声（quintic 权重，边界一阶连续）+ 双 octave
-// fbm，从结构上消除规则网格。
+// ── PCG 整数哈希 + Quintic 梯度噪声（C2 连续，零网格痕迹） ──────────────
 uint pcg_hash(uint v)
 {
     uint state = v * 747796405u + 2891336453u;
@@ -50,19 +44,15 @@ uint pcg_hash(uint v)
 float hash21(ivec2 p)
 {
     uint h = pcg_hash(uint(p.x) ^ pcg_hash(uint(p.y)));
-    // 取低 24 位再归一化：float32 尾数只有 24 位，直接除 2^32-1 会丢失低位。
     return float(h & 0x00FFFFFFu) * (1.0 / 16777215.0);
 }
 
 vec2 grad21(ivec2 p)
 {
-    // 双哈希构造随机梯度，避免每像素 sin/cos。Perlin 的 C1 连续性只依赖
-    // quintic 权重在 cell 边界处导数为 0，梯度长度无需归一化。
     vec2 h = vec2(hash21(p), hash21(p + ivec2(57, 113)));
     return h * 2.0 - 1.0;
 }
 
-// 梯度噪声：输出 [0,1]
 float gnoise(vec2 p)
 {
     ivec2 i = ivec2(floor(p));
@@ -78,102 +68,174 @@ float gnoise(vec2 p)
     return clamp(0.5 + 0.85 * v, 0.0, 1.0);
 }
 
-// 双 octave fbm：高频层打散低频层的规则 cell 结构。
-float fbm21(vec2 p)
+// 3-octave 柔和旋转 FBM：宽幅柔焦丝绸波浪，去掉过碎的高频烟雾感
+float fbm3(vec2 p)
 {
-    return gnoise(p) * 0.68 + gnoise(p * 2.07 + vec2(19.7, 7.3)) * 0.32;
+    const mat2 m = mat2(0.80, -0.60, 0.60, 0.80);
+    float v = 0.0;
+    float a = 0.62;
+    v += a * gnoise(p);
+    p = m * p * 1.92 + vec2(13.7, 7.3);
+    a = 0.27;
+    v += a * gnoise(p);
+    p = m * p * 1.95 + vec2(5.1, 19.4);
+    a = 0.11;
+    v += a * gnoise(p);
+    return v;
 }
 
-// Fully soft gaussian-like blob: no hard inner plateau, long smooth tail.
-float soft_blob(vec2 uv, vec2 center, float radius)
+mat2 rot2(float a)
 {
-    float d = length(uv - center);
-    float outer = radius * 1.9;
-    float t = clamp(d / outer, 0.0, 1.0);
-    float s = 1.0 - t * t * (3.0 - 2.0 * t);
-    return s * s;
+    float c = cos(a);
+    float s = sin(a);
+    return mat2(c, -s, s, c);
 }
 
-// Diagonal base gradient matching the CPU renderer so the canvas is always
-// fully covered by palette colors (no dark gaps between blobs).
-vec3 base_gradient(vec2 uv)
+// 紧凑高纯度各向异性液态色团（用于清晰可辨的多色交织与穿行运动）
+float liquid_orb(
+    vec2 p,
+    vec2 center,
+    float radius,
+    vec2 stretch,
+    float angle,
+    vec2 aspect_scale
+)
 {
-    float t = clamp((uv.x + uv.y) * 0.5, 0.0, 1.0);
-    if (t < 0.45) {
-        return mix(u_palette[3].rgb, u_palette[0].rgb, t / 0.45);
-    }
-    return mix(u_palette[0].rgb, u_palette[1].rgb, (t - 0.45) / 0.55);
-}
-
-// The base gradient is sampled in unwarped screen space (grad_uv) while blobs
-// use the domain-warped blob_uv. Warping rotates/translates coordinates
-// outside [0,1]; if the gradient were sampled there, its clamped end-stops
-// would paint the out-of-range corner triangles with a flat palette end color
-// (visible as light wedges along the edges). soft_blob decays smoothly with
-// distance, so out-of-range blob_uv is harmless; the gradient must stay
-// anchored to the screen to guarantee full smooth coverage.
-vec3 sample_scene(vec2 grad_uv, vec2 blob_uv)
-{
-    const float opacity[BLOB_COUNT] = float[](0.95, 0.90, 0.85, 0.80);
-    vec3 col = base_gradient(grad_uv);
-
-    // Source-over blending keeps colors inside the palette gamut instead of
-    // additively blowing out to white where blobs overlap.
-    for (int i = 0; i < BLOB_COUNT; ++i) {
-        int idx = int(u_blob_radii_colors[i].y);
-        vec3 blob_col = u_palette[idx % PALETTE_SIZE].rgb;
-        float field = soft_blob(blob_uv, u_blob_centers[i].xy, u_blob_radii_colors[i].x);
-        col = mix(col, blob_col, field * opacity[i]);
-    }
-    return col;
+    vec2 d = (p - center) * aspect_scale;
+    d = rot2(angle) * d;
+    d /= max(stretch, vec2(0.25));
+    float r = max(radius, 0.12);
+    float d2 = dot(d, d) / (r * r);
+    // 比普通宽尾高斯更凝练，核心饱和高纯，边缘仍保持丝滑柔焦
+    return exp(-d2 * 3.15);
 }
 
 void main()
 {
     vec2 uv = v_uv;
-
-    // Two-octave domain warp: slow global swirl plus local turbulence for an
-    // organic, lava-lamp-like flow. Time coefficients are tuned for a
-    // clearly visible drift (the CPU-side state already advances in real
-    // seconds, so these scale the on-screen speed directly).
     float t = u_resolution_time.z;
     vec2 noise_offset = u_noise_offset.xy;
-    float n1 = fbm21(uv * 3.0 + noise_offset + t * 0.12);
-    float n2 = fbm21(uv * 4.5 - noise_offset * 0.7 - t * 0.08);
-    float angle = (n1 - 0.5) * 0.9 + t * 0.05;
-    mat2 rot = mat2(cos(angle), -sin(angle), sin(angle), cos(angle));
-    vec2 centered = (uv - vec2(0.5)) * rot;
-    uv = vec2(0.5) + centered;
-    uv += vec2(n1 - 0.5, n2 - 0.5) * 0.12;
 
-    // 9-tap soft-blur approximation. The gradient tap stays clamped to the
-    // unit square so edge pixels never sample a clamped end-stop wedge; the
-    // blob tap follows the warped uv.
-    vec2 texel = 1.0 / max(u_resolution_time.xy, vec2(1.0));
-    vec3 sum = vec3(0.0);
-    float weight = 0.0;
-    for (int x = -1; x <= 1; ++x) {
-        for (int y = -1; y <= 1; ++y) {
-            vec2 offset = vec2(float(x), float(y)) * texel * 2.5;
-            sum += sample_scene(clamp(v_uv + offset, 0.0, 1.0), uv + offset);
-            weight += 1.0;
+    vec2 res = max(u_resolution_time.xy, vec2(1.0));
+    float aspect = clamp(res.x / res.y, 0.65, 2.2);
+    vec2 aspect_scale = mix(vec2(1.0), vec2(aspect, 1.0), 0.58);
+
+    // 居中坐标系（带温和宽高比补偿，保证横屏/竖屏流体旋涡形态都饱满舒展）
+    vec2 p0 = (uv - vec2(0.5)) * aspect_scale;
+    float radial = length(p0);
+
+    // ── 1. 三级递归流体域扭曲（真实液态颜料搅动 / 丝绸波浪拓扑） ───
+    // 全局缓慢涡旋：大尺度宽幅丝绸卷曲（不细碎、大气高级）
+    float swirl = sin(t * 0.17) * 0.56 * exp(-radial * 0.85) + t * 0.032;
+    vec2 p = rot2(swirl) * p0 * 1.18;
+
+    // 第一级矢量流场 q
+    vec2 q = vec2(
+        fbm3(p + vec2(0.0, 0.0) + noise_offset * 0.55 + vec2(t * 0.075, -t * 0.045)),
+        fbm3(p + vec2(5.2, 1.3) - noise_offset * 0.45 + vec2(-t * 0.055, t * 0.068))
+    );
+
+    // 第二级卷曲矢量场 r（由 q 强驱动，形成清晰可见的丝绸漩涡与多色分流带）
+    vec2 r = vec2(
+        fbm3(p + 2.35 * (q - 0.5) + vec2(1.7, 9.2) + vec2(t * 0.062, t * 0.048)),
+        fbm3(p + 2.35 * (q - 0.5) + vec2(8.3, 2.8) + vec2(-t * 0.050, -t * 0.064))
+    );
+
+    // 第三级标量势场 f（定义流体波峰脊线与深邃暗谷）
+    float f = fbm3(p + 2.15 * (r - 0.5) + vec2(t * 0.035, -t * 0.030));
+
+    // 用于采样动态游弋色团的扭曲 UV（让色团顺着流体涡纹被优雅拉丝变形！）
+    vec2 warped_uv = uv + (r - vec2(0.5)) * 0.46 + (q - vec2(0.5)) * 0.24;
+
+    // ── 2. 五色流体拓扑映射（清晰多色层次，绝不糊成均匀单色！） ─────
+    vec3 c_primary = u_palette[0].rgb;
+    vec3 c_second  = u_palette[1].rgb;
+    vec3 c_accent  = u_palette[2].rgb;
+    vec3 c_anchor  = u_palette[3].rgb;
+    vec3 c_mid     = u_palette[4].rgb;
+
+    // (a) 从深邃暗谷（Deep Anchor）平滑升起至主色流带（Primary）
+    float primary_band = smoothstep(0.24, 0.72, f);
+    vec3 col = mix(c_anchor, c_primary, primary_band);
+
+    // (b) 次主色流带（Secondary）沿卷曲通道 r.x 清晰交错穿插
+    float second_band = smoothstep(0.32, 0.78, r.x * 0.72 + (1.0 - q.y) * 0.28);
+    col = mix(col, c_second, second_band * 0.78);
+
+    // (c) 氛围过渡色（Atmospheric Mid）沿另一组正交丝绸波纹 q.x/r.y 织入第三色层
+    float ribbon = smoothstep(0.46, 0.86, q.x * 0.58 + r.y * 0.42);
+    float ribbon_crest = sin(clamp(f * 3.14159, 0.0, 3.14159));
+    col = mix(col, c_mid, ribbon * ribbon_crest * 0.62);
+
+    // (d) 深邃暗槽回刻（沿低势能谷底压出流动暗纹，赋予立体空间深度！）
+    float valley = smoothstep(0.42, 0.14, f * 0.65 + r.y * 0.35);
+    col = mix(col, c_anchor * 0.82, valley * 0.65);
+
+    // ── 3. 四团高纯度动态游弋液态色团（与流纹纠缠穿行全画布） ──────
+    const vec2 orb_stretch[BLOB_COUNT] = vec2[](
+        vec2(1.55, 0.76),
+        vec2(0.80, 1.52),
+        vec2(1.48, 0.84),
+        vec2(1.12, 1.42)
+    );
+    const float orb_strength[BLOB_COUNT] = float[](0.72, 0.78, 0.84, 0.66);
+    const float orb_rot_speed[BLOB_COUNT] = float[](0.16, -0.14, 0.19, -0.13);
+    const float orb_rot_phase[BLOB_COUNT] = float[](0.3, 1.8, 3.3, 4.9);
+
+    float accent_glow = 0.0;
+    for (int i = 0; i < BLOB_COUNT; ++i) {
+        int idx = int(u_blob_radii_colors[i].y) % PALETTE_SIZE;
+        vec3 bcol = u_palette[idx].rgb;
+        // 紧凑半径，避免铺满全屏把颜色混平均
+        float rad = u_blob_radii_colors[i].x * 0.86;
+        float ang = orb_rot_phase[i] + t * orb_rot_speed[i] + (q.x - 0.5) * 1.4;
+        float orb = liquid_orb(
+            warped_uv,
+            u_blob_centers[i].xy,
+            rad,
+            orb_stretch[i],
+            ang,
+            aspect_scale
+        );
+        // 沿流体波峰调制色团强度，使色团像融入丝绸褶皱而非僵硬贴片
+        float mod_orb = orb * (0.72 + 0.42 * f);
+        col = mix(col, bcol, clamp(mod_orb * orb_strength[i], 0.0, 0.86));
+        if (idx == 2) {
+            accent_glow = max(accent_glow, mod_orb);
         }
     }
-    vec3 col = sum / weight;
 
-    // Gentle saturation lift for richer, Apple Music-like tones.
+    // ── 4. 流光波峰脊线 + 细腻丝绸折光质感（Apple Music 液态玻璃光泽）──
+    // 高亮脊线（u_palette[2] Luminous Accent 在波峰高点柔和泛光）
+    float ridge = smoothstep(0.56, 0.90, f * 0.60 + q.y * 0.40);
+    float glow_energy = clamp(ridge * 0.46 + accent_glow * 0.55, 0.0, 1.0);
+    vec3 bloom = 1.0 - (1.0 - clamp(col, 0.0, 1.0)) * (1.0 - c_accent * (glow_energy * 0.36));
+    col = mix(col, bloom, 0.90);
+
+    // 丝绸折光微起伏：利用流场 r.x - r.y 与 f 的组合模拟柔美丝绒光面与暗面
+    float fold = clamp((r.x - r.y) * 0.5 + 0.5, 0.0, 1.0);
+    float sheen = smoothstep(0.52, 0.88, fold) * smoothstep(0.35, 0.85, f);
+    float shade = smoothstep(0.46, 0.10, fold);
+    col = col * (1.0 + sheen * 0.14 - shade * 0.13);
+
+    // 饱和度微提纯 + 电影感柔对比（增强色彩分离度与层次质感）
     float luma = dot(col, vec3(0.299, 0.587, 0.114));
-    col = clamp(mix(vec3(luma), col, 1.18), 0.0, 1.0);
+    col = clamp(mix(vec3(luma), col, 1.24), 0.0, 1.0);
+    vec3 scurve = col * col * (3.0 - 2.0 * col);
+    col = mix(col, scurve, 0.30);
 
-    // Soft vignette adds depth without crushing the palette.
-    float vig = smoothstep(1.15, 0.30, length(v_uv - vec2(0.5)));
-    col *= mix(0.86, 1.0, vig);
+    // 中心聚焦光学暗角（边缘沉稳、主体微亮）
+    vec2 vig_p = (v_uv - vec2(0.5, 0.48)) * vec2(1.06, 1.14);
+    float vig = smoothstep(1.08, 0.22, length(vig_p));
+    col *= mix(0.74, 1.04, vig);
+    col = clamp(col, 0.0, 1.0);
 
-    // Dark / light translucent overlay.
+    // ── 5. 深/浅主题半透明遮罩（保持前景文字锐利可读） ──────────────
     col = mix(col, u_overlay_color.rgb, u_overlay_color.a);
 
-    // Tiny screen-space dither hides gradient banding on large soft blobs.
-    col += (hash21(ivec2(gl_FragCoord.xy)) - 0.5) * (1.5 / 255.0);
+    // ── 6. 细腻防色带微粒 ────────────────────────────────────────────
+    float grain = (hash21(ivec2(gl_FragCoord.xy)) - 0.5) * (3.2 / 255.0);
+    col = clamp(col + grain, 0.0, 1.0);
 
     fragColor = vec4(col, 1.0);
 }
