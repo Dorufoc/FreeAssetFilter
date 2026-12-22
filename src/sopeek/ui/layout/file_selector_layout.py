@@ -49,6 +49,9 @@ from sopeek.ui.theme.app_stylesheet import register_widget_qss
 from sopeek.core.native import api as native_api
 
 
+#: QListView Batched 布局基准批大小（卡片模式下会向上对齐为每行列数的整数倍）。
+_BASE_LAYOUT_BATCH_SIZE: int = 50
+
 # 目录加载指示器延迟显示时长（毫秒）：快目录不闪遮罩，慢目录（大目录/
 # 机械盘/网络盘）才有转圈反馈。
 DIR_LOADING_INDICATOR_DELAY_MS = 120
@@ -370,7 +373,7 @@ class FileSelectorLayout(QWidget):
         self._file_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self._file_list.setUniformItemSizes(True)
         self._file_list.setLayoutMode(QListView.Batched)
-        self._file_list.setBatchSize(50)
+        self._file_list.setBatchSize(_BASE_LAYOUT_BATCH_SIZE)
         # QListView 自身隐藏默认滚动条，由同级的 StyledScrollBar 接管
         self._file_list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -4785,6 +4788,20 @@ class FileSelectorLayout(QWidget):
         bottom_min = self._bottom_bar.minimumSizeHint().width()
         self.setMinimumWidth(max(0, top_min, bottom_min))
 
+    @staticmethod
+    def _aligned_batch_size(cols: int, base: int = _BASE_LAYOUT_BATCH_SIZE) -> int:
+        """将 QListView Batched 布局的批大小向上对齐为列数的整数倍。
+
+        Qt ``QIconModeViewBase::doBatchedItemLayout`` 在跨批次续排同一行时，
+        会把单元格居中留白 ``(gridSize.width() - sizeHint.width()) // 2``
+        重复计入下一批的起始 X 坐标；当 ``batchSize`` 不能被每行列数整除时，
+        批次边界落在行中，该行后续卡片整体右偏且最后一格溢出提前换行。
+        向上对齐为列数整数倍后，每个批次都在整行末尾结束，消除行内错位与
+        提前换行，同时保持分批布局性能。
+        """
+        safe_cols = max(1, int(cols))
+        return max(safe_cols, ((base + safe_cols - 1) // safe_cols) * safe_cols)
+
     def _apply_grid_layout(self, viewport) -> None:
         """卡片模式网格布局：基于 file_list 全宽居中卡片网格，滚动条浮动覆盖在右侧边距中。"""
         dpi = 1.0
@@ -4817,17 +4834,28 @@ class FileSelectorLayout(QWidget):
         left_margin = total_side_margin // 2
         right_margin = total_side_margin - left_margin
 
+        # 先将 Batched 批大小对齐为列数整数倍，再更新 gridSize/margins，
+        # 确保紧随其后的重排不会在行中切分批次。
+        aligned_batch = self._aligned_batch_size(max_cols)
+        batch_changed = self._file_list.batchSize() != aligned_batch
+        if batch_changed:
+            self._file_list.setBatchSize(aligned_batch)
+
         self._file_list.setSpacing(0)
         new_grid = QSize(grid_cell_width, grid_cell_height)
-        if self._file_list.gridSize() != new_grid:
+        grid_changed = self._file_list.gridSize() != new_grid
+        if grid_changed:
             self._file_list.setGridSize(new_grid)
         # 顶部间距以文件储存池为基准：池 _card_layout 顶部边距为固定 6px（非 DPI 缩放）。
         # 这里将顶部 viewport 边距对齐为 6，使第一排卡片距上边缘的间距与储存池一致；
         # 底部边距与滚动条几何仍沿用 edge_padding，保持滚动行为不变。
         top_padding = 6
         new_margins = QMargins(left_margin, top_padding, right_margin, edge_padding)
-        if self._file_list.viewportMargins() != new_margins:
+        margins_changed = self._file_list.viewportMargins() != new_margins
+        if margins_changed:
             self._file_list.setViewportMargins(new_margins)
+        if batch_changed and not grid_changed and not margins_changed:
+            self._file_list.scheduleDelayedItemsLayout()
         # 保持 grid_offset_x=0，避免 hover 时卡片绘制超出自身 grid cell 产生残影
         self._file_model.set_grid_offset_x(0)
         self._file_model.set_card_width(card_width, card_height)
@@ -4861,6 +4889,8 @@ class FileSelectorLayout(QWidget):
         card_width = max(200, file_list_width)
         _, card_height = FileCardDelegate._calc_list_size(LIST_CONFIG, self._card_scale)
         gap = int(5 * self._card_scale)
+        if self._file_list.batchSize() != _BASE_LAYOUT_BATCH_SIZE:
+            self._file_list.setBatchSize(_BASE_LAYOUT_BATCH_SIZE)
         new_grid = QSize(file_list_width, card_height + gap)
         if self._file_list.gridSize() != new_grid:
             self._file_list.setGridSize(new_grid)
