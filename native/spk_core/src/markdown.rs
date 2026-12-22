@@ -400,32 +400,44 @@ impl MarkdownHtml {
             b += c.len_utf8();
         }
         bounds.push(b);
-        // 先过滤纯空白 span，再合并相邻同类型 span。
-        let mut merged: Vec<TokenSpan> = Vec::new();
-        for sp in spans {
+        // 合并相邻同类型非空白 span，同时保留纯空白 span（空格、缩进与换行符原样输出）。
+        let mut idx = 0usize;
+        while idx < spans.len() {
+            let sp = spans[idx];
             let start = sp.start;
-            let end = start + sp.len;
+            let mut end = start + sp.len;
             if end >= bounds.len() {
                 break;
             }
             let seg = &buf[bounds[start]..bounds[end]];
             if seg.chars().all(|c| c.is_whitespace()) {
+                self.write(&escape_html(seg));
+                idx += 1;
                 continue;
             }
-            if let Some(prev) = merged.last_mut() {
-                if prev.token_type == sp.token_type && prev.start + prev.len == sp.start {
-                    prev.len += sp.len;
-                    continue;
+            let tok_type = sp.token_type;
+            idx += 1;
+            while idx < spans.len() {
+                let next = spans[idx];
+                let n_end = next.start + next.len;
+                if n_end >= bounds.len() {
+                    break;
                 }
+                if next.token_type != tok_type || next.start != end {
+                    break;
+                }
+                let n_seg = &buf[bounds[next.start]..bounds[n_end]];
+                if n_seg.chars().all(|c| c.is_whitespace()) {
+                    break;
+                }
+                end = n_end;
+                idx += 1;
             }
-            merged.push(*sp);
-        }
-        for sp in merged {
-            let seg = &buf[bounds[sp.start]..bounds[sp.start + sp.len]];
+            let merged_seg = &buf[bounds[start]..bounds[end]];
             self.write(&format!(
                 "<span class=\"tok-{}\">{}</span>",
-                token_type_name(sp.token_type),
-                escape_html(seg)
+                token_type_name(tok_type),
+                escape_html(merged_seg)
             ));
         }
     }

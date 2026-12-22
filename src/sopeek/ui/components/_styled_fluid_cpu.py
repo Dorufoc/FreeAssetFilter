@@ -77,7 +77,10 @@ _FLUID_BLOBS = [
      "phase": 5.0, "speed": 0.48, "opacity": 0.34, "color_index": 0},
 ]
 
-_NOISE_CACHE: dict[tuple[int, int, int], list[list[float]]] = {}
+from collections import OrderedDict
+
+_NOISE_CACHE_MAX: int = 8
+_NOISE_CACHE: OrderedDict[tuple[int, int, int], list[list[float]]] = OrderedDict()
 
 
 def _is_finite(value: float) -> bool:
@@ -280,12 +283,16 @@ def render_static_frame(
 
     render_w, render_h = _render_size(width, height)
 
-    # Reuse a cached noise texture for this (seed, width, height).
+    # Reuse a cached noise texture for this (seed, width, height) with bounded LRU.
     cache_key = (int(noise_seed), render_w, render_h)
     noise = _NOISE_CACHE.get(cache_key)
     if noise is None:
         noise = _build_noise_texture(int(noise_seed), render_w, render_h)
         _NOISE_CACHE[cache_key] = noise
+        while len(_NOISE_CACHE) > _NOISE_CACHE_MAX:
+            _NOISE_CACHE.popitem(last=False)
+    else:
+        _NOISE_CACHE.move_to_end(cache_key)
 
     # Pre-compute blob centers/radii in render-pixel space.
     max_dim = max(render_w, render_h)

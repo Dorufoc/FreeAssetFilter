@@ -235,14 +235,18 @@ class FileListModel(QAbstractListModel):
         """
         if not rows:
             return
-        changed = False
+        min_row: Optional[int] = None
+        max_row: Optional[int] = None
         for row in rows:
             if 0 <= row < len(self._files) and self._files[row].get("is_selected", False) != selected:
                 self._files[row]["is_selected"] = selected
-                changed = True
-        if changed:
-            top = self.index(0, 0)
-            bottom = self.index(self.rowCount() - 1, 0)
+                if min_row is None or row < min_row:
+                    min_row = row
+                if max_row is None or row > max_row:
+                    max_row = row
+        if min_row is not None and max_row is not None:
+            top = self.index(min_row, 0)
+            bottom = self.index(max_row, 0)
             self.dataChanged.emit(top, bottom, [IsSelectedRole])
 
     def clear(self) -> None:

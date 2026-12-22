@@ -129,13 +129,15 @@ def _paced_apply(animation: Any) -> None:
             current = current % duration
         else:
             current = min(current, float(duration))
-        if animation.direction() == QAbstractAnimation.Direction.Backward:
+        is_backward = animation.direction() == QAbstractAnimation.Direction.Backward
+        if is_backward:
             current = max(0.0, duration - current)
         # 主线程已经画不过来时跳过本帧的可视更新：动画时间轴仍按墙钟推进，
         # 下一帧会直接跳到"此刻"该有的值，所以时长不变、只是少画几帧。
         # 否则 240Hz 的重绘请求会把事件循环灌满，交互延迟飙到 40~140ms。
-        # 终点帧必须放行，否则 finished 不会发出。
-        if current < duration and frame_scheduler().behind:
+        # 终点帧必须放行（含 Backward 的 0.0 终点），否则 finished 不会发出。
+        is_end = (current <= 0.0) if is_backward else (current >= duration)
+        if not is_end and frame_scheduler().behind:
             return
         _apply_current_time(animation, int(current))
     except RuntimeError:
@@ -207,18 +209,20 @@ class _PacedAnimationMixin:
         _paced_unregister(self)
 
     def pause(self) -> None:
-        """暂停（墙钟同步冻结）。"""
+        """暂停（墙钟同步冻结并释放高刷令牌）。"""
         super().pause()
         if self._pacing_paused_at <= 0.0:
             self._pacing_paused_at = time.perf_counter()
+        _paced_unregister(self)
 
     def resume(self) -> None:
-        """恢复（把暂停时长从墙钟里扣掉）。"""
+        """恢复（把暂停时长从墙钟里扣掉并重新接入面板刷新率）。"""
         if self._pacing_paused_at > 0.0:
             self._pacing_paused_ms += (
                 time.perf_counter() - self._pacing_paused_at
             ) * 1000.0
             self._pacing_paused_at = 0.0
+        _paced_register(self)
         super().resume()
 
     def setPaused(self, paused: bool) -> None:  # noqa: N802

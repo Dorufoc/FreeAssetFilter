@@ -120,6 +120,25 @@ class DriveListLoaderThread(QRunnable):
                             ('lpProvider', wintypes.LPWSTR)
                         ]
 
+                    # 显式声明 64 位句柄签名，防止 HANDLE 按 32 位 c_int 截断
+                    mpr.WNetOpenEnumW.argtypes = [
+                        wintypes.DWORD,
+                        wintypes.DWORD,
+                        wintypes.DWORD,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(wintypes.HANDLE),
+                    ]
+                    mpr.WNetOpenEnumW.restype = wintypes.DWORD
+                    mpr.WNetEnumResourceW.argtypes = [
+                        wintypes.HANDLE,
+                        ctypes.POINTER(wintypes.DWORD),
+                        ctypes.c_void_p,
+                        ctypes.POINTER(wintypes.DWORD),
+                    ]
+                    mpr.WNetEnumResourceW.restype = wintypes.DWORD
+                    mpr.WNetCloseEnum.argtypes = [wintypes.HANDLE]
+                    mpr.WNetCloseEnum.restype = wintypes.DWORD
+
                     resource_connected = 1
                     resource_type_any = 0
                     h_enum = wintypes.HANDLE()

@@ -662,8 +662,10 @@ class NativePdfRenderer(QWidget):
             log_w: float = pw * zoom
             log_h: float = ph * zoom
 
-            # 从 LRU 缓存中查找渲染结果
-            response = self._renderer.find_cached(page_num, zoom)
+            # 从 LRU 缓存中查找渲染结果（校验 path 与 dpr）
+            response = self._renderer.find_cached(
+                page_num, zoom, path=self._file_path, dpr=self._current_render_dpr()
+            )
             if response is not None and response.image is not None:
                 # 卡片式页面：用 6px 内边距的白色底色，使页面即使在
                 # fit-to-width 模式下也有可见的卡片分隔。
@@ -972,6 +974,11 @@ class NativePdfRenderer(QWidget):
 
     # ── Internal helpers ─────────────────────────────────────────────
 
+    def _current_render_dpr(self) -> float:
+        """计算当前渲染有效 DPR（devicePixelRatio * logical_dpi / 72）。"""
+        logical_dpi: float = self.logicalDpiX() if self.logicalDpiX() > 0 else 96
+        return self.devicePixelRatio() * (logical_dpi / 72.0)
+
     def _on_page_rendered(self, page: int, request_id: int) -> None:
         """Slot connected to ``PdfBackgroundRenderer.render_ready``.
 
@@ -983,7 +990,12 @@ class NativePdfRenderer(QWidget):
         self.update()
         if self._view is None:
             return
-        cached = self._renderer.find_cached(page, self._view.zoom_level)
+        cached = self._renderer.find_cached(
+            page,
+            self._view.zoom_level,
+            path=self._file_path,
+            dpr=self._current_render_dpr(),
+        )
         if cached is not None and cached.image is not None:
             self.page_rendered.emit(page)
 
@@ -1002,12 +1014,11 @@ class NativePdfRenderer(QWidget):
             return
         visible: List[int] = self._view.get_visible_pages()
         zoom: float = self._view.zoom_level
-        # sioyek: DISPLAY_RESOLUTION_SCALE = logical_dpi / 72
-        logical_dpi: float = self.logicalDpiX() if self.logicalDpiX() > 0 else 96
-        display_scale: float = logical_dpi / 72.0
-        dpr: float = self.devicePixelRatio() * display_scale
+        dpr: float = self._current_render_dpr()
         for page_num in visible:
-            cached = self._renderer.find_cached(page_num, zoom)
+            cached = self._renderer.find_cached(
+                page_num, zoom, path=self._file_path, dpr=dpr
+            )
             if cached is None:
                 self._renderer.submit(self._file_path, page_num, zoom, dpr)
 

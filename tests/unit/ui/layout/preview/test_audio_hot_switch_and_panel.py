@@ -14,6 +14,7 @@ from sopeek.ui.components.styled_fluid_background import StyledFluidBackground
 from sopeek.ui.components.styled_music_info_panel import (
     StyledMusicInfoPanel,
     _CriticallyDampedSpring,
+    _bake_rounded_cover,
     _wrap_elided_lines,
 )
 from sopeek.ui.layout.preview import video_player_layout as vpl
@@ -401,3 +402,57 @@ def test_wrap_elided_lines_respects_max_lines(qapp) -> None:
     assert fm.horizontalAdvance(lines[0]) <= 140
     assert fm.horizontalAdvance(lines[1]) <= 140
     panel.close()
+
+
+@pytest.mark.parametrize("dpr", [1.0, 1.5, 2.0])
+def test_bake_rounded_cover_fills_full_area_with_hidpi_source(qapp, dpr: float) -> None:
+    """带 DPR>1 的源图（如 SVG 占位图）烘焙后必须完整覆盖整个封面卡片区域。"""
+    cover_px = 140
+    phys = int(round(cover_px * dpr))
+
+    src = QPixmap(phys, phys)
+    src.fill(QColor(30, 110, 230, 255))
+    src.setDevicePixelRatio(dpr)
+
+    baked = _bake_rounded_cover(src, cover_px, dpr, radius_logical=12.0, is_dark=True)
+    assert baked.width() == phys
+    assert baked.height() == phys
+    assert baked.devicePixelRatio() == pytest.approx(dpr)
+
+    img = baked.toImage()
+    # 检查中心与右下象限（过去 DPR>1 时右下角会留白透明）
+    for rx, ry in [(0.5, 0.5), (0.8, 0.8), (0.85, 0.2), (0.2, 0.85)]:
+        px = int(phys * rx)
+        py = int(phys * ry)
+        assert img.pixelColor(px, py).alpha() == 255
+
+
+@pytest.mark.parametrize("dpr", [1.0, 1.5, 2.0])
+def test_music_info_panel_placeholder_fills_cover_at_hidpi(
+    qapp, monkeypatch: pytest.MonkeyPatch, dpr: float
+) -> None:
+    """无封面音频在任意 DPI 下加载默认 SVG 占位图：不重复放大，且铺满整个封面区域。"""
+    host = QWidget()
+    host.resize(640, 400)
+    panel = StyledMusicInfoPanel(host)
+    monkeypatch.setattr(panel, "devicePixelRatioF", lambda: dpr)
+
+    panel._load_placeholder()
+    panel.set_placeholder()
+
+    expected_phys = int(round(panel._cover_px * dpr))
+    assert panel._placeholder_pixmap.width() == expected_phys
+    assert panel._placeholder_pixmap.height() == expected_phys
+
+    baked = panel._baked_cover
+    assert baked is not None and not baked.isNull()
+    assert baked.width() == expected_phys
+    assert baked.height() == expected_phys
+
+    img = baked.toImage()
+    for rx, ry in [(0.5, 0.5), (0.8, 0.8), (0.85, 0.2), (0.2, 0.85)]:
+        px = int(expected_phys * rx)
+        py = int(expected_phys * ry)
+        assert img.pixelColor(px, py).alpha() == 255
+
+    host.close()

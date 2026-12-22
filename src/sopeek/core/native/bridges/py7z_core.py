@@ -913,7 +913,13 @@ class Py7zCore:
         skipped = 0
         for item in entries or []:
             text = str(item or "").strip().replace("\\", "/")
-            if not text or contains_injection_chars(text):
+            if (
+                not text
+                or contains_injection_chars(text)
+                or text.startswith(("-", "@", "/"))
+                or ".." in text.split("/")
+                or (len(text) >= 2 and text[1] == ":")
+            ):
                 skipped += 1
                 continue
             patterns.append(text)
@@ -923,7 +929,10 @@ class Py7zCore:
         if skipped:
             result["errors"].append(f"已跳过 {skipped} 个不合法条目")
 
-        args = ["x", archive_path, f"-o{output_dir}", "-y", "-aou"] + patterns
+        args = ["x", archive_path, f"-o{output_dir}", "-y", "-aou"]
+        if patterns:
+            args.append("--")
+            args.extend(patterns)
         effective_timeout = (
             timeout if timeout is not None else self.DEFAULT_EXTRACT_TIMEOUT
         )

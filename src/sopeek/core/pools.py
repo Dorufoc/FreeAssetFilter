@@ -152,8 +152,17 @@ def _ensure_named(pool_name: str) -> None:
     _NAMED.done = True
 
 
+_INFLIGHT: set["_NamedRunnable"] = set()
+
+
 class _NamedRunnable(QRunnable):
-    """给内部 runnable 套一层线程命名（不改其语义）。"""
+    """给内部 runnable 套一层线程命名（不改其语义）。
+
+    PySide6 下 ``QThreadPool`` 启用 ``autoDelete=True`` 容易与 shiboken 垃圾回收
+    竞争导致双释放（Access Violation）；这里保持 ``setAutoDelete(False)``，改由
+    ``_INFLIGHT`` 在任务运行期间持有 Python 引用，``run()`` 结束时在 ``finally``
+    中立即释放，既无 UAF/双释放又零内存泄漏。
+    """
 
     def __init__(self, inner: QRunnable, pool_name: str) -> None:
         super().__init__()
@@ -162,8 +171,12 @@ class _NamedRunnable(QRunnable):
         self.setAutoDelete(False)
 
     def run(self) -> None:  # noqa: D102 - QRunnable 接口
-        _ensure_named(self._pool_name)
-        self._inner.run()
+        try:
+            _ensure_named(self._pool_name)
+            self._inner.run()
+        finally:
+            with _LOCK:
+                _INFLIGHT.discard(self)
 
 
 def pool(name: str = "interactive") -> QThreadPool:
@@ -201,7 +214,10 @@ def start(
         pool_name: 目标池名。
         priority: Qt 队列内优先级（越大越先出队；对已运行任务无抢占效果）。
     """
-    pool(pool_name).start(_NamedRunnable(runnable, pool_name), priority)
+    wrapper = _NamedRunnable(runnable, pool_name)
+    with _LOCK:
+        _INFLIGHT.add(wrapper)
+    pool(pool_name).start(wrapper, priority)
 
 
 def executor(name: str = "io") -> ThreadPoolExecutor:

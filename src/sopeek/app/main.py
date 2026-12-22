@@ -284,10 +284,11 @@ def _setup_windows_process() -> None:
     try:
         user32 = ctypes.windll.user32
         SetProcessDpiAwarenessContext = user32.SetProcessDpiAwarenessContext
-        SetProcessDpiAwarenessContext.restype = ctypes.c_void_p
+        SetProcessDpiAwarenessContext.restype = ctypes.c_bool
         SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
-        result = SetProcessDpiAwarenessContext(0x3)  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-        if result == 0:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+        result = SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        if not result:
             shcore = ctypes.windll.shcore
             SetProcessDpiAwareness = shcore.SetProcessDpiAwareness
             SetProcessDpiAwareness.restype = ctypes.c_long

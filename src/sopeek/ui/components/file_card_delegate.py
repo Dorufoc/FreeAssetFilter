@@ -112,9 +112,9 @@ _HOVER_ANIM_DURATION_MS: int = 120   # hover 覆盖层过渡时长（比状态�
 #: 它们每帧都会让整行卡片重绘（一次格子绘制 ~0.3ms，几十个可见格子就是
 #: 十几毫秒），按显示帧率（240Hz）跑会把主线程占满、交互延迟飙到 40ms+。
 #: 60Hz 对人眼已完全连贯，且让出时间给输入处理。
-_HOVER_FPS: float = 60.0
-#: 预览态渐变边框旋转的目标帧率（视觉上是缓慢旋转，60Hz 足够）。
-_DECOR_FPS: float = 60.0
+_HOVER_FPS: float = 120.0
+#: 预览态渐变边框旋转的目标帧率（120Hz 屏幕下顺滑旋转，60Hz 屏幕自动按面板节流）。
+_DECOR_FPS: float = 120.0
 #: hover 覆盖层动画中间帧的行缓存进度量化级数（1/64 步长，覆盖层最大 alpha
 #: 仅约 0.247，量化误差不可见）。
 _HOVER_CACHE_STEPS: int = 64
@@ -1937,18 +1937,29 @@ class FileCardDelegate(QStyledItemDelegate):
 
     def _on_model_data_changed(
         self,
-        _top_left: Optional[QModelIndex] = None,
-        _bottom_right: Optional[QModelIndex] = None,
+        top_left: Optional[QModelIndex] = None,
+        bottom_right: Optional[QModelIndex] = None,
         roles: Optional[list] = None,
     ) -> None:
-        """模型数据变化：行数据缓存无条件失效，sizeHint 缓存仅宽度相关时失效。
-
-        行数据缓存（``_info_cache``）必须对**任何**角色失效：缩略图到位时模型
-        只发 ``[IconPixmapRole]``，若跟着 sizeHint 一起只认 ``CardWidthRole``，
-        就会出现「缩略图已生成、可视行却一直是占位图标，滚动或重新导航才刷
-        新」的问题。sizeHint 只受卡片宽度影响，仍按角色过滤。
-        """
-        self._info_cache.clear()
+        """模型数据变化：按行区间局部失效行缓存，sizeHint 缓存仅宽度相关时失效。"""
+        if (
+            top_left is not None
+            and bottom_right is not None
+            and top_left.isValid()
+            and bottom_right.isValid()
+        ):
+            r0 = top_left.row()
+            r1 = bottom_right.row()
+            if r0 <= r1:
+                if (r1 - r0 + 1) >= len(self._info_cache):
+                    self._info_cache.clear()
+                else:
+                    for row in range(r0, r1 + 1):
+                        self._info_cache.pop(row, None)
+            else:
+                self._info_cache.clear()
+        else:
+            self._info_cache.clear()
         if roles and CardWidthRole not in roles:
             return
         self._size_hint_cache.clear()
@@ -2160,6 +2171,12 @@ class FileCardDelegate(QStyledItemDelegate):
         offset_y = round(card_rect.y() - origin_y, 4)
         paint_offset_x = card_rect.x() - origin_x
         paint_offset_y = card_rect.y() - origin_y
+        icon_pixmap = file_info.get("icon_pixmap")
+        icon_key = (
+            int(icon_pixmap.cacheKey())
+            if isinstance(icon_pixmap, QPixmap) and not icon_pixmap.isNull()
+            else id(icon_pixmap)
+        )
         key = (
             index.row(),
             file_info.get("path", ""),
@@ -2169,8 +2186,8 @@ class FileCardDelegate(QStyledItemDelegate):
             file_info.get("suffix", ""),
             bool(file_info.get("is_drive", False)),
             file_info.get("usage_ratio"),
-            # 图标/缩略图异步到达后必须重画，故把 pixmap 身份纳入缓存键
-            id(file_info.get("icon_pixmap")),
+            # 图标/缩略图异步到达后必须重画，使用 QPixmap.cacheKey 避免地址复用串图
+            icon_key,
             round(width, 1),
             round(height, 1),
             offset_x,

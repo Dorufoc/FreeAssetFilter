@@ -630,7 +630,12 @@ class _EdgeHitTestPassthroughFilter(QAbstractNativeEventFilter):
             return False, 0
 
         window = self._window
-        main_hwnd = int(window.winId())
+        try:
+            main_hwnd = int(window.internalWinId() or 0)
+        except RuntimeError:
+            return False, 0
+        if not main_hwnd:
+            return False, 0
         hwnd = int(msg.hWnd)
         if hwnd == main_hwnd:
             # 主窗口自身的命中测试交给本地无边框基类 nativeEvent 处理
@@ -6850,8 +6855,8 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
     def moveEvent(self, event: QMoveEvent) -> None:
         """窗口移动事件"""
         super().moveEvent(event)
-        # 通知 MicaBackgroundWidget 刷新
-        if self._mica_background is not None:
+        # 通知 MicaBackgroundWidget 刷新（仅在云母层可见时，避免隐藏层空耗）
+        if self._mica_background is not None and self._mica_background.isVisible():
             self._mica_background.handle_window_move()
         # 注意：不把移动事件转发给自定义图像层与简约层——图像/渐变固定于
         # 窗口客户区、不随窗口屏幕位置偏移或重新裁切（这是与云母按屏幕位置

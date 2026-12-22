@@ -174,6 +174,9 @@ class StyledCoverBackground(QWidget):
         self._cached_pixmap: Optional[QPixmap] = None
         self._cached_rect: QRect = QRect()
         self._cache_key: tuple[int, int, int, int] | None = None
+        # 工作分辨率（≤512px）模糊图缓存：窗口缩放时直接复用，避免每帧重跑 Pillow 高斯模糊
+        self._blurred_work_pixmap: Optional[QPixmap] = None
+        self._blurred_work_key: tuple[int, int, int, float] | None = None
 
         # 切歌平滑交叉淡入淡出状态（仅过渡期 480ms 内启用心跳，静止 0 开销）
         self._prev_pixmap: Optional[QPixmap] = None
@@ -400,15 +403,24 @@ class StyledCoverBackground(QWidget):
 
         # 真实高斯在中等工作分辨率上烘焙，再平滑放大到物理像素：
         # 避免旧实现「缩到几十分之一再放大」造成的块状伪影。
+        # 按 (封面 cacheKey, 工作尺寸, sigma) 复用工作模糊图，窗口缩放不重复跑 Pillow 高斯。
         work_factor = min(1.0, _WORK_MAX / float(max(target_w, target_h)))
         work_w = max(1, int(round(target_w * work_factor)))
         work_h = max(1, int(round(target_h * work_factor)))
-        blurred = _gaussian_blur_pixmap(
-            self._cover_source,
-            work_w,
-            work_h,
-            sigma * work_factor,
-        )
+        work_sigma = round(sigma * work_factor, 2)
+        work_key = (int(self._cover_source.cacheKey()), work_w, work_h, work_sigma)
+        if work_key == self._blurred_work_key and self._blurred_work_pixmap is not None:
+            blurred = self._blurred_work_pixmap
+        else:
+            blurred = _gaussian_blur_pixmap(
+                self._cover_source,
+                work_w,
+                work_h,
+                sigma * work_factor,
+            )
+            if blurred is not None and not blurred.isNull():
+                self._blurred_work_pixmap = blurred
+                self._blurred_work_key = work_key
 
         physical_w = max(1, int(round(target_w * dpr)))
         physical_h = max(1, int(round(target_h * dpr)))

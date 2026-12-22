@@ -302,11 +302,14 @@ class ThumbnailManager:
 
     _instance = None
     _initialized = False
+    _instance_lock = threading.Lock()
 
     def __new__(cls, *args, **kwargs):
-        """单例模式"""
+        """单例模式（线程安全）"""
         if cls._instance is None:
-            cls._instance = super().__new__(cls)
+            with cls._instance_lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
         return cls._instance
 
     def __init__(self, dpi_scale: float = 1.0):
@@ -316,12 +319,13 @@ class ThumbnailManager:
         Args:
             dpi_scale: DPI缩放因子，默认为1.0
         """
-        if ThumbnailManager._initialized:
-            # 更新DPI缩放因子
-            self.dpi_scale = dpi_scale
-            return
+        with ThumbnailManager._instance_lock:
+            if ThumbnailManager._initialized:
+                # 更新DPI缩放因子
+                self.dpi_scale = dpi_scale
+                return
 
-        ThumbnailManager._initialized = True
+            ThumbnailManager._initialized = True
         self.dpi_scale = dpi_scale
 
         # 缩略图缓存目录
@@ -358,7 +362,7 @@ class ThumbnailManager:
         # SVG 渲染缓存：file_path -> SvgRenderCacheEntry
         self._svg_render_cache: OrderedDict[str, SvgRenderCacheEntry] = OrderedDict()
         self._svg_cache_lock = threading.Lock()
-        self._path_exists_cache: dict[str, tuple[bool, float]] = {}
+        self._path_exists_cache: OrderedDict[str, tuple[bool, float]] = OrderedDict()
         self._path_exists_cache_lock = threading.Lock()
         # 透明通道嗅探结果：file_path -> (mtime_ns, 是否带 alpha)。
         # 生成批处理会对同一文件多次询问（入队、批量失败回退、单张补算），
@@ -523,13 +527,9 @@ class ThumbnailManager:
         exists = os.path.exists(path)
         with self._path_exists_cache_lock:
             self._path_exists_cache[path] = (exists, now)
-            if len(self._path_exists_cache) > self.PATH_EXISTS_CACHE_MAX_ENTRIES:
-                stale_keys = sorted(
-                    self._path_exists_cache,
-                    key=lambda key: self._path_exists_cache[key][1],
-                )[: len(self._path_exists_cache) - self.PATH_EXISTS_CACHE_MAX_ENTRIES]
-                for stale_key in stale_keys:
-                    self._path_exists_cache.pop(stale_key, None)
+            self._path_exists_cache.move_to_end(path)
+            while len(self._path_exists_cache) > self.PATH_EXISTS_CACHE_MAX_ENTRIES:
+                self._path_exists_cache.popitem(last=False)
         return exists
 
     def _set_cached_path_exists(self, path: str, exists: bool) -> None:
@@ -538,13 +538,9 @@ class ThumbnailManager:
             return
         with self._path_exists_cache_lock:
             self._path_exists_cache[path] = (exists, time.monotonic())
-            if len(self._path_exists_cache) > self.PATH_EXISTS_CACHE_MAX_ENTRIES:
-                stale_keys = sorted(
-                    self._path_exists_cache,
-                    key=lambda key: self._path_exists_cache[key][1],
-                )[: len(self._path_exists_cache) - self.PATH_EXISTS_CACHE_MAX_ENTRIES]
-                for stale_key in stale_keys:
-                    self._path_exists_cache.pop(stale_key, None)
+            self._path_exists_cache.move_to_end(path)
+            while len(self._path_exists_cache) > self.PATH_EXISTS_CACHE_MAX_ENTRIES:
+                self._path_exists_cache.popitem(last=False)
 
     def _clear_path_exists_cache(self) -> None:
         """清空存在性缓存。"""

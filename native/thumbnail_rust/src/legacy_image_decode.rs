@@ -10,29 +10,43 @@
 //! 的使用）。todo 7 的 `infra/registry.rs` 与 todo 24 的 `t2/t2_ffmpeg.rs`
 //! 均引用本模块作为回退接线。
 
+use std::io::Cursor;
+
+use image::io::Limits;
+use image::ImageReader;
+
 use crate::STATUS_DECODE_FAILED;
 
-/// 以 image crate 打开路径图像、缩放至目标尺寸并转为 RGBA8。
-///
-/// 原出自 `lib.rs`（todo 1 抽取搬迁，逻辑未改）；todo 26 随 image crate 一并移除。
+fn safe_image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits
+}
+
+/// 以 image crate 打开路径图像、缩放至目标尺寸并转为 RGBA8（带维度与内存上限防图像炸弹）。
 pub(crate) fn decode_with_image_crate(
     path: &str,
     width: u32,
     height: u32,
 ) -> Result<(Vec<u8>, u32, u32), i32> {
-    let input = image::open(path).map_err(|_| STATUS_DECODE_FAILED)?;
+    let mut reader = ImageReader::open(path).map_err(|_| STATUS_DECODE_FAILED)?;
+    reader.limits(safe_image_limits());
+    let input = reader.decode().map_err(|_| STATUS_DECODE_FAILED)?;
     let resized = input.thumbnail(width, height).to_rgba8();
     let rw = resized.width();
     let rh = resized.height();
     Ok((resized.into_raw(), rw, rh))
 }
 
-/// 以 image crate 从内存字节解码为 RGBA8（不缩放）。
-///
-/// 原出自 `lib.rs`（todo 1 抽取搬迁，逻辑未改）；todo 26 随 image crate 一并移除，
-/// 届时视频 MJPEG 输出改经 `decoders/jpeg.rs` 解码。
+/// 以 image crate 从内存字节解码为 RGBA8（不缩放，带维度与内存上限防图像炸弹）。
 pub(crate) fn decode_image_bytes_to_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), i32> {
-    let input = image::load_from_memory(bytes).map_err(|_| STATUS_DECODE_FAILED)?;
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| STATUS_DECODE_FAILED)?;
+    reader.limits(safe_image_limits());
+    let input = reader.decode().map_err(|_| STATUS_DECODE_FAILED)?;
     let rgba = input.to_rgba8();
     let rw = rgba.width();
     let rh = rgba.height();

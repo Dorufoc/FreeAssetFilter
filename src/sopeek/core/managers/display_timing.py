@@ -160,11 +160,11 @@ class DisplayTiming(QObject):
                 handle.screenChanged.connect(self._on_screen_changed)
             except (RuntimeError, TypeError):
                 pass
-        self.refresh()
+        self.refresh(force=True)
 
     def _on_screen_changed(self, _screen: Optional[QScreen]) -> None:
         """窗口跨屏后立即重采样（不等轮询）。"""
-        self.refresh()
+        self.refresh(force=True)
 
     def refresh(self, force: bool = False) -> float:
         """重新采样并广播变化。

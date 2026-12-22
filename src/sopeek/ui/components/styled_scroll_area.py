@@ -312,7 +312,7 @@ class StyledScrollArea(QScrollArea):
         "overshoot_drag_distance": 0.0,
         "overshoot_scroll_distance": 0.0,
         "overshoot_scroll_time": 0.0,
-        "frame_rate": QScrollerProperties.Fps60,
+        "frame_rate": QScrollerProperties.Standard,
     }
 
     IOS_LIKE_PROFILE = {
@@ -325,7 +325,7 @@ class StyledScrollArea(QScrollArea):
         "overshoot_drag_distance": 0.0,
         "overshoot_scroll_distance": 0.0,
         "overshoot_scroll_time": 0.0,
-        "frame_rate": QScrollerProperties.Fps60,
+        "frame_rate": QScrollerProperties.Standard,
     }
 
     QUICK_PROFILE = {
@@ -338,7 +338,7 @@ class StyledScrollArea(QScrollArea):
         "overshoot_drag_distance": 0.0,
         "overshoot_scroll_distance": 0.0,
         "overshoot_scroll_time": 0.0,
-        "frame_rate": QScrollerProperties.Fps60,
+        "frame_rate": QScrollerProperties.Standard,
     }
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -459,8 +459,14 @@ class StyledScrollArea(QScrollArea):
         """Apply smooth scrolling and touch gestures to an existing QScrollArea."""
         if not isinstance(scroll_area, QScrollArea):
             return None
-        scroll_area.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
-        scroll_area.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        if isinstance(scroll_area, QAbstractItemView):
+            scroll_area.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+            scroll_area.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        else:
+            if scroll_area.horizontalScrollBar() is not None:
+                scroll_area.horizontalScrollBar().setSingleStep(1)
+            if scroll_area.verticalScrollBar() is not None:
+                scroll_area.verticalScrollBar().setSingleStep(1)
         StyledScrollArea.apply_to(scroll_area, enable_mouse_drag, profile=profile)
         return scroll_area
 
@@ -878,10 +884,14 @@ class _WheelSmoothScrollFilter(QObject):
             start_value = animation.currentValue() if animation.currentValue() is not None else scrollbar.value()
             animation.stop()
 
-        animation = QPropertyAnimation(scrollbar, b"value", self)
+        if animation is None or animation.targetObject() is not scrollbar:
+            if animation is not None:
+                animation.deleteLater()
+            animation = QPropertyAnimation(scrollbar, b"value", self)
+            animation.setEasingCurve(QEasingCurve.OutQuad)
+            setattr(self, animation_attr, animation)
+
         animation.setDuration(self._duration)
-        animation.setEasingCurve(QEasingCurve.OutQuad)
         animation.setStartValue(int(start_value))
         animation.setEndValue(int(target_value))
-        setattr(self, animation_attr, animation)
         animation.start()

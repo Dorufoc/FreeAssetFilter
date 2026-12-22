@@ -251,13 +251,12 @@ HRESULT FolderFromShellWindows(std::wstring& path) {
             }
             browser->Release();
             ++mapped;
-            if (candidate.empty()) {
-                continue;
-            }
-            if (matches_foreground) {
-                path = candidate;
-            } else if (first_candidate.empty()) {
-                first_candidate = candidate;
+            if (!candidate.empty()) {
+                if (matches_foreground) {
+                    path = candidate;
+                } else if (first_candidate.empty()) {
+                    first_candidate = candidate;
+                }
             }
         }
         dispatch->Release();
@@ -317,7 +316,32 @@ void LogInvocation(const wchar_t* entry, const std::wstring& detail, HRESULT hr)
 
 
 std::wstring QuoteArgument(const std::wstring& value) {
-    return L"\"" + value + L"\"";
+    // 严格遵循 Win32 CommandLineToArgvW 转义规则：
+    // 遇到 '"' 前翻倍紧邻反斜杠，闭合 '"' 前翻倍尾部反斜杠（修复 C:\ 等盘符根目录）。
+    std::wstring out;
+    out.reserve(value.size() + 8);
+    out.push_back(L'"');
+    size_t backslashes = 0;
+    for (wchar_t ch : value) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            if (backslashes > 0) {
+                out.append(backslashes, L'\\');
+                backslashes = 0;
+            }
+            out.push_back(ch);
+        }
+    }
+    if (backslashes > 0) {
+        out.append(backslashes * 2, L'\\');
+    }
+    out.push_back(L'"');
+    return out;
 }
 
 HRESULT LaunchSopeek(const std::wstring& path) {
@@ -349,10 +373,8 @@ HRESULT LaunchSopeek(const std::wstring& path) {
 class SopeekExplorerCommand final : public IExplorerCommand, public IObjectWithSite {
 public:
     SopeekExplorerCommand(bool folder_command, const CLSID& command_clsid)
-        : folder_command_(folder_command), command_clsid_(command_clsid) {
-        // COM 引用计数从 1 起算：DllGetClassObject/CreateInstance 会先
-        // QueryInterface（AddRef）再把本地引用 Release 掉，调用方手里仍留 1。
-        InterlockedIncrement(&g_lock_count);
+        : folder_command_(folder_command), command_clsid_(command_clsid), ref_count_(1) {
+        // 每个实例独立维护 ref_count_，模块生命周期仅追踪 g_object_count。
         InterlockedIncrement(&g_object_count);
     }
 
@@ -378,12 +400,11 @@ public:
         return E_NOINTERFACE;
     }
 
-    IFACEMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&g_lock_count)); }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&ref_count_)); }
 
     IFACEMETHODIMP_(ULONG) Release() override {
-        const ULONG remaining = static_cast<ULONG>(InterlockedDecrement(&g_lock_count));
+        const ULONG remaining = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
         if (remaining == 0) {
-            InterlockedDecrement(&g_object_count);
             delete this;
         }
         return remaining;
@@ -471,13 +492,13 @@ public:
 
     // IObjectWithSite
     IFACEMETHODIMP SetSite(IUnknown* site) override {
-        if (site_ != nullptr) {
-            site_->Release();
-            site_ = nullptr;
+        if (site != nullptr) {
+            site->AddRef();
         }
+        IUnknown* previous = site_;
         site_ = site;
-        if (site_ != nullptr) {
-            site_->AddRef();
+        if (previous != nullptr) {
+            previous->Release();
         }
         return S_OK;
     }
@@ -499,19 +520,19 @@ private:
             site_->Release();
             site_ = nullptr;
         }
+        InterlockedDecrement(&g_object_count);
     }
 
     bool folder_command_;
     CLSID command_clsid_;
+    volatile LONG ref_count_;
     IUnknown* site_ = nullptr;
 };
 
 class SopeekClassFactory final : public IClassFactory {
 public:
     SopeekClassFactory(bool folder_command, const CLSID& command_clsid)
-        : folder_command_(folder_command), command_clsid_(command_clsid) {
-        // 与命令对象一致：构造函数即持有一个引用（见 SopeekExplorerCommand）。
-        InterlockedIncrement(&g_lock_count);
+        : folder_command_(folder_command), command_clsid_(command_clsid), ref_count_(1) {
         InterlockedIncrement(&g_object_count);
     }
 
@@ -531,12 +552,11 @@ public:
         return E_NOINTERFACE;
     }
 
-    IFACEMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&g_lock_count)); }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&ref_count_)); }
 
     IFACEMETHODIMP_(ULONG) Release() override {
-        const ULONG remaining = static_cast<ULONG>(InterlockedDecrement(&g_lock_count));
+        const ULONG remaining = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
         if (remaining == 0) {
-            InterlockedDecrement(&g_object_count);
             delete this;
         }
         return remaining;
@@ -557,18 +577,21 @@ public:
 
     IFACEMETHODIMP LockServer(BOOL lock) override {
         if (lock) {
-            InterlockedIncrement(&g_object_count);
+            InterlockedIncrement(&g_lock_count);
         } else {
-            InterlockedDecrement(&g_object_count);
+            InterlockedDecrement(&g_lock_count);
         }
         return S_OK;
     }
 
 private:
-    ~SopeekClassFactory() = default;
+    ~SopeekClassFactory() {
+        InterlockedDecrement(&g_object_count);
+    }
 
     bool folder_command_;
     CLSID command_clsid_;
+    volatile LONG ref_count_;
 };
 
 }  // namespace

@@ -119,22 +119,27 @@ static BOOL append_quoted(
     return TRUE;
 }
 
-/* Walk exe_dir upward (<=3 levels) for sopeek/app/main.py. */
+/* Walk exe_dir upward (<=3 levels) for src/sopeek/app/main.py or sopeek/app/main.py. */
 static BOOL find_project_root(const wchar_t *exe_dir,
                               wchar_t *root, DWORD root_cap) {
-    static const wchar_t *marker =
-        L"sopeek\\app\\main.py";
+    static const wchar_t *markers[] = {
+        L"src\\sopeek\\app\\main.py",
+        L"sopeek\\app\\main.py"
+    };
     wchar_t cur[MAX_PATH];
     int up;
     size_t n = wcslen(exe_dir);
     if (n + 1 > MAX_PATH) return FALSE;
     wcscpy_s(cur, MAX_PATH, exe_dir);
     for (up = 0; up <= 3; up++) {
-        wchar_t probe[MAX_PATH];
-        _snwprintf_s(probe, MAX_PATH, _TRUNCATE, L"%s\\%s", cur, marker);
-        if (GetFileAttributesW(probe) != INVALID_FILE_ATTRIBUTES) {
-            wcsncpy_s(root, root_cap, cur, _TRUNCATE);
-            return TRUE;
+        int m;
+        for (m = 0; m < 2; m++) {
+            wchar_t probe[MAX_PATH];
+            _snwprintf_s(probe, MAX_PATH, _TRUNCATE, L"%s\\%s", cur, markers[m]);
+            if (GetFileAttributesW(probe) != INVALID_FILE_ATTRIBUTES) {
+                wcsncpy_s(root, root_cap, cur, _TRUNCATE);
+                return TRUE;
+            }
         }
         /* Strip one trailing component. */
         {
@@ -234,7 +239,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev,
     find_project_root(exe_dir, root, MAX_PATH);
     wcsncpy_s(work_dir, MAX_PATH, root, _TRUNCATE);
 
-    /* Test/QA override: full child command line from the environment. */
+#ifdef SPK_ENABLE_TEST_OVERRIDE
+    /* Test/QA override: full child command line from the environment (disabled in production). */
     {
         DWORD need = GetEnvironmentVariableW(L"SPK_LAUNCHER_CMD", NULL, 0);
         if (need > 1 && need <= CMDLINE_CAP) {
@@ -245,6 +251,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev,
             goto spawn;
         }
     }
+#endif
 
     /* Preferred target: installed/frozen app exe next to (or above) us. */
     if (find_app_exe(exe_dir, app_exe, MAX_PATH) &&
@@ -261,16 +268,19 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev,
         wchar_t venv_py[MAX_PATH];
 
         /* 1) explicit env, 2) repo .venv, 3) PATH `python`. */
-        if (GetEnvironmentVariableW(
-                L"SPK_PYTHON", python, MAX_PATH) > 0) {
-            /* use as-is */
-        } else {
-            _snwprintf_s(venv_py, MAX_PATH, _TRUNCATE,
-                         L"%s\\.venv\\Scripts\\python.exe", root);
-            if (file_exists(venv_py)) {
-                wcsncpy_s(python, MAX_PATH, venv_py, _TRUNCATE);
+        {
+            DWORD py_len = GetEnvironmentVariableW(
+                L"SPK_PYTHON", python, MAX_PATH);
+            if (py_len > 0 && py_len < MAX_PATH) {
+                /* use as-is */
             } else {
-                wcsncpy_s(python, MAX_PATH, L"python", _TRUNCATE);
+                _snwprintf_s(venv_py, MAX_PATH, _TRUNCATE,
+                             L"%s\\.venv\\Scripts\\python.exe", root);
+                if (file_exists(venv_py)) {
+                    wcsncpy_s(python, MAX_PATH, venv_py, _TRUNCATE);
+                } else {
+                    wcsncpy_s(python, MAX_PATH, L"python", _TRUNCATE);
+                }
             }
         }
         if (!append_quoted(cmdline, CMDLINE_CAP, &cmdlen, python))

@@ -90,37 +90,79 @@ fn copy_file_with_stat(src: &Path, dst: &Path) -> std::io::Result<u64> {
 /// ——Windows 只读目录无法写 mtime，临时清只读后由源权限恢复（Unix 中间态瞬时）。
 #[allow(clippy::permissions_set_readonly_false)]
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    let mut subdirs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let src_entry = entry.path();
-        let dst_entry = dst.join(entry.file_name());
-        // metadata 跟随符号链接：symlink→目录 也按目录递归（copytree symlinks=False）。
-        let meta = std::fs::metadata(&src_entry)?;
-        if meta.is_dir() {
-            subdirs.push((src_entry, dst_entry));
-        } else {
-            copy_file_with_stat(&src_entry, &dst_entry)?;
-        }
-    }
-    for (s, d) in subdirs {
-        copy_tree(&s, &d)?;
-    }
-    // 后序目录元数据（尽力而为；同文件：先临时清只读再写 mtime，最后恢复权限）。
-    if let Ok(meta) = std::fs::metadata(src) {
-        if let Ok(mut perm) = std::fs::metadata(dst).map(|m| m.permissions()) {
-            if perm.readonly() {
-                perm.set_readonly(false);
-                let _ = std::fs::set_permissions(dst, perm);
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let src_canon = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    if let Ok(dst_parent_canon) = dst.parent().map(std::fs::canonicalize).transpose() {
+        if let Some(parent_canon) = dst_parent_canon {
+            if parent_canon.starts_with(&src_canon) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "cannot copy directory into its own subdirectory",
+                ));
             }
         }
-        if let Ok(mtime) = meta.modified() {
-            let _ = filetime::set_file_mtime(dst, filetime::FileTime::from_system_time(mtime));
-        }
-        let _ = std::fs::set_permissions(dst, meta.permissions());
     }
-    Ok(())
+    copy_tree_inner(src, dst, &mut visited, 0)
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn copy_tree_inner(
+    src: &Path,
+    dst: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) -> std::io::Result<()> {
+    const MAX_COPY_DEPTH: usize = 64;
+    if depth > MAX_COPY_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "directory nesting depth exceeds limit",
+        ));
+    }
+    let canon = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    if !visited.insert(canon.clone()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "symlink or junction cycle detected",
+        ));
+    }
+
+    let result = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(dst)?;
+        let mut subdirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let src_entry = entry.path();
+            let dst_entry = dst.join(entry.file_name());
+            // metadata 跟随符号链接：symlink→目录 也按目录递归（copytree symlinks=False）。
+            let meta = std::fs::metadata(&src_entry)?;
+            if meta.is_dir() {
+                subdirs.push((src_entry, dst_entry));
+            } else {
+                copy_file_with_stat(&src_entry, &dst_entry)?;
+            }
+        }
+        for (s, d) in subdirs {
+            copy_tree_inner(&s, &d, visited, depth + 1)?;
+        }
+        // 后序目录元数据（尽力而为；同文件：先临时清只读再写 mtime，最后恢复权限）。
+        if let Ok(meta) = std::fs::metadata(src) {
+            if let Ok(mut perm) = std::fs::metadata(dst).map(|m| m.permissions()) {
+                if perm.readonly() {
+                    perm.set_readonly(false);
+                    let _ = std::fs::set_permissions(dst, perm);
+                }
+            }
+            if let Ok(mtime) = meta.modified() {
+                let _ = filetime::set_file_mtime(dst, filetime::FileTime::from_system_time(mtime));
+            }
+            let _ = std::fs::set_permissions(dst, meta.permissions());
+        }
+        Ok(())
+    })();
+
+    visited.remove(&canon);
+    result
 }
 
 /// 复制单个源（文件或目录）到 `dest_dir` 下（目标名 = 源文件名）。

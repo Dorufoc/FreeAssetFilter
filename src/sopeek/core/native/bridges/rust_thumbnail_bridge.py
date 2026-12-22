@@ -528,15 +528,16 @@ class RustThumbnailBridge:
             return None
         try:
             result = self._dll.native_generate_thumbnail(file_path.encode("utf-8"), int(width), int(height))
-            if result.status != 0 or not result.data or result.len <= 0:
-                debug(f"生成 RGBA 失败: status={result.status}, data={result.data}, len={result.len}")
+            try:
+                if result.status != 0 or not result.data or result.len <= 0:
+                    debug(f"生成 RGBA 失败: status={result.status}, data={result.data}, len={result.len}")
+                    return None
+                raw = ctypes.string_at(result.data, result.len)
+                channels = int(result.channels) if result.channels else 4
+                w = int(result.width)
+                h = int(result.height)
+            finally:
                 self._free_result(result)
-                return None
-            raw = ctypes.string_at(result.data, result.len)
-            channels = int(result.channels) if result.channels else 4
-            w = int(result.width)
-            h = int(result.height)
-            self._free_result(result)
             debug(f"生成 RGBA 成功: {file_path}, 尺寸 {w}x{h}, 通道 {channels}")
             return raw, w, h, channels
         except Exception as e:  # noqa: BLE001  # broad catch intentional at ctypes FFI boundary
@@ -582,13 +583,14 @@ class RustThumbnailBridge:
         try:
             func = getattr(self._dll, dll_func_name)
             result = func(file_path.encode("utf-8"), int(width), int(height))
-            status = int(result.status)
-            if status != STATUS_OK or not result.data or result.len <= 0:
-                debug(f"{log_label}失败: status={status}")
+            try:
+                status = int(result.status)
+                if status != STATUS_OK or not result.data or result.len <= 0:
+                    debug(f"{log_label}失败: status={status}")
+                    return None, status
+                payload = ctypes.string_at(result.data, result.len)
+            finally:
                 self._free_result(result)
-                return None, status
-            payload = ctypes.string_at(result.data, result.len)
-            self._free_result(result)
             debug(f"{log_label}成功: {file_path}, 大小 {len(payload)} bytes")
             return payload, STATUS_OK
         except Exception as e:  # noqa: BLE001  # broad catch intentional at ctypes FFI boundary
@@ -635,16 +637,17 @@ class RustThumbnailBridge:
             return None, STATUS_INVALID_ARG
         try:
             result = self._dll.native_generate_thumbnail(file_path.encode("utf-8"), int(width), int(height))
-            status = int(result.status)
-            if status != STATUS_OK or not result.data or result.len <= 0:
-                debug(f"生成 RGBA(带状态) 失败: status={status}")
+            try:
+                status = int(result.status)
+                if status != STATUS_OK or not result.data or result.len <= 0:
+                    debug(f"生成 RGBA(带状态) 失败: status={status}")
+                    return None, status
+                raw = ctypes.string_at(result.data, result.len)
+                channels = int(result.channels) if result.channels else 4
+                w = int(result.width)
+                h = int(result.height)
+            finally:
                 self._free_result(result)
-                return None, status
-            raw = ctypes.string_at(result.data, result.len)
-            channels = int(result.channels) if result.channels else 4
-            w = int(result.width)
-            h = int(result.height)
-            self._free_result(result)
             debug(f"生成 RGBA(带状态) 成功: {file_path}, 尺寸 {w}x{h}, 通道 {channels}")
             return (raw, w, h, channels), STATUS_OK
         except Exception as e:  # noqa: BLE001  # broad catch intentional at ctypes FFI boundary
@@ -661,12 +664,13 @@ class RustThumbnailBridge:
             return None
         try:
             result = self._dll.native_generate_thumbnail_jpeg(file_path.encode("utf-8"), int(width), int(height))
-            if result.status != 0 or not result.data or result.len <= 0:
-                debug(f"生成 JPEG 失败: status={result.status}")
+            try:
+                if result.status != 0 or not result.data or result.len <= 0:
+                    debug(f"生成 JPEG 失败: status={result.status}")
+                    return None
+                jpeg_bytes = ctypes.string_at(result.data, result.len)
+            finally:
                 self._free_result(result)
-                return None
-            jpeg_bytes = ctypes.string_at(result.data, result.len)
-            self._free_result(result)
             debug(f"生成 JPEG 成功: {file_path}, 大小 {len(jpeg_bytes)} bytes")
             return jpeg_bytes
         except Exception as e:  # noqa: BLE001  # broad catch intentional at ctypes FFI boundary
@@ -683,12 +687,13 @@ class RustThumbnailBridge:
             return None
         try:
             result = self._dll.native_generate_thumbnail_jpg(file_path.encode("utf-8"), int(width), int(height))
-            if result.status != 0 or not result.data or result.len <= 0:
-                debug(f"生成 JPG 失败: status={result.status}")
+            try:
+                if result.status != 0 or not result.data or result.len <= 0:
+                    debug(f"生成 JPG 失败: status={result.status}")
+                    return None
+                jpg_bytes = ctypes.string_at(result.data, result.len)
+            finally:
                 self._free_result(result)
-                return None
-            jpg_bytes = ctypes.string_at(result.data, result.len)
-            self._free_result(result)
             debug(f"生成 JPG 成功: {file_path}, 大小 {len(jpg_bytes)} bytes")
             return jpg_bytes
         except Exception as e:  # noqa: BLE001  # broad catch intentional at ctypes FFI boundary

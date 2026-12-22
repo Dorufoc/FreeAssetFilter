@@ -52,7 +52,10 @@ class AIFileContextService:
             raise ValueError("图像文件不可用")
         if suffix not in _IMAGE_EXTS:
             raise ValueError("仅支持 JPEG、PNG、GIF、WEBP 图像")
-        raw = file_path.read_bytes()
+        if file_path.stat().st_size > max_bytes:
+            raise ValueError("图像文件超过大小限制")
+        with file_path.open("rb") as handle:
+            raw = handle.read(max_bytes + 1)
         if len(raw) > max_bytes:
             raise ValueError("图像文件超过大小限制")
         mime = mimetypes.guess_type(file_path.name)[0] or "image/jpeg"

@@ -615,9 +615,16 @@ class _TypingDots(QWidget):
             self.DOT_SIZE * 3 + self.SPACING * 2,
             self.DOT_SIZE + 6,
         )
-        # 装饰性循环动画：用 60Hz 订阅（不占满面板帧率，避免常驻空转耗电）。
+        # 装饰性循环动画：用 60Hz 订阅（仅在可见时运行，隐藏自动注销避免后台空转）。
         self._callback_id = f"chat.typing_dots:{id(self)}"
+        self._subscribed = False
         self._started_at = time.monotonic()
+        self._subscribe_tick()
+
+    def _subscribe_tick(self) -> None:
+        if self._subscribed:
+            return
+        self._subscribed = True
         frame_scheduler().subscribe(
             self._callback_id,
             self._tick,
@@ -626,8 +633,24 @@ class _TypingDots(QWidget):
             owner=self,
         )
 
+    def _unsubscribe_tick(self) -> None:
+        if not self._subscribed:
+            return
+        self._subscribed = False
+        frame_scheduler().unsubscribe(self._callback_id)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._subscribe_tick()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._unsubscribe_tick()
+        super().hideEvent(event)
+
     def _tick(self) -> None:
         """按墙钟时间推进动画相位并重绘（帧率无关）。"""
+        if not self.isVisible():
+            return
         elapsed_ms = (time.monotonic() - self._started_at) * 1000.0
         self._phase = int(elapsed_ms) % self.CYCLE_MS
         self.update()
@@ -748,6 +771,7 @@ class _WrapBodyLabel(QLabel):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._max_text_width = 0
+        self.setTextFormat(Qt.PlainText)
         self.setWordWrap(True)
         self.setTextInteractionFlags(
             Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
@@ -801,11 +825,7 @@ class _WrapBodyLabel(QLabel):
         )
 
     def _line_count(self, width: int) -> int:
-        """估算给定宽度下的换行行数。
-
-        逐字符累加宽度并换行（与 Qt 对 CJK 的逐字换行一致）；仅用于把
-        ``line-height`` 口径换算成高度，绘制仍由 ``QLabel`` 负责，因此这里
-        多算一行只会让气泡略高一点，不会裁字。
+        """估算给定宽度下的换行行数（单次 C++ boundingRect + 缓存，避免 Python 逐字符 O(N^2) 度量）。
 
         Args:
             width: 可用宽度（像素）。
@@ -816,20 +836,21 @@ class _WrapBodyLabel(QLabel):
         text = self.text()
         if not text:
             return 1
+        w = max(1, int(width))
+        cache_key = (text, w, self.font().key())
+        cached = getattr(self, "_line_count_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         metrics = self.fontMetrics()
-        lines = 1
-        current = 0
-        for char in text:
-            if char == "\n":
-                lines += 1
-                current = 0
-                continue
-            advance = metrics.horizontalAdvance(char)
-            if current > 0 and current + advance > width:
-                lines += 1
-                current = advance
-            else:
-                current += advance
+        line_spacing = max(1, metrics.lineSpacing())
+        flags = int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap)
+        rect_h = metrics.boundingRect(0, 0, w, 1_000_000, flags, text).height()
+        lines = max(1, int(math.ceil(rect_h / float(line_spacing))))
+        # 显式尾随空行（如 "\n"）在 boundingRect 中可能被压缩，至少保证不低于换行数+1
+        explicit_lines = text.count("\n") + 1
+        if lines < explicit_lines:
+            lines = explicit_lines
+        self._line_count_cache = (cache_key, lines)
         return lines
 
     def _wrapped_height(self, width: int) -> int:
@@ -1548,7 +1569,8 @@ class StyledChatBubble(QFrame):
         项目禁止组件内直接 ``setStyleSheet``，一律走注册中心。
         """
         styled: List[Tuple[QWidget, Callable[[], str], str]] = []
-        if self._body is not None:
+        has_body = any(w is self._body for w, _, _ in self._styled)
+        if self._body is not None and not has_body:
             styled.append((self._body, self._body_qss, ""))
         styled.extend(self._styled)
         refreshed: List[Tuple[QWidget, Callable[[], str], str]] = []
@@ -1937,7 +1959,7 @@ class ChatMessageRow(QWidget):
             return StyledAIAvatarAccent(label, self.AVATAR_SIZE)
         return StyledAIAvatar(label, self.AVATAR_SIZE)
 
-    def set_max_width(self, viewport_width: int) -> None:
+    def set_max_width(self, viewport_width: int, *, activate_parent: bool = True) -> None:
         """按消息区视口宽度设置气泡最大宽度。
 
         换算规则对齐 HTML：气泡上限 = 视口宽 × 74%，再扣除头像直径与间距
@@ -1949,6 +1971,7 @@ class ChatMessageRow(QWidget):
 
         Args:
             viewport_width: 消息区视口宽度（像素）。
+            activate_parent: 是否立即同步激活父布局（批量设置多行时传 False 由外层统一激活）。
         """
         available = int(int(viewport_width) * MAX_WIDTH_RATIO)
         inner = available - self.AVATAR_SIZE - self.GAP
@@ -1960,10 +1983,11 @@ class ChatMessageRow(QWidget):
         if self._drawer is not None:
             self._drawer.setMaximumWidth(max(floor, inner) - SHADOW_MARGIN * 2)
         self.updateGeometry()
-        parent = self.parentWidget()
-        if parent is not None and parent.layout() is not None:
-            parent.layout().invalidate()
-            parent.layout().activate()
+        if activate_parent:
+            parent = self.parentWidget()
+            if parent is not None and parent.layout() is not None:
+                parent.layout().invalidate()
+                parent.layout().activate()
 
     # ------------------------------------------------------------------
     # 思考抽屉
@@ -2128,6 +2152,7 @@ class StyledReasoningDrawer(QWidget):
         body_layout.setContentsMargins(DRAWER_INDENT, 0, 0, 0)
         body_layout.setSpacing(0)
         self._label = QLabel("", self._body)
+        self._label.setTextFormat(Qt.PlainText)
         self._label.setWordWrap(True)
         self._label.setFont(self._body_font())
         self._label.setTextInteractionFlags(

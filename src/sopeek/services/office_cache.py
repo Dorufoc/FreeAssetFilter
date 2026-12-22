@@ -377,9 +377,15 @@ def put_cache(file_info: dict, pdf_path: Path) -> Path:
     cached = _cache_path(file_info, cache_dir)
     if cached is None:
         return pdf_path
+    tmp_path = cached.with_name(f".{cached.name}.{os.getpid()}.{id(file_info)}.tmp")
     try:
-        shutil.copy2(pdf_path, cached)
+        shutil.copy2(pdf_path, tmp_path)
+        os.replace(tmp_path, cached)
     except OSError as e:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         warning(f"[OfficeCache] 写入缓存失败，本次跳过缓存: {e}")
         return pdf_path
     return cached

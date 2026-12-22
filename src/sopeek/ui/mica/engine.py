@@ -651,15 +651,17 @@ def render_display(
 
     out = _resize_bilinear(src, tw, th)
 
-    if overlay - 1.0 < 1e-9:
-        # 预合成：先混合再量化，避免 Qt 绘制期的第二次透明度量化。
+    if overlay < 1.0 - 1e-9:
+        # 预合成：先混合再量化，避免 Qt 绘制期的第二次透明度量化（原地运算零额外缓冲）。
         o = float(overlay)
         s = np.asarray(surface_rgb, dtype=np.float32).reshape(1, 1, 3)
-        out = out * o + s * (1.0 - o)
+        out *= o
+        out += s * (1.0 - o)
 
     out += _dither_offsets(th, tw, _DITHER_AMP_DEFAULT, origin)
-
-    return np.clip(np.rint(out), 0.0, 255.0).astype(np.uint8)
+    np.rint(out, out=out)
+    np.clip(out, 0.0, 255.0, out=out)
+    return out.astype(np.uint8)
 
 
 def solid_field(request: BakeRequest, rgb: Tuple[int, int, int]) -> BakedField:

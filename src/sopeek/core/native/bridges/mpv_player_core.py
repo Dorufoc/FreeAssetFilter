@@ -157,8 +157,21 @@ MpvNodeList._fields_ = [
     ("keys", POINTER(c_char_p)),
 ]
 
+class MpvNodeUnion(ctypes.Union):
+    """libmpv mpv_node.u 联合体（按 format 成员解释对应字段）。"""
+
+    _fields_ = [
+        ("string", c_char_p),
+        ("flag", ctypes.c_int),
+        ("int64", c_int64),
+        ("double_", c_double),
+        ("list", POINTER(MpvNodeList)),
+        ("raw_ptr", c_void_p),
+    ]
+
+
 MpvNode._fields_ = [
-    ("u", c_void_p),  # union: string/double/int64/flag ptr or node list ptr — accessed by format
+    ("u", MpvNodeUnion),
     # mpv_node.format 真实类型为 4 字节 mpv_format 枚举（union 8 字节对齐使结构体
     # 尾部填充到 16 字节）。按真实宽度声明可避免 c_int64 把填充字节并入枚举值；
     # ctypes 计算的 size 仍为 16，与 C 侧一致（数组步长不变）。
@@ -177,20 +190,17 @@ def _deep_copy_mpv_node(node_ptr) -> Any:
         if fmt == MpvFormat.NONE:
             return None
         elif fmt == MpvFormat.STRING:
-            str_ptr = ctypes.cast(node.u, POINTER(c_char_p))
-            return str_ptr.contents.value.decode('utf-8') if str_ptr.contents.value else ""
+            return node.u.string.decode('utf-8', errors='replace') if node.u.string else ""
         elif fmt == MpvFormat.DOUBLE:
-            dbl_ptr = ctypes.cast(node.u, POINTER(c_double))
-            return dbl_ptr.contents.value
+            return float(node.u.double_)
         elif fmt == MpvFormat.INT64:
-            i64_ptr = ctypes.cast(node.u, POINTER(c_int64))
-            return i64_ptr.contents.value
+            return int(node.u.int64)
         elif fmt == MpvFormat.FLAG:
-            flag_ptr = ctypes.cast(node.u, POINTER(ctypes.c_int))
-            return bool(flag_ptr.contents.value)
+            return bool(node.u.flag)
         elif fmt == MpvFormat.NODE_ARRAY:
-            lst_ptr = ctypes.cast(node.u, POINTER(MpvNodeList))
-            lst = lst_ptr.contents
+            if not node.u.list:
+                return []
+            lst = node.u.list.contents
             result: list = []
             for i in range(lst.num):
                 child_ptr = ctypes.cast(
@@ -201,15 +211,16 @@ def _deep_copy_mpv_node(node_ptr) -> Any:
                 result.append(child_val)
             return result
         elif fmt == MpvFormat.NODE_MAP:
-            lst_ptr = ctypes.cast(node.u, POINTER(MpvNodeList))
-            lst = lst_ptr.contents
+            if not node.u.list:
+                return {}
+            lst = node.u.list.contents
             result: dict = {}
             for i in range(lst.num):
                 child_ptr = ctypes.cast(
                     ctypes.addressof(lst.values.contents) + i * ctypes.sizeof(MpvNode),
                     POINTER(MpvNode)
                 )
-                key = lst.keys[i].decode('utf-8') if lst.keys[i] else f"_{i}"
+                key = lst.keys[i].decode('utf-8', errors='replace') if lst.keys[i] else f"_{i}"
                 child_val = _deep_copy_mpv_node(child_ptr)
                 result[key] = child_val
             return result

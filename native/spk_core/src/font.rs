@@ -141,7 +141,14 @@ pub extern "C" fn spk_parse_font(path: *const c_char) -> *mut c_char {
         let Ok(path_str) = path_cstr.to_str() else {
             return std::ptr::null_mut();
         };
-        let data = match std::fs::read(Path::new(path_str)) {
+        let path_ref = Path::new(path_str);
+        let Ok(meta) = std::fs::metadata(path_ref) else {
+            return std::ptr::null_mut();
+        };
+        if meta.len() > MAX_FONT_BYTES as u64 {
+            return std::ptr::null_mut();
+        }
+        let data = match std::fs::read(path_ref) {
             Ok(d) => d,
             Err(_) => return std::ptr::null_mut(),
         };

@@ -771,19 +771,19 @@ pub extern "C" fn spk_loading_ring_fade_out(handle: u64, duration_ms: u32) -> i3
         let Some(control) = find_ring(handle) else {
             return STATUS_NOT_FOUND;
         };
-        let now_ns = control.now_ns();
-        match control.fade_start_ns.compare_exchange(
-            FADE_NONE,
-            now_ns,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                control.fade_ms.store(duration_ms as u64, Ordering::Release);
-                STATUS_OK
-            }
-            Err(_) => STATUS_OK,
+        // 先写 fade_ms（Release）再原子发布 fade_start_ns（AcqRel），
+        // 避免渲染线程读到 fade_start_ns != FADE_NONE 时看到未写入的 fade_ms == 0 而瞬间退出。
+        if control.fade_start_ns.load(Ordering::Acquire) == FADE_NONE {
+            control.fade_ms.store(duration_ms as u64, Ordering::Release);
+            let now_ns = control.now_ns();
+            let _ = control.fade_start_ns.compare_exchange(
+                FADE_NONE,
+                now_ns,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
+        STATUS_OK
     })
     .unwrap_or(STATUS_INTERNAL)
 }

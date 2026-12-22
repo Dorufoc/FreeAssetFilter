@@ -63,11 +63,11 @@ class FavoritesService(BaseService):
             List[str]: 收藏的文件路径列表。
         """
         if self._loaded:
-            return self._favorites
+            return list(self._favorites)
 
         if not os.path.exists(self.favorites_file):
             self._loaded = True
-            return self._favorites
+            return list(self._favorites)
 
         try:
             from sopeek.utils.atomic_json import read_json
@@ -139,7 +139,8 @@ class FavoritesService(BaseService):
             bool: 成功添加返回 True，路径已存在（重复）返回 False。
         """
         self.load()
-        if path in self._favorites:
+        target_key = os.path.normcase(os.path.normpath(path))
+        if any(os.path.normcase(os.path.normpath(p)) == target_key for p in self._favorites):
             return False
         self._favorites.append(path)
         return True
@@ -154,10 +155,12 @@ class FavoritesService(BaseService):
             bool: 成功移除返回 True，路径不存在返回 False。
         """
         self.load()
-        if path not in self._favorites:
-            return False
-        self._favorites.remove(path)
-        return True
+        target_key = os.path.normcase(os.path.normpath(path))
+        for idx, existing in enumerate(self._favorites):
+            if os.path.normcase(os.path.normpath(existing)) == target_key:
+                self._favorites.pop(idx)
+                return True
+        return False
 
     def contains(self, path: str) -> bool:
         """检查路径是否已收藏。
@@ -169,4 +172,5 @@ class FavoritesService(BaseService):
             bool: 已收藏返回 True，否则返回 False。
         """
         self.load()
-        return path in self._favorites
+        target_key = os.path.normcase(os.path.normpath(path))
+        return any(os.path.normcase(os.path.normpath(p)) == target_key for p in self._favorites)

@@ -162,8 +162,9 @@ class MediaMetadataService(BaseService):
                 if hasattr(audio_info, 'sample_rate'):
                     result["sample_rate"] = int(audio_info.sample_rate)
 
-            if hasattr(audio, 'mime'):
-                result["audio_format"] = str(audio.mime[0])
+            mime_list = getattr(audio, 'mime', None)
+            if mime_list:
+                result["audio_format"] = str(mime_list[0])
 
             return result
         except Exception:  # noqa: BLE001 — 外部库可能抛出任意异常，宽泛捕获以保证健壮性

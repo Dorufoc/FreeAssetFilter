@@ -418,11 +418,24 @@ impl Clock {
         if ok == 0 {
             return false;
         }
-        // SAFETY：等待同一个有效句柄；无限等待由定时器到期唤醒。
-        unsafe {
-            let _ = WaitForSingleObject(timer, INFINITE);
+        // SAFETY：等待同一个有效句柄；按 25ms 分片等待以便响应 spk_frameclock_stop，
+        // 避免低频档（如 1Hz）关闭时被阻塞近 1 秒。
+        const MAX_WAIT_SLICE_MS: u32 = 25;
+        let target_end = now_ns().saturating_add(ns);
+        loop {
+            if self.is_stopped() {
+                return true;
+            }
+            let remain_ns = target_end.saturating_sub(now_ns());
+            if remain_ns <= 0 {
+                return true;
+            }
+            let wait_ms = ((remain_ns + 999_999) / 1_000_000).min(MAX_WAIT_SLICE_MS as i64) as u32;
+            let rc = unsafe { WaitForSingleObject(timer, wait_ms.max(1)) };
+            if rc == 0 {
+                return true;
+            }
         }
-        true
     }
 
     /// 读取当前模式快照。
@@ -746,8 +759,15 @@ impl Clock {
                     }
                     if self.flush_blocked() {
                         // 熔断期：不碰 DwmFlush，纯高精度睡眠按相位推进。
-                        let target = if phase > 0 { phase } else { now_ns().saturating_add(panel) };
-                        let remain = target.saturating_sub(now_ns()).max(0);
+                        // 若 phase 已落后于当前时间（慢 flush 卡顿造成），重锚到 now + panel，
+                        // 防止 remain==0 触发连续数十帧零延迟忙等拉满 CPU。
+                        let now = now_ns();
+                        let target = if phase > now {
+                            phase
+                        } else {
+                            now.saturating_add(panel)
+                        };
+                        let remain = target.saturating_sub(now).max(0);
                         if !self.sleep_ns(remain) {
                             return Err(STATUS_CLOCK_FAILED);
                         }
@@ -758,6 +778,11 @@ impl Clock {
                         if at > deadline {
                             self.note_timeout();
                             return Err(STATUS_TIMEOUT);
+                        }
+                        if phase <= now {
+                            if let Ok(mut guard) = self.state.lock() {
+                                guard.phase_ns = at.saturating_add(panel);
+                            }
                         }
                         return Ok(self.record_frame(at, false));
                     }

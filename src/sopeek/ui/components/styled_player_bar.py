@@ -143,6 +143,67 @@ def _paint_menu_item_background(
     p.restore()
 
 
+class _FramePacedTimer:
+    """跟随 ``FrameScheduler``（面板刷新率 120Hz/240Hz）的轻量帧时钟适配器。
+
+    兼容 ``QTimer`` 的 ``start()`` / ``stop()`` / ``isActive()`` 接口，
+    替代硬编码 16ms 定时器，避免高刷屏下动画和进度条被锁定在 60fps。
+    """
+
+    def __init__(
+        self,
+        owner: QWidget,
+        callback: Callable[[], None],
+        *,
+        key_prefix: str = "player_bar",
+    ) -> None:
+        self._owner = owner
+        self._callback = callback
+        self._key = f"{key_prefix}:{id(self)}"
+        self._token = object()
+        self._active = False
+
+    def isActive(self) -> bool:  # noqa: N802 - 兼容 QTimer API
+        return self._active
+
+    def start(self) -> None:
+        if self._active:
+            return
+        self._active = True
+        try:
+            from sopeek.core.managers.frame_scheduler import frame_scheduler
+
+            scheduler = frame_scheduler()
+            scheduler.subscribe(
+                self._key,
+                self._on_frame,
+                hz=None,
+                priority=1,
+                owner=self._owner,
+            )
+            scheduler.request_high_rate(self._token)
+        except Exception:
+            self._active = False
+
+    def stop(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        try:
+            from sopeek.core.managers.frame_scheduler import frame_scheduler
+
+            scheduler = frame_scheduler()
+            scheduler.unsubscribe(self._key)
+            scheduler.release_high_rate(self._token)
+        except Exception:
+            pass
+
+    def _on_frame(self) -> None:
+        if not self._active:
+            return
+        self._callback()
+
+
 class _HoverFader:
     """按行 key 维护悬停进度（0→1 淡入 / 1→0 淡出），驱动自绘菜单的悬停动画。"""
 
@@ -152,9 +213,7 @@ class _HoverFader:
         self._values: dict = {}
         self._target = None
         self._last_tick = 0.0
-        self._timer = QTimer(widget)
-        self._timer.setInterval(16)
-        self._timer.timeout.connect(self._tick)
+        self._timer = _FramePacedTimer(widget, self._tick, key_prefix="player_bar_hover")
 
     @property
     def target(self):
@@ -1983,9 +2042,9 @@ class StyledPlayerBar(QWidget):
         self._smooth_clock_paused: bool = False
         self._seek_guard_target: Optional[float] = None
         self._seek_guard_until: float = 0.0
-        self._smooth_timer = QTimer(self)
-        self._smooth_timer.setInterval(16)
-        self._smooth_timer.timeout.connect(self._on_smooth_tick)
+        self._smooth_timer = _FramePacedTimer(
+            self, self._on_smooth_tick, key_prefix="player_bar_smooth"
+        )
 
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.setFixedHeight(52)

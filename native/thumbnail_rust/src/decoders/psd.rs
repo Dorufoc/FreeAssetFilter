@@ -181,6 +181,7 @@ pub fn decode_psd(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), i32> {
     if let Some((ds, de)) = thumb_opt {
         return decode_thumb(&bytes[ds..de]);
     }
+    pos = res_end;
 
     // 无 1036：Layer/Mask 段（4 字节大端长度 + 数据）。
     let lm_len = u32_be(bytes, pos)? as usize;

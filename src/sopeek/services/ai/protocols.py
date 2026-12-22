@@ -1,6 +1,7 @@
 """HTTP protocol adapters for OpenAI, Anthropic and DeepSeek Responses."""
 from __future__ import annotations
 
+import codecs
 import json
 from abc import ABC, abstractmethod
 from typing import Any, Iterable, Mapping
@@ -76,7 +77,7 @@ class OpenAICompatibleAdapter(ProtocolAdapter):
         return self._parse_event(dict(payload))
 
     def parse_stream(self, chunks: Iterable[bytes]) -> Iterable[StreamEvent]:
-        yield from _parse_sse(chunks, self._parse_event)
+        yield from _parse_chat_completion_sse(chunks, include_reasoning=False)
 
     @staticmethod
     def _parse_event(data: dict[str, Any]) -> list[StreamEvent]:
@@ -165,7 +166,7 @@ class DeepSeekChatAdapter(ProtocolAdapter):
         return self._parse_event(dict(payload))
 
     def parse_stream(self, chunks: Iterable[bytes]) -> Iterable[StreamEvent]:
-        yield from _parse_sse(chunks, self._parse_event)
+        yield from _parse_chat_completion_sse(chunks, include_reasoning=True)
 
     @staticmethod
     def _parse_event(data: dict[str, Any]) -> list[StreamEvent]:
@@ -191,7 +192,7 @@ class DeepSeekResponsesAdapter(ProtocolAdapter):
     provider = AIProvider.DEEPSEEK_RESPONSES
 
     def request(self, account: AIAccountConfig, messages: list[ChatMessage], tools: list[ToolDefinition], stream: bool = True) -> tuple[str, dict[str, str], bytes]:
-        instructions = "\\n\\n".join(m.content for m in messages if m.role == "system" and isinstance(m.content, str))
+        instructions = "\n\n".join(m.content for m in messages if m.role == "system" and isinstance(m.content, str))
         input_items: list[dict[str, Any]] = []
         for message in messages:
             if message.role == "system": continue
@@ -247,39 +248,160 @@ class DeepSeekResponsesAdapter(ProtocolAdapter):
         return []
 
 
-def _parse_sse_events(chunks: Iterable[bytes], parser: Any) -> Iterable[StreamEvent]:
-    """Parse SSE blocks where event type is part of the JSON data."""
+_MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024
+
+
+def _iter_sse_data_blocks(chunks: Iterable[bytes], max_buffer_chars: int = _MAX_SSE_BUFFER_CHARS) -> Iterable[str]:
+    """增量解码 UTF-8 并按 SSE 事件边界（兼容 LF / CRLF / CR）切分 data 负载。"""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     buffer = ""
-    for chunk in chunks:
-        buffer += chunk.decode("utf-8", errors="replace")
+    pending_cr = False
+
+    def _normalize_newlines(text: str, final: bool = False) -> str:
+        nonlocal pending_cr
+        if pending_cr:
+            text = "\r" + text
+            pending_cr = False
+        if not final and text.endswith("\r"):
+            pending_cr = True
+            text = text[:-1]
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+    def _extract_data(block: str) -> str:
+        data_lines: list[str] = []
+        for line in block.split("\n"):
+            if line.startswith("data:"):
+                payload = line[5:]
+                if payload.startswith(" "):
+                    payload = payload[1:]
+                data_lines.append(payload)
+        return "\n".join(data_lines).strip()
+
+    try:
+        for chunk in chunks:
+            if not chunk:
+                continue
+            decoded = decoder.decode(chunk, final=False)
+            if not decoded:
+                continue
+            buffer += _normalize_newlines(decoded, final=False)
+            if len(buffer) > max_buffer_chars:
+                raise AIProtocolError("SSE 事件缓冲超限")
+            while "\n\n" in buffer:
+                block, buffer = buffer.split("\n\n", 1)
+                data = _extract_data(block)
+                if data:
+                    yield data
+
+        tail = decoder.decode(b"", final=True)
+        buffer += _normalize_newlines(tail, final=True)
+        if len(buffer) > max_buffer_chars:
+            raise AIProtocolError("SSE 事件缓冲超限")
         while "\n\n" in buffer:
             block, buffer = buffer.split("\n\n", 1)
-            data = "\n".join(line[5:].strip() for line in block.splitlines() if line.startswith("data:"))
-            if not data: continue
-            try: yield from parser(json.loads(data))
-            except json.JSONDecodeError as exc: raise AIProtocolError(f"invalid Responses SSE JSON: {data[:200]}") from exc
-    if buffer.strip() and buffer.startswith("data:"):
-        try: yield from parser(json.loads(buffer[5:].strip()))
-        except json.JSONDecodeError as exc: raise AIProtocolError("invalid Responses SSE JSON") from exc
+            data = _extract_data(block)
+            if data:
+                yield data
+        if buffer.strip():
+            data = _extract_data(buffer)
+            if data:
+                yield data
+    finally:
+        close = getattr(chunks, "close", None)
+        if callable(close):
+            close()
+
+
+def _parse_sse_events(chunks: Iterable[bytes], parser: Any) -> Iterable[StreamEvent]:
+    """Parse SSE blocks where event type is part of the JSON data."""
+    for data in _iter_sse_data_blocks(chunks):
+        try:
+            yield from parser(json.loads(data))
+        except json.JSONDecodeError as exc:
+            raise AIProtocolError(f"invalid Responses SSE JSON: {data[:200]}") from exc
+
+
+def _parse_chat_completion_sse(chunks: Iterable[bytes], *, include_reasoning: bool) -> Iterable[StreamEvent]:
+    """解析 OpenAI / DeepSeek Chat Completions SSE，按 index 聚合流式 tool_calls 分片。"""
+    pending_calls: dict[int, dict[str, Any]] = {}
+
+    def _flush_tool_calls() -> Iterable[StreamEvent]:
+        if not pending_calls:
+            return
+        for idx in sorted(pending_calls):
+            entry = pending_calls[idx]
+            raw_args = "".join(entry["arguments"]).strip() or "{}"
+            try:
+                args = json.loads(raw_args)
+                if not isinstance(args, dict):
+                    args = {"_raw": raw_args}
+            except json.JSONDecodeError:
+                args = {"_raw": raw_args} if include_reasoning else {}
+            yield StreamEvent(
+                "tool_call",
+                tool_call=ToolCallRequest(
+                    str(entry["id"]),
+                    str(entry["name"]),
+                    args,
+                ),
+            )
+        pending_calls.clear()
+
+    for data in _iter_sse_data_blocks(chunks):
+        if data == "[DONE]":
+            yield from _flush_tool_calls()
+            yield StreamEvent("done")
+            continue
+        try:
+            parsed = json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise AIProtocolError(f"invalid SSE JSON: {data[:200]}") from exc
+        choices = parsed.get("choices") or []
+        if not choices:
+            continue
+        choice = choices[0]
+        delta = choice.get("delta") or {}
+        if include_reasoning:
+            reasoning = delta.get("reasoning_content", "")
+            if reasoning:
+                yield StreamEvent("reasoning", text=str(reasoning))
+        text = _content_text(delta.get("content"))
+        if text:
+            yield StreamEvent("text", text=text)
+        for fallback_idx, call in enumerate(delta.get("tool_calls") or []):
+            idx = call.get("index")
+            if not isinstance(idx, int):
+                idx = fallback_idx
+            entry = pending_calls.setdefault(idx, {"id": "", "name": "", "arguments": []})
+            if call.get("id"):
+                entry["id"] = str(call["id"])
+            fn = call.get("function") or {}
+            if fn.get("name"):
+                entry["name"] += str(fn["name"])
+            arg_part = fn.get("arguments")
+            if arg_part is not None and arg_part != "":
+                entry["arguments"].append(str(arg_part))
+        finish_reason = choice.get("finish_reason")
+        if finish_reason is not None:
+            yield from _flush_tool_calls()
+            yield StreamEvent(
+                "done",
+                data={"finish_reason": finish_reason, "usage": parsed.get("usage", {})},
+            )
+
+    yield from _flush_tool_calls()
 
 
 def _parse_sse(chunks: Iterable[bytes], parser: Any) -> Iterable[StreamEvent]:
-    buffer = ""
-    for chunk in chunks:
-        buffer += chunk.decode("utf-8", errors="replace")
-        while "\n\n" in buffer:
-            block, buffer = buffer.split("\n\n", 1)
-            data_lines = [line[5:].strip() for line in block.splitlines() if line.startswith("data:")]
-            if not data_lines: continue
-            data = "\n".join(data_lines)
-            if data == "[DONE]":
-                yield StreamEvent("done"); continue
-            try: parsed = json.loads(data)
-            except json.JSONDecodeError as exc: raise AIProtocolError(f"invalid SSE JSON: {data[:200]}") from exc
-            yield from parser(parsed)
-    if buffer.strip() and buffer.startswith("data:"):
-        data = buffer[5:].strip()
-        if data != "[DONE]": yield from parser(json.loads(data))
+    for data in _iter_sse_data_blocks(chunks):
+        if data == "[DONE]":
+            yield StreamEvent("done")
+            continue
+        try:
+            parsed = json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise AIProtocolError(f"invalid SSE JSON: {data[:200]}") from exc
+        yield from parser(parsed)
 
 
 def adapter_for(provider: AIProvider) -> ProtocolAdapter:

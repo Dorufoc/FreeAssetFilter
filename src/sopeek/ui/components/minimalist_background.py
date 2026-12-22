@@ -217,8 +217,6 @@ def render_minimalist_image(w: int, h: int, bottom: QColor, mid: QColor, top: QC
         ValueError: 尺寸非法时抛出。
         _DitherUnavailableError: numpy 不可用时抛出。
     """
-    import numpy as np
-
     width: int = int(w)
     height: int = int(h)
     if width <= 0 or height <= 0:
@@ -474,12 +472,12 @@ class MinimalistBackgroundWidget(QWidget):
         cached = self._dither_cache.get(key)
         if cached is not None:
             self._dither_cache.move_to_end(key)
-            return cached.copy()
+            return cached
         try:
             image = render_minimalist_image(width, height, bottom, mid, top)
         except (_DitherUnavailableError, ValueError, RuntimeError, MemoryError, TypeError):
             return None
-        self._dither_cache[key] = image.copy()
+        self._dither_cache[key] = image
         while len(self._dither_cache) > _DITHER_CACHE_MAX:
             self._dither_cache.popitem(last=False)
         return image

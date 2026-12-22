@@ -3,13 +3,58 @@ from __future__ import annotations
 
 import base64
 import ctypes
+from ctypes import wintypes
 import os
 from pathlib import Path
 from typing import Any
 
 from sopeek._paths import ai_accounts_file
+from sopeek.utils.app_logger import warning
 from sopeek.utils.atomic_json import read_json, write_json_atomic
 from .models import AIAccountConfig, AIConfigError, AIProvider
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+def _dpapi_functions() -> tuple[Any, Any, Any]:
+    """返回声明完整 argtypes/restype 的 DPAPI 与 LocalFree 函数。"""
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    protect = crypt32.CryptProtectData
+    protect.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    protect.restype = wintypes.BOOL
+
+    unprotect = crypt32.CryptUnprotectData
+    unprotect.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    unprotect.restype = wintypes.BOOL
+
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [wintypes.HLOCAL]
+    local_free.restype = wintypes.HLOCAL
+
+    return protect, unprotect, local_free
 
 
 class AIConfigStore:
@@ -21,23 +66,40 @@ class AIConfigStore:
 
     @staticmethod
     def _protect(value: str) -> str:
-        if os.name != "nt": raise AIConfigError("DPAPI 仅支持 Windows")
-        crypt = ctypes.windll.crypt32
-        class B(ctypes.Structure): _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
-        raw = value.encode("utf-8"); buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw); inp = B(len(raw), buf); out = B()
-        if not crypt.CryptProtectData(ctypes.byref(inp), None, None, None, None, 0, ctypes.byref(out)): raise AIConfigError("DPAPI 加密失败")
-        try: return base64.b64encode(ctypes.string_at(out.pbData, out.cbData)).decode("ascii")
-        finally: ctypes.windll.kernel32.LocalFree(out.pbData)
+        if os.name != "nt":
+            raise AIConfigError("DPAPI 仅支持 Windows")
+        protect, _unprotect, local_free = _dpapi_functions()
+        raw = value.encode("utf-8")
+        buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw) if raw else None
+        inp = _DATA_BLOB(len(raw), buf)
+        out = _DATA_BLOB()
+        if not protect(ctypes.byref(inp), None, None, None, None, 0, ctypes.byref(out)):
+            raise AIConfigError("DPAPI 加密失败")
+        try:
+            return base64.b64encode(ctypes.string_at(out.pbData, out.cbData)).decode("ascii")
+        finally:
+            if out.pbData:
+                local_free(ctypes.cast(out.pbData, ctypes.c_void_p))
 
     @staticmethod
     def _unprotect(value: str) -> str:
-        if os.name != "nt": raise AIConfigError("DPAPI 仅支持 Windows")
-        crypt = ctypes.windll.crypt32
-        class B(ctypes.Structure): _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
-        raw = base64.b64decode(value); buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw); inp = B(len(raw), buf); out = B()
-        if not crypt.CryptUnprotectData(ctypes.byref(inp), None, None, None, None, 0, ctypes.byref(out)): raise AIConfigError("DPAPI 解密失败")
-        try: return ctypes.string_at(out.pbData, out.cbData).decode("utf-8")
-        finally: ctypes.windll.kernel32.LocalFree(out.pbData)
+        if os.name != "nt":
+            raise AIConfigError("DPAPI 仅支持 Windows")
+        _protect, unprotect, local_free = _dpapi_functions()
+        try:
+            raw = base64.b64decode(value)
+        except Exception as exc:
+            raise AIConfigError("DPAPI 密文格式无效") from exc
+        buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw) if raw else None
+        inp = _DATA_BLOB(len(raw), buf)
+        out = _DATA_BLOB()
+        if not unprotect(ctypes.byref(inp), None, None, None, None, 0, ctypes.byref(out)):
+            raise AIConfigError("DPAPI 解密失败")
+        try:
+            return ctypes.string_at(out.pbData, out.cbData).decode("utf-8")
+        finally:
+            if out.pbData:
+                local_free(ctypes.cast(out.pbData, ctypes.c_void_p))
 
     def load(self) -> dict[str, Any]:
         if not self.path.exists():
@@ -56,9 +118,42 @@ class AIConfigStore:
 
     def accounts(self) -> list[AIAccountConfig]:
         result = []
-        for item in self.load().get("accounts", []):
-            try: result.append(AIAccountConfig(item["account_id"], item["name"], AIProvider(item["provider"]), item["base_url"], item["model"], self._unprotect(item["api_key"]), item.get("temperature"), int(item.get("max_tokens", 4096)), float(item.get("timeout", 90)), item.get("headers", {}), item.get("reasoning_enabled"), item.get("reasoning_effort"), item.get("reasoning_budget"), item.get("top_p"), item.get("response_format"), item.get("tool_choice"), item.get("user"), item.get("prefix", False), item.get("strict_tools", False)))
-            except (KeyError, ValueError, TypeError, AIConfigError) as exc: raise AIConfigError("AI 账号配置无效") from exc
+        raw_accounts = self.load().get("accounts", [])
+        if not isinstance(raw_accounts, list):
+            warning("[AIConfigStore] accounts 字段格式无效，已忽略")
+            return result
+        for idx, item in enumerate(raw_accounts):
+            if not isinstance(item, dict):
+                warning(f"[AIConfigStore] 跳过第 {idx} 个非法账号条目（非字典）")
+                continue
+            try:
+                result.append(
+                    AIAccountConfig(
+                        item["account_id"],
+                        item["name"],
+                        AIProvider(item["provider"]),
+                        item["base_url"],
+                        item["model"],
+                        self._unprotect(item["api_key"]),
+                        item.get("temperature"),
+                        int(item.get("max_tokens", 4096)),
+                        float(item.get("timeout", 90)),
+                        item.get("headers", {}),
+                        item.get("reasoning_enabled"),
+                        item.get("reasoning_effort"),
+                        item.get("reasoning_budget"),
+                        item.get("top_p"),
+                        item.get("response_format"),
+                        item.get("tool_choice"),
+                        item.get("user"),
+                        item.get("prefix", False),
+                        item.get("strict_tools", False),
+                    )
+                )
+            except (KeyError, ValueError, TypeError, AIConfigError) as exc:
+                account_id = item.get("account_id", f"#{idx}")
+                warning(f"[AIConfigStore] 跳过损坏的 AI 账号配置 ({account_id}): {exc}")
+                continue
         return result
 
 

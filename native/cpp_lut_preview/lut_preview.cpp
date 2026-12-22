@@ -15,6 +15,12 @@
 #include <cstring>
 #include <stdexcept>
 #include <mutex>
+#include <filesystem>
+
+using ContiguousU8Array = py::array_t<uint8_t, py::array::c_style | py::array::forcecast>;
+static constexpr int kMaxLut3DSize = 256;
+static constexpr int kMaxLut1DSize = 65536;
+static constexpr int kMaxOutputDimension = 8192;
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -78,9 +84,12 @@ struct LUTData {
 
     bool is_valid() const {
         if (is_3d) {
-            return size > 0 && data_3d.size() == static_cast<size_t>(size * size * size) * 3;
+            if (size < 2 || size > kMaxLut3DSize) return false;
+            const size_t s = static_cast<size_t>(size);
+            return data_3d.size() == s * s * s * 3;
         } else {
-            return size > 0 && data_1d.size() == static_cast<size_t>(size) * 3;
+            if (size < 2 || size > kMaxLut1DSize) return false;
+            return data_1d.size() == static_cast<size_t>(size) * 3;
         }
     }
 };
@@ -226,7 +235,16 @@ bool parse_cube_data(const std::vector<std::string>& lines, LUTData& lut) {
             while (iss >> word) {
                 last_word = word;
             }
-            lut.size = std::stoi(last_word);
+            try {
+                lut.size = std::stoi(last_word);
+            } catch (...) {
+                return false;
+            }
+            if (lut.size < 2 || lut.size > kMaxLut3DSize) {
+                return false;
+            }
+            const size_t s = static_cast<size_t>(lut.size);
+            lut.data_3d.reserve(s * s * s * 3);
             continue;
         }
         
@@ -239,7 +257,15 @@ bool parse_cube_data(const std::vector<std::string>& lines, LUTData& lut) {
             while (iss >> word) {
                 last_word = word;
             }
-            lut.size = std::stoi(last_word);
+            try {
+                lut.size = std::stoi(last_word);
+            } catch (...) {
+                return false;
+            }
+            if (lut.size < 2 || lut.size > kMaxLut1DSize) {
+                return false;
+            }
+            lut.data_1d.reserve(static_cast<size_t>(lut.size) * 3);
             continue;
         }
         
@@ -289,9 +315,7 @@ bool parse_cube_data(const std::vector<std::string>& lines, LUTData& lut) {
 }
 
 bool parse_cube_file(const std::string& file_path, LUTData& lut) {
-    // 让 Python 端读取文件内容然后调用 parse_cube_data
-    // 这里我们用 ifstream 尝试打开
-    std::ifstream file(file_path);
+    std::ifstream file(std::filesystem::u8path(file_path));
     if (!file.is_open()) {
         return false;
     }
@@ -423,16 +447,16 @@ void resize_image(const uint8_t* src, int src_width, int src_height,
     float scale_x = static_cast<float>(src_width) / dst_width;
     float scale_y = static_cast<float>(src_height) / dst_height;
 
-    #pragma omp parallel for schedule(dynamic)
+    #pragma omp parallel for schedule(static)
     for (int y = 0; y < dst_height; y++) {
-        float src_y = (y + 0.5f) * scale_y - 0.5f;
-        int y0 = static_cast<int>(src_y);
+        float src_y = std::max(0.0f, std::min(static_cast<float>(src_height - 1), (y + 0.5f) * scale_y - 0.5f));
+        int y0 = static_cast<int>(std::floor(src_y));
         int y1 = std::min(y0 + 1, src_height - 1);
         float ty = src_y - y0;
 
         for (int x = 0; x < dst_width; x++) {
-            float src_x = (x + 0.5f) * scale_x - 0.5f;
-            int x0 = static_cast<int>(src_x);
+            float src_x = std::max(0.0f, std::min(static_cast<float>(src_width - 1), (x + 0.5f) * scale_x - 0.5f));
+            int x0 = static_cast<int>(std::floor(src_x));
             int x1 = std::min(x0 + 1, src_width - 1);
             float tx = src_x - x0;
 
@@ -457,7 +481,7 @@ void resize_image(const uint8_t* src, int src_width, int src_height,
 void apply_lut_to_image(const LUTData& lut,
                         const uint8_t* src, int width, int height,
                         uint8_t* dst) {
-    #pragma omp parallel for schedule(dynamic)
+    #pragma omp parallel for schedule(static)
     for (int i = 0; i < width * height; i++) {
         int src_idx = i * 3;
         int dst_idx = i * 3;
@@ -480,9 +504,13 @@ void apply_lut_to_image(const LUTData& lut,
 // ============================================================================
 
 py::bytes generate_preview_from_data_impl(const std::string& lut_content,
-                                         py::array_t<uint8_t> image_array,
+                                         ContiguousU8Array image_array,
                                          int output_width,
                                          int output_height) {
+    if (output_width <= 0 || output_height <= 0 ||
+        output_width > kMaxOutputDimension || output_height > kMaxOutputDimension) {
+        throw std::runtime_error("Invalid output dimensions");
+    }
     init_crc_table();
 
     // 解析内容行为 lines
@@ -543,9 +571,13 @@ py::bytes generate_preview_from_data_impl(const std::string& lut_content,
 }
 
 py::bytes generate_preview_from_array_impl(const std::string& lut_file_path,
-                                           py::array_t<uint8_t> image_array,
+                                           ContiguousU8Array image_array,
                                            int output_width,
                                            int output_height) {
+    if (output_width <= 0 || output_height <= 0 ||
+        output_width > kMaxOutputDimension || output_height > kMaxOutputDimension) {
+        throw std::runtime_error("Invalid output dimensions");
+    }
     init_crc_table();
 
     LUTData lut;
@@ -600,13 +632,13 @@ PYBIND11_MODULE(lut_preview_cpp, m) {
     m.doc() = "C++ 实现的高性能 LUT 预览生成器";
 
     // 接受 LUT 文件内容的版本
-    m.def("generate_preview", [](const py::object& lut_content_or_path, py::array_t<uint8_t> image_array,
+    m.def("generate_preview", [](const py::object& lut_content_or_path, ContiguousU8Array image_array,
                                 int output_width, int output_height) {
         // 尝试作为文件路径处理
         std::string path = lut_content_or_path.cast<std::string>();
         
-        // 首先尝试解析为文件路径
-        std::ifstream test_file(path);
+        // 首先尝试解析为文件路径（使用 u8path 支持 Windows 中文路径）
+        std::ifstream test_file(std::filesystem::u8path(path));
         if (test_file.is_open()) {
             test_file.close();
             // 是有效文件路径，使用文件版本

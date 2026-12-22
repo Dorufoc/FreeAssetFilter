@@ -745,12 +745,16 @@ class HeartbeatManager(QObject):
                 break
 
         if dead_ids:
+            need_stop_fast = False
             with self._callback_lock:
                 for cid in dead_ids:
                     entry = self._callbacks.pop(cid, None)
                     if entry and entry.use_fast_tick:
-                        self._animation_callback_count -= 1
+                        self._animation_callback_count = max(0, self._animation_callback_count - 1)
                 self._ordered_dirty = True
+                need_stop_fast = self._animation_callback_count == 0
+            if need_stop_fast:
+                self._maybe_stop_fast_timer()
 
         now_mono = time.monotonic()
         if now_mono - self._last_prune >= self.PRUNING_INTERVAL_S:
@@ -806,12 +810,16 @@ class HeartbeatManager(QObject):
                 )
 
         if dead_ids:
+            need_stop_fast = False
             with self._callback_lock:
                 for cid in dead_ids:
                     entry = self._callbacks.pop(cid, None)
                     if entry and entry.use_fast_tick:
-                        self._animation_callback_count -= 1
+                        self._animation_callback_count = max(0, self._animation_callback_count - 1)
                 self._ordered_dirty = True
+                need_stop_fast = self._animation_callback_count == 0
+            if need_stop_fast:
+                self._maybe_stop_fast_timer()
 
         now_mono = time.monotonic()
         elapsed_ms = (now_mono - start) * 1000
@@ -965,9 +973,11 @@ class HeartbeatManager(QObject):
             for cid in dead:
                 entry = self._callbacks.pop(cid, None)
                 if entry and entry.use_fast_tick:
-                    self._animation_callback_count -= 1
+                    self._animation_callback_count = max(0, self._animation_callback_count - 1)
             if dead:
                 self._ordered_dirty = True
+                if self._animation_callback_count == 0:
+                    self._maybe_stop_fast_timer()
 
     def _maybe_start_fast_timer(self) -> None:
         """存在动画回调时把帧调度器抬到"每个显示帧"，并占住硬需求令牌。"""

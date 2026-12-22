@@ -83,6 +83,7 @@ class StagingPoolService(BaseService):
                 return
             super().__init__()
             self._items: List[Dict[str, Any]] = []
+            self._path_index: Dict[str, Dict[str, Any]] = {}
             self._instance_lock: threading.Lock = threading.Lock()
             self._size_calculator_executor: Optional[ThreadPoolExecutor] = None
             self._active_size_calculators: Dict[str, Future] = {}
@@ -94,6 +95,7 @@ class StagingPoolService(BaseService):
     def _do_initialize(self) -> None:
         """初始化服务内部状态。"""
         self._items = []
+        self._path_index = {}
         max_workers = min(4, os.cpu_count() or 2)
         self._size_calculator_executor = ThreadPoolExecutor(
             max_workers=max_workers,
@@ -110,14 +112,20 @@ class StagingPoolService(BaseService):
             self._size_calculator_executor = None
 
         self._items.clear()
+        self._path_index.clear()
         debug("StagingPoolService 已释放")
 
     # ── Item management ──────────────────────────────────────────────────
 
+    @staticmethod
+    def _path_key(path: str) -> str:
+        """规范化路径键（Windows 大小写不敏感）。"""
+        return os.path.normcase(os.path.normpath(path))
+
     def add_item(self, file_info: Dict[str, Any]) -> bool:
         """添加一个文件/文件夹信息到暂存池。
 
-        如果 ``path`` 已存在则跳过（重复检测）。
+        如果 ``path`` 已存在则跳过（O(1) 重复检测，路径经 normcase 规范化）。
 
         Args:
             file_info: 文件信息字典，至少包含 ``path`` 和 ``name`` 键。
@@ -130,10 +138,11 @@ class StagingPoolService(BaseService):
             return False
 
         normalized = os.path.normpath(file_path)
+        key = self._path_key(file_path)
 
         with self._instance_lock:
-            # 重复检测
-            if self._has_path_locked(normalized):
+            # O(1) 重复检测
+            if key in self._path_index:
                 return False
 
             item = dict(file_info)
@@ -143,6 +152,7 @@ class StagingPoolService(BaseService):
                 item["size_calculating"] = True
 
             self._items.append(item)
+            self._path_index[key] = item
 
         debug(f"StagingPoolService 添加项目: {item.get('name', 'unknown')}")
         return True
@@ -156,16 +166,21 @@ class StagingPoolService(BaseService):
         Returns:
             被移除的项目字典，未找到则返回 None。
         """
-        normalized = os.path.normpath(path)
+        key = self._path_key(path)
 
         with self._instance_lock:
+            target = self._path_index.pop(key, None)
+            if target is None:
+                return None
+            for i, item in enumerate(self._items):
+                if item is target:
+                    return self._items.pop(i)
             for i, item in enumerate(self._items):
                 item_path = item.get("path", "")
-                if item_path and os.path.normpath(item_path) == normalized:
-                    removed = self._items.pop(i)
-                    return removed
+                if item_path and self._path_key(item_path) == key:
+                    return self._items.pop(i)
 
-        return None
+        return target
 
     def get_items(self) -> List[Dict[str, Any]]:
         """获取暂存池中所有项目的快照。
@@ -180,10 +195,11 @@ class StagingPoolService(BaseService):
         """清空暂存池中的所有项目。"""
         with self._instance_lock:
             self._items.clear()
+            self._path_index.clear()
         debug("StagingPoolService 已清空所有项目")
 
     def get_item_by_path(self, path: str) -> Optional[Dict[str, Any]]:
-        """按路径查找项目。
+        """按路径查找项目（O(1)）。
 
         Args:
             path: 文件或文件夹路径。
@@ -191,18 +207,17 @@ class StagingPoolService(BaseService):
         Returns:
             匹配的项目字典，未找到返回 None。
         """
-        normalized = os.path.normpath(path)
+        key = self._path_key(path)
 
         with self._instance_lock:
-            for item in self._items:
-                item_path = item.get("path", "")
-                if item_path and os.path.normpath(item_path) == normalized:
-                    return item.copy()
+            item = self._path_index.get(key)
+            if item is not None:
+                return item.copy()
 
         return None
 
     def has_path(self, path: str) -> bool:
-        """检查指定路径是否已在暂存池中。
+        """检查指定路径是否已在暂存池中（O(1)）。
 
         Args:
             path: 要检查的文件或文件夹路径。
@@ -210,18 +225,14 @@ class StagingPoolService(BaseService):
         Returns:
             路径已存在返回 True，否则返回 False。
         """
-        normalized = os.path.normpath(path)
+        key = self._path_key(path)
 
         with self._instance_lock:
-            return self._has_path_locked(normalized)
+            return self._has_path_locked(key)
 
     def _has_path_locked(self, normalized_path: str) -> bool:
-        """已持有锁时检查路径是否存在（内部辅助）。"""
-        for item in self._items:
-            item_path = item.get("path", "")
-            if item_path and os.path.normpath(item_path) == normalized_path:
-                return True
-        return False
+        """已持有锁时检查路径是否存在（O(1) 内部辅助）。"""
+        return self._path_key(normalized_path) in self._path_index
 
     # ── Disk space ───────────────────────────────────────────────────────
 
@@ -312,23 +323,24 @@ class StagingPoolService(BaseService):
 
         normalized = os.path.normpath(folder_path)
 
-        # 检查是否已有进行中的计算
-        existing = self._active_size_calculators.get(normalized)
-        if existing is not None and not existing.done():
-            return existing
+        with self._instance_lock:
+            # 检查是否已有进行中的计算
+            existing = self._active_size_calculators.get(normalized)
+            if existing is not None and not existing.done():
+                return existing
 
-        if self._size_calculator_executor is None:
-            return None
+            if self._size_calculator_executor is None:
+                return None
 
-        cancel_event = threading.Event()
-        self._size_calculator_cancel_events[normalized] = cancel_event
+            cancel_event = threading.Event()
+            self._size_calculator_cancel_events[normalized] = cancel_event
 
-        future = self._size_calculator_executor.submit(
-            self._calculate_folder_size_worker,
-            normalized,
-            cancel_event,
-        )
-        self._active_size_calculators[normalized] = future
+            future = self._size_calculator_executor.submit(
+                self._calculate_folder_size_worker,
+                normalized,
+                cancel_event,
+            )
+            self._active_size_calculators[normalized] = future
 
         def _on_done(completed_future: Future) -> None:
             try:
@@ -340,8 +352,11 @@ class StagingPoolService(BaseService):
             except Exception as e:
                 warning(f"文件夹大小计算失败: {normalized}, 错误: {e}")
             finally:
-                self._active_size_calculators.pop(normalized, None)
-                self._size_calculator_cancel_events.pop(normalized, None)
+                with self._instance_lock:
+                    if self._active_size_calculators.get(normalized) is completed_future:
+                        self._active_size_calculators.pop(normalized, None)
+                    if self._size_calculator_cancel_events.get(normalized) is cancel_event:
+                        self._size_calculator_cancel_events.pop(normalized, None)
 
         future.add_done_callback(_on_done)
         return future
@@ -581,11 +596,14 @@ class StagingPoolService(BaseService):
 
     def _cancel_all_size_calculations(self) -> None:
         """取消所有正在进行的文件夹大小计算。"""
-        for cancel_event in self._size_calculator_cancel_events.values():
+        with self._instance_lock:
+            events = list(self._size_calculator_cancel_events.values())
+            futures = list(self._active_size_calculators.values())
+            self._active_size_calculators.clear()
+            self._size_calculator_cancel_events.clear()
+
+        for cancel_event in events:
             cancel_event.set()
 
-        for future in self._active_size_calculators.values():
+        for future in futures:
             future.cancel()
-
-        self._active_size_calculators.clear()
-        self._size_calculator_cancel_events.clear()

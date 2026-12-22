@@ -340,15 +340,30 @@ class MusicSpectrumService(BaseService):
             warning(f"[spectrum] 缓存数据读取失败，已降级重算：{npy_path}（{exc}）")
             return None
 
+        def _close_memmap(arr: Any) -> None:
+            cur = arr
+            while cur is not None:
+                mm = getattr(cur, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+                cur = getattr(cur, "base", None)
+
         expected = (int(meta["frame_count"]), BAND_COUNT)
         if bands.ndim != 2 or tuple(bands.shape) != expected:
             warning(
                 f"[spectrum] 缓存形状不符，已降级重算：{npy_path} "
                 f"（实际 {tuple(bands.shape)}，期望 {expected}）"
             )
+            _close_memmap(bands)
+            del bands
             return None
         if bands.dtype != _STORAGE_DTYPE:
             warning(f"[spectrum] 缓存 dtype 不符，已降级重算：{npy_path}")
+            _close_memmap(bands)
+            del bands
             return None
 
         frame_count = expected[0]

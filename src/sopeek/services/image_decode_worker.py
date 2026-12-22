@@ -99,7 +99,10 @@ class ImageDecodeWorker(QThread):
             线程优先级，默认继承调用线程的优先级。
         """
         self.start(priority)
-        self._timeout_timer = QTimer()
+        if self._timeout_timer is not None:
+            self._timeout_timer.stop()
+            self._timeout_timer.deleteLater()
+        self._timeout_timer = QTimer(self)
         self._timeout_timer.setSingleShot(True)
         self._timeout_timer.timeout.connect(self._on_timeout)
         self._timeout_timer.start(_DECODE_TIMEOUT_MS)
@@ -114,6 +117,8 @@ class ImageDecodeWorker(QThread):
         QThread，应保留引用并在 ``finished`` 后 deleteLater。
         """
         self._is_cancelled = True
+        if self._timeout_timer is not None:
+            self._timeout_timer.stop()
         self.quit()
 
     def cancel(self) -> None:
@@ -156,6 +161,8 @@ class ImageDecodeWorker(QThread):
 
     def _on_timeout(self) -> None:
         """超时回调：发射 failed 信号并请求取消（不阻塞 UI 线程）。"""
+        if self._is_cancelled:
+            return
         if self.isRunning():
             self.failed.emit(
                 f"解码超时（超过 {_DECODE_TIMEOUT_MS // 1000} 秒）"

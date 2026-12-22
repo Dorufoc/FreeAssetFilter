@@ -960,6 +960,8 @@ fn run_attempt(
                     }
                     let next = downloaded + read as u64;
                     if next > params.expected_size {
+                        // Windows 下必须先关闭 .part 句柄再删除，否则触发 ERROR_SHARING_VIOLATION 残留脏文件。
+                        drop(file);
                         cleanup(part, meta_path)?;
                         return Err(AttemptFailure::fatal(size_mismatch(format!(
                             "下载数据超过预期大小 {}",

@@ -161,10 +161,10 @@ class _FrameSuppressor(threading.Thread):
                 break
             self._stop_event.wait(self._interval)
 
-    def stop(self) -> None:
-        """请求停止并等待线程结束（最多 1 秒）。"""
+    def stop(self, *, wait: bool = True) -> None:
+        """请求停止；``wait=True`` 时最多等待 1 秒。"""
         self._stop_event.set()
-        if self.is_alive():
+        if wait and self.is_alive():
             self.join(1.0)
 
 
@@ -329,6 +329,13 @@ class _SessionWorker(QObject):
         """释放会话并结束本线程事件循环（由 ``quit`` 自行收尾）。"""
         self._generation += 1
         self._close_session()
+        if self._com_initialized:
+            self._com_initialized = False
+            try:
+                import ctypes
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
         QThread.currentThread().quit()
 
     # -- 内部 ---------------------------------------------------------------
@@ -391,7 +398,7 @@ class OfficePreviewRunner(QObject):
         self._thread.setObjectName("office-preview-runner")
         self._worker = _SessionWorker(service)
         self._worker.moveToThread(self._thread)
-        self._worker.opened.connect(self.opened)
+        self._worker.opened.connect(self._on_worker_opened)
         self._worker.closed.connect(self.closed)
         self._started = False
         self._suppressor: Optional[_FrameSuppressor] = None
@@ -546,6 +553,11 @@ class OfficePreviewRunner(QObject):
 
     # -- 内部 ---------------------------------------------------------------
 
+    def _on_worker_opened(self, token: int, error: str) -> None:
+        """打开完成（成功或失败）后立即停止白闪抑制线程，再向外转发 opened。"""
+        self._stop_suppressor(wait=False)
+        self.opened.emit(token, error)
+
     def _on_about_to_quit(self) -> None:
         """应用退出兜底：确保 STA 线程已停止。"""
         try:
@@ -565,11 +577,17 @@ class OfficePreviewRunner(QObject):
         self._suppressor = _FrameSuppressor(int(host_hwnd))
         self._suppressor.start()
 
-    def _stop_suppressor(self) -> None:
+    def _stop_suppressor(self, *, wait: bool = True) -> None:
         suppressor = self._suppressor
         self._suppressor = None
         if suppressor is not None:
-            suppressor.stop()
+            if wait:
+                suppressor.stop()
+            else:
+                try:
+                    suppressor.stop(wait=False)
+                except TypeError:
+                    suppressor.stop()
 
     @staticmethod
     def _arg(type_: object, value: object) -> tuple:

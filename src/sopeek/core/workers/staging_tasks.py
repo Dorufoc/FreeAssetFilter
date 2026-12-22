@@ -39,7 +39,7 @@ class _MD5CalculationTask(QRunnable):
         try:
             hash_md5 = hashlib.md5()
             with open(self._file_path, "rb") as f:
-                for chunk in iter(lambda: f.read(4096), b""):
+                for chunk in iter(lambda: f.read(262144), b""):
                     hash_md5.update(chunk)
             result: Optional[str] = hash_md5.hexdigest()
         except FileNotFoundError:
@@ -48,11 +48,15 @@ class _MD5CalculationTask(QRunnable):
             warning(f"计算MD5失败: {e}")
             result = None
 
-        # 在主线程调用回调
+        # 在主线程调用回调（不能对 autoDelete=True 的 self 做 weakref，否则 run 返回后即失效）
         try:
             hm = HeartbeatManager()
-            weak_self = weakref.ref(self)
-            hm.request_main_thread(lambda: (s := weak_self()) and s._callback(result))
+            cb = self._callback
+            try:
+                weak_cb = weakref.WeakMethod(cb)  # type: ignore[arg-type]
+                hm.request_main_thread(lambda: (fn := weak_cb()) and fn(result))
+            except TypeError:
+                hm.request_main_thread(lambda: cb(result))
         except Exception as exc:
             warning(f"MD5 结果回派主线程失败（条目可能停在计算中）：{exc}")
 

@@ -205,8 +205,8 @@ class FrameScheduler(QObject):
         self._clock_handle: int = 0
         self._clock_thread: Optional[threading.Thread] = None
         self._clock_stop: threading.Event = threading.Event()
-        self._clock_slot_event: threading.Event = threading.Event()
         self._clock_lock: threading.Lock = threading.Lock()
+        self._clock_slot_cond: threading.Condition = threading.Condition(self._clock_lock)
         self._clock_inflight: int = 0
         self._clock_failed: bool = False
         self._clock_rate_hz: float = 0.0
@@ -670,7 +670,9 @@ class FrameScheduler(QObject):
         # 下一次启动清标志而"复活"成第二个时钟泵（那会让帧率凭空翻倍）。
         stop_event = threading.Event()
         self._clock_stop = stop_event
-        self._clock_slot_event.clear()
+        with self._clock_slot_cond:
+            self._clock_inflight = 0
+            self._clock_slot_cond.notify_all()
         thread = threading.Thread(
             target=self._clock_loop,
             args=(self._clock_handle, stop_event),
@@ -735,7 +737,8 @@ class FrameScheduler(QObject):
                 bridge.frameclock_stop(self._clock_handle)
             except Exception:  # noqa: BLE001, S110
                 pass
-        self._clock_slot_event.set()
+        with self._clock_slot_cond:
+            self._clock_slot_cond.notify_all()
         # join 只在主线程上、且必须很短：线程在 ``wait`` 里最多阻塞一个
         # ``_CLOCK_WAIT_MS``，``frameclock_stop`` 会让它在下一个 vblank 返回。
         # 长时间 join 会直接卡住界面（旧实现 1.0s，悬停动画一停一开就是一次卡顿）。
@@ -745,9 +748,9 @@ class FrameScheduler(QObject):
             # 否则旧线程会在下一次启动后继续投递，帧率翻倍。
             warning("FrameScheduler: 时钟泵线程未能及时退出，放弃 vsync 时钟")
             self._clock_failed = True
-        self._clock_slot_event.clear()
-        with self._clock_lock:
+        with self._clock_slot_cond:
             self._clock_inflight = 0
+            self._clock_slot_cond.notify_all()
 
     def _clock_shutdown(self) -> None:
         """停线程并释放 native 句柄（退出/失败清理用，幂等）。"""
@@ -781,16 +784,13 @@ class FrameScheduler(QObject):
             if seq < 0:
                 self._clock_fail()
                 return
-            # 背压：等主线程把上一帧处理掉再投递下一帧。
-            while not stop_event.is_set():
-                with self._clock_lock:
-                    if self._clock_inflight < _CLOCK_MAX_INFLIGHT:
-                        self._clock_inflight += 1
-                        break
-                self._clock_slot_event.wait(0.05)
-                self._clock_slot_event.clear()
-            if stop_event.is_set():
-                return
+            # 背压：用 Condition 原子等待，消除 Event.wait/clear 之间的丢唤醒（50ms 掉帧）竞态。
+            with self._clock_slot_cond:
+                while not stop_event.is_set() and self._clock_inflight >= _CLOCK_MAX_INFLIGHT:
+                    self._clock_slot_cond.wait(timeout=0.05)
+                if stop_event.is_set():
+                    return
+                self._clock_inflight += 1
             try:
                 QMetaObject.invokeMethod(
                     self, "_on_clock_frame", Qt.ConnectionType.QueuedConnection
@@ -815,9 +815,9 @@ class FrameScheduler(QObject):
     @Slot()
     def _on_clock_frame(self) -> None:
         """主线程收到一个 vsync 帧（来自时钟泵线程）。"""
-        with self._clock_lock:
+        with self._clock_slot_cond:
             self._clock_inflight = max(0, self._clock_inflight - 1)
-        self._clock_slot_event.set()
+            self._clock_slot_cond.notify()
         if not self._running:
             return
         self._on_frame()

@@ -12,6 +12,9 @@
 
 from __future__ import annotations
 
+import base64
+import ctypes
+from ctypes import wintypes
 import json
 import os
 import re
@@ -30,8 +33,84 @@ PENDING_UPDATE_FILENAME = "pending_update.json"
 
 #: 当前标记结构版本。
 SCHEMA_VERSION = 1
+_PROTECTED_SCHEMA_VERSION = 2
+_DPAPI_ENTROPY = b"Sopeek.PendingUpdate.v2"
 
 _SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+def _dpapi_protect_bytes(raw: bytes) -> str:
+    """使用 Windows DPAPI + 应用专属 entropy 保护待安装状态，防止明文篡改。"""
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    protect = crypt32.CryptProtectData
+    protect.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    protect.restype = wintypes.BOOL
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [wintypes.HLOCAL]
+    local_free.restype = wintypes.HLOCAL
+
+    in_buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    ent_buf = (ctypes.c_ubyte * len(_DPAPI_ENTROPY)).from_buffer_copy(_DPAPI_ENTROPY)
+    inp = _DATA_BLOB(len(raw), in_buf)
+    ent = _DATA_BLOB(len(_DPAPI_ENTROPY), ent_buf)
+    out = _DATA_BLOB()
+    if not protect(ctypes.byref(inp), None, ctypes.byref(ent), None, None, 0, ctypes.byref(out)):
+        raise OSError(ctypes.get_last_error(), "DPAPI 保护待安装更新状态失败")
+    try:
+        return base64.b64encode(ctypes.string_at(out.pbData, out.cbData)).decode("ascii")
+    finally:
+        if out.pbData:
+            local_free(ctypes.cast(out.pbData, ctypes.c_void_p))
+
+
+def _dpapi_unprotect_bytes(encoded: str) -> bytes:
+    """解封由 :func:`_dpapi_protect_bytes` 保护的待安装状态。"""
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    unprotect = crypt32.CryptUnprotectData
+    unprotect.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    unprotect.restype = wintypes.BOOL
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [wintypes.HLOCAL]
+    local_free.restype = wintypes.HLOCAL
+
+    raw = base64.b64decode(encoded)
+    in_buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    ent_buf = (ctypes.c_ubyte * len(_DPAPI_ENTROPY)).from_buffer_copy(_DPAPI_ENTROPY)
+    inp = _DATA_BLOB(len(raw), in_buf)
+    ent = _DATA_BLOB(len(_DPAPI_ENTROPY), ent_buf)
+    out = _DATA_BLOB()
+    if not unprotect(ctypes.byref(inp), None, ctypes.byref(ent), None, None, 0, ctypes.byref(out)):
+        raise OSError(ctypes.get_last_error(), "DPAPI 校验待安装更新状态失败")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        if out.pbData:
+            local_free(ctypes.cast(out.pbData, ctypes.c_void_p))
 
 
 @dataclass(frozen=True)
@@ -133,8 +212,15 @@ def _write_state(state: dict[str, Any]) -> bool:
             dir=str(path.parent),
         )
         temp_path = Path(temp_name)
+        payload_to_write: dict[str, Any] = state
+        if os.name == "nt":
+            raw_bytes = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            payload_to_write = {
+                "schema_version": _PROTECTED_SCHEMA_VERSION,
+                "protected": _dpapi_protect_bytes(raw_bytes),
+            }
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(state, handle, ensure_ascii=False)
+            json.dump(payload_to_write, handle, ensure_ascii=False)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(str(temp_path), str(path))
@@ -277,6 +363,23 @@ def read_pending_update() -> Optional[PendingUpdate]:
         warning(f"待安装更新状态损坏，已清理: {exc!r}")
         clear_pending_update()
         return None
+
+    if os.name == "nt":
+        if (
+            not isinstance(data, dict)
+            or data.get("schema_version") != _PROTECTED_SCHEMA_VERSION
+            or not isinstance(data.get("protected"), str)
+        ):
+            warning("待安装更新状态缺少 DPAPI 完整性保护，已拒绝并清理")
+            clear_pending_update()
+            return None
+        try:
+            decrypted = _dpapi_unprotect_bytes(data["protected"])
+            data = json.loads(decrypted.decode("utf-8"))
+        except (OSError, ValueError, TypeError, UnicodeError) as exc:
+            warning(f"待安装更新状态完整性校验失败，已清理: {exc!r}")
+            clear_pending_update()
+            return None
 
     pending = _parse_state(data)
     if pending is None:

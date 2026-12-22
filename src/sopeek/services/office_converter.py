@@ -377,19 +377,23 @@ def _cleanup_temp_artifact(path: Path | str) -> None:
     仅删除 ``temp/office`` 内的路径；缓存写入失败时调用方不应调用本函数，
     以保证预览仍能读取原临时文件。
     """
+    from sopeek.utils.path_utils import is_path_within_base
+
     artifact = Path(path)
     try:
         root = _office_temp_root()
-        resolved = Path(os.path.abspath(str(artifact)))
-        root_resolved = Path(os.path.abspath(str(root)))
-        if not str(resolved).lower().startswith(str(root_resolved).lower()):
+        resolved = Path(os.path.realpath(str(artifact)))
+        root_resolved = Path(os.path.realpath(str(root)))
+        if not is_path_within_base(str(resolved), str(root_resolved)):
+            return
+        if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
             return
         parent = resolved.parent
         if os.path.normcase(str(parent)) == os.path.normcase(str(root_resolved)):
             artifact.unlink(missing_ok=True)
-        else:
+        elif parent.is_relative_to(root_resolved):
             _remove_temp_dir(parent)
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -660,9 +664,31 @@ class OfficeConverter:
         ``ppt/presentation.xml`` 中缺少 ``<p:sldIdLst>`` 或列表为空即视为
         0 张幻灯片——PowerPoint 无法把这种文件导出为 PDF。
         """
+        max_xml_bytes = 16 * 1024 * 1024  # 16 MiB 上限，防止 PPTX zip bomb
+        max_compression_ratio = 100
         try:
             with zipfile.ZipFile(path) as archive:
-                xml = archive.read("ppt/presentation.xml")
+                info = archive.getinfo("ppt/presentation.xml")
+                if info.file_size > max_xml_bytes:
+                    warning(
+                        f"[OfficeConverter] ppt/presentation.xml 体积过大 "
+                        f"({info.file_size} bytes)，已拒绝解析"
+                    )
+                    return None
+                if (
+                    info.compress_size > 0
+                    and info.file_size / info.compress_size > max_compression_ratio
+                    and info.file_size > 1024 * 1024
+                ):
+                    warning(
+                        "[OfficeConverter] ppt/presentation.xml 压缩比异常，疑似 zip bomb，已拒绝解析"
+                    )
+                    return None
+                with archive.open(info, "r") as stream:
+                    xml = stream.read(max_xml_bytes + 1)
+                if len(xml) > max_xml_bytes:
+                    warning("[OfficeConverter] ppt/presentation.xml 解压体积超限，已拒绝解析")
+                    return None
             root = ElementTree.fromstring(xml)
         except Exception as e:  # noqa: BLE001 - 预检失败按未知处理
             debug(f"[OfficeConverter] 读取 pptx 幻灯片数量失败: {e}")
@@ -753,13 +779,13 @@ class OfficeConverter:
         for prog_id in prog_ids:
             for access in access_modes:
                 try:
-                    winreg.OpenKey(
+                    with winreg.OpenKey(
                         winreg.HKEY_CLASSES_ROOT,
                         prog_id,
                         0,
                         winreg.KEY_READ | access,
-                    )
-                    return True
+                    ):
+                        return True
                 except OSError:
                     continue
                 except Exception as e:  # noqa: BLE001 - 探测异常视为不可用
@@ -1189,9 +1215,12 @@ class OfficeConverter:
         try:
             # Metis C4：按顺序尝试 ProgID，任一成功即使用。
             dispatch_errors: list[str] = []
+            owned_app = True
             for prog_id in prog_ids:
                 try:
-                    app = cls._dispatch_office_app(win32com.client, prog_id)
+                    app, owned_app = cls._dispatch_office_app_with_ownership(
+                        win32com.client, prog_id
+                    )
                     break
                 except Exception as e:
                     warning(f"[OfficeConverter] COM 启动 {prog_id} 失败: {e}")
@@ -1204,7 +1233,7 @@ class OfficeConverter:
                 )
 
             stage = "配置 Office 实例"
-            cls._configure_office_app(app, suffix)
+            cls._configure_office_app(app, suffix, owned=owned_app)
 
             stage = "打开文档"
             document = cls._open_com_document(app, path, suffix)
@@ -1289,72 +1318,77 @@ class OfficeConverter:
         finally:
             cls._close_com_document(document, suffix)
             quit_failed = False
-            if app is not None:
+            if app is not None and owned_app:
                 try:
                     app.Quit()
                 except Exception as exc:
                     quit_failed = True
                     debug(f"COM 应用退出失败（可能存在残留进程）：{exc}")
-            # 成功且 Quit 正常时不启动 PowerShell：既省一次子进程开销，
-            # 也降低误伤用户同时打开的 Office 进程的概率。
-            if conversion_failed or quit_failed:
+            # 成功且 Quit 正常时不启动 PowerShell；非独占实例（回退 Dispatch）
+            # 绝不 Quit 或清理进程，避免误伤用户正在编辑的 Office 文档。
+            if owned_app and (conversion_failed or quit_failed):
                 cls._cleanup_orphan_processes(task_started_at)
             if not keep_out_dir:
                 _remove_temp_dir(out_dir)
 
     @staticmethod
-    def _dispatch_office_app(client: Any, prog_id: str) -> Any:
+    def _dispatch_office_app_with_ownership(
+        client: Any, prog_id: str
+    ) -> tuple[Any, bool]:
         """优先 ``DispatchEx`` 创建独立实例，失败时回退 ``Dispatch``。
 
         ``DispatchEx`` 不会复用用户已打开的 Office 实例，避免把用户的窗口
-        ``Visible=False`` 或 ``Quit()`` 掉；部分 WPS 版本不支持时回退。
-
-        Parameters
-        ----------
-        client : Any
-            ``win32com.client`` 模块。
-        prog_id : str
-            目标 ProgID。
+        ``Visible=False`` 或 ``Quit()`` 掉；部分 WPS 版本不支持时回退，
+        并标记 ``owned=False``，调用方据此禁止隐藏或退出共享实例。
 
         Returns
         -------
-        Any
-            已创建的 COM Application 对象。
+        tuple[Any, bool]
+            ``(COM Application 对象, 是否为独占新建实例)``。
         """
         dispatch_ex = getattr(client, "DispatchEx", None)
         if callable(dispatch_ex):
             try:
-                return dispatch_ex(prog_id)
+                return dispatch_ex(prog_id), True
             except Exception as exc:  # noqa: BLE001 - 回退 Dispatch
                 debug(f"DispatchEx({prog_id}) 失败，回退 Dispatch: {exc}")
-        return client.Dispatch(prog_id)
+        return client.Dispatch(prog_id), False
+
+    @classmethod
+    def _dispatch_office_app(cls, client: Any, prog_id: str) -> Any:
+        """向后兼容入口：仅返回已创建的 COM Application 对象。"""
+        app, _owned = cls._dispatch_office_app_with_ownership(client, prog_id)
+        return app
 
     @staticmethod
-    def _configure_office_app(app: Any, suffix: str) -> None:
+    def _configure_office_app(app: Any, suffix: str, *, owned: bool = True) -> None:
         """设置隐藏 / 静默 / 禁用宏等 automation 属性。
 
-        PowerPoint 禁止 ``Visible=False``，失败只记调试日志；Word/Excel
-        则必须尽快隐藏。所有属性设置均为 best-effort，不因单个属性失败
-        中断转换。
+        仅当 ``owned=True``（独占新建实例）时才设置 ``Visible=False`` 或
+        ``WindowState=2``，避免回退 ``Dispatch`` 时隐藏用户正在编辑的窗口。
         """
+        if owned:
+            if suffix in ("ppt", "pptx"):
+                # PowerPoint 禁止 Visible=False（会抛 "Hiding the application
+                # window is not allowed."），只做最小化；演示文稿本身用
+                # WithWindow=False 打开，不会出现编辑窗口。
+                try:
+                    app.WindowState = 2  # ppWindowMinimized
+                except Exception as exc:  # noqa: BLE001
+                    debug(f"设置 PowerPoint WindowState 失败（忽略）: {exc}")
+            else:
+                # Word/Excel 支持隐藏主窗口；尽早设置，避免窗口停留。
+                try:
+                    app.Visible = False
+                except Exception as exc:  # noqa: BLE001
+                    debug(f"设置 Office Visible=False 失败（忽略）: {exc}")
+
         if suffix in ("ppt", "pptx"):
-            # PowerPoint 禁止 Visible=False（会抛 "Hiding the application
-            # window is not allowed."），只做最小化；演示文稿本身用
-            # WithWindow=False 打开，不会出现编辑窗口。
-            try:
-                app.WindowState = 2  # ppWindowMinimized
-            except Exception as exc:  # noqa: BLE001
-                debug(f"设置 PowerPoint WindowState 失败（忽略）: {exc}")
             try:
                 app.DisplayAlerts = 1  # ppAlertsNone
             except Exception as exc:  # noqa: BLE001
                 debug(f"设置 PowerPoint DisplayAlerts 失败（忽略）: {exc}")
         else:
-            # Word/Excel 支持隐藏主窗口；尽早设置，避免窗口停留。
-            try:
-                app.Visible = False
-            except Exception as exc:  # noqa: BLE001
-                debug(f"设置 Office Visible=False 失败（忽略）: {exc}")
             try:
                 app.DisplayAlerts = False
             except Exception as exc:  # noqa: BLE001

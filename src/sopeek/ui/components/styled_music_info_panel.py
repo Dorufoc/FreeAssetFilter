@@ -167,12 +167,19 @@ def _bake_rounded_cover(
     phys = max(1, int(round(cover_px * dpr)))
     radius_phys = max(2.0, radius_logical * dpr)
 
-    scaled = source.scaled(
-        phys,
-        phys,
-        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-        Qt.TransformationMode.SmoothTransformation,
-    )
+    if source.width() == phys and source.height() == phys:
+        scaled = QPixmap(source)
+    else:
+        scaled = source.scaled(
+            phys,
+            phys,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+    # canvas 为物理像素画布（dpr=1.0）；必须抹平源图自身 DPR 并显式指定
+    # target/source 物理矩形，否则带 dpr>1 的源图（如 SVG 占位图）会被 Qt
+    # 按 1/dpr 缩绘在左上角而无法完整覆盖封面区域。
+    scaled.setDevicePixelRatio(1.0)
     sx = max(0, (scaled.width() - phys) // 2)
     sy = max(0, (scaled.height() - phys) // 2)
 
@@ -186,7 +193,11 @@ def _bake_rounded_cover(
         clip_path = QPainterPath()
         clip_path.addRoundedRect(QRectF(0.0, 0.0, float(phys), float(phys)), radius_phys, radius_phys)
         painter.setClipPath(clip_path)
-        painter.drawPixmap(0, 0, scaled, sx, sy, phys, phys)
+        painter.drawPixmap(
+            QRectF(0.0, 0.0, float(phys), float(phys)),
+            scaled,
+            QRectF(float(sx), float(sy), float(phys), float(phys)),
+        )
 
         painter.setClipping(False)
         inset = max(0.5, 0.5 * dpr)
@@ -357,6 +368,7 @@ class StyledMusicInfoPanel(QWidget):
         self._cover_source: QPixmap | None = None
         self._placeholder_pixmap: QPixmap = QPixmap()
         self._baked_cover: QPixmap | None = None
+        self._baked_dpr: float = 0.0
         self._shadow_pixmap: QPixmap | None = None
         self._shadow_key: tuple[int, int, int, bool] | None = None
 
@@ -757,18 +769,22 @@ class StyledMusicInfoPanel(QWidget):
     def _load_placeholder(self) -> None:
         placeholder_path = icons_dir() / "音乐_playing.svg"
         dpr = max(1.0, float(self.devicePixelRatioF()))
-        size = max(1, int(round(self._cover_px * dpr)))
+        logical_size = max(1, int(self._cover_px))
         pixmap = QPixmap()
         if placeholder_path.exists():
+            # render_svg_to_exact_pixmap 接收逻辑尺寸并按 device_pixel_ratio 渲染，
+            # 直接传 logical_size + dpr 避免重复乘以 DPR 或多屏下误用主屏 DPR。
             pixmap = SvgRenderer.render_svg_to_exact_pixmap(
                 str(placeholder_path),
-                icon_width=size,
-                icon_height=size,
+                icon_width=logical_size,
+                icon_height=logical_size,
+                device_pixel_ratio=dpr,
             )
         if pixmap.isNull():
-            pixmap = QPixmap(size, size)
+            phys_size = max(1, int(round(logical_size * dpr)))
+            pixmap = QPixmap(phys_size, phys_size)
             pixmap.fill(tm.track_fill)
-        pixmap.setDevicePixelRatio(dpr)
+            pixmap.setDevicePixelRatio(dpr)
         self._placeholder_pixmap = pixmap
 
     def _rebuild_baked_cover(self) -> None:
@@ -780,6 +796,7 @@ class StyledMusicInfoPanel(QWidget):
         )
         if source is None or source.isNull():
             self._baked_cover = None
+            self._baked_dpr = 0.0
             return
         self._baked_cover = _bake_rounded_cover(
             source,
@@ -788,6 +805,7 @@ class StyledMusicInfoPanel(QWidget):
             self._cover_radius(),
             tm.is_dark_theme(),
         )
+        self._baked_dpr = dpr
 
     def _ensure_shadow(self) -> None:
         dpr = max(1.0, float(self.devicePixelRatioF()))
@@ -845,6 +863,15 @@ class StyledMusicInfoPanel(QWidget):
         self._rebuild_baked_cover()
         self._ensure_shadow()
         self.update()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        if abs(dpr - self._baked_dpr) > 1e-3:
+            self._load_placeholder()
+            self._rebuild_baked_cover()
+            self._ensure_shadow()
+            self.update()
 
     def hideEvent(self, event) -> None:
         self._stop_all_animations()

@@ -218,6 +218,30 @@ def _is_sha256_hex(value: Any) -> bool:
     )
 
 
+def _is_allowed_asset_url(url: str) -> bool:
+    """校验更新资产 URL 仅使用 https 协议且主机在白名单内。"""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    parts = urlsplit(url.strip())
+    return parts.scheme.lower() == "https" and parts.hostname in _UPDATE_ASSET_HOSTS
+
+
+class _SafeHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """限制更新资产请求的重定向仅允许 https 协议，阻断 file:// 等协议降级。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        parts = urlsplit(str(newurl or "").strip())
+        if parts.scheme.lower() != "https" or not parts.netloc:
+            raise urllib.error.URLError(f"拒绝不安全的重定向地址: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_https_asset(request: urllib.request.Request, timeout: float):
+    """以仅允许 https 重定向的 opener 打开受信任资产 URL。"""
+    opener = urllib.request.build_opener(_SafeHttpsRedirectHandler())
+    return opener.open(request, timeout=timeout)
+
+
 def _checksums_url(download_url: str) -> Optional[str]:
     """由安装包地址推导同目录的 ``SHA256SUMS.txt`` 地址。
 
@@ -231,9 +255,9 @@ def _checksums_url(download_url: str) -> Optional[str]:
     Returns:
         Optional[str]: 校验清单地址；主机不受信任或路径异常时返回 ``None``。
     """
-    parts = urlsplit(download_url)
-    if parts.scheme != "https" or parts.hostname not in _UPDATE_ASSET_HOSTS:
+    if not _is_allowed_asset_url(download_url):
         return None
+    parts = urlsplit(download_url)
     directory, separator, _name = parts.path.rpartition("/")
     if not separator or not directory:
         return None
@@ -269,11 +293,14 @@ def _fetch_text(url: str, timeout: float = 20.0) -> Optional[str]:
     Returns:
         Optional[str]: 解码后的文本（最多读取 256 KiB）。
     """
+    if not _is_allowed_asset_url(url):
+        debug(f"拒绝拉取非白名单/非 https 校验清单地址: {url!r}")
+        return None
     request = urllib.request.Request(
         url, headers={"User-Agent": _ASSET_USER_AGENT}
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open_https_asset(request, timeout=timeout) as response:
             if response.status != 200:
                 return None
             return response.read(256 * 1024).decode("utf-8", "replace")
@@ -292,10 +319,13 @@ def _probe_remote_size(url: str, timeout: float = 20.0) -> int:
     Returns:
         int: 字节数；无法探测时返回 0。
     """
+    if not _is_allowed_asset_url(url):
+        debug(f"拒绝探测非白名单/非 https 安装包地址: {url!r}")
+        return 0
     headers = {"User-Agent": _ASSET_USER_AGENT, "Accept-Encoding": "identity"}
     try:
         request = urllib.request.Request(url, method="HEAD", headers=headers)
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open_https_asset(request, timeout=timeout) as response:
             length = _coerce_int(response.headers.get("Content-Length"))
             if length > 0:
                 return length
@@ -306,7 +336,7 @@ def _probe_remote_size(url: str, timeout: float = 20.0) -> int:
         ranged = urllib.request.Request(
             url, headers={**headers, "Range": "bytes=0-0"}
         )
-        with urllib.request.urlopen(ranged, timeout=timeout) as response:
+        with _open_https_asset(ranged, timeout=timeout) as response:
             content_range = response.headers.get("Content-Range") or ""
             _prefix, separator, total = content_range.rpartition("/")
             if separator:

@@ -603,7 +603,7 @@ class FramelessMainWindow(QMainWindow):
         if user32 is None or gdi32 is None:
             return False
         hwnd = self._msg_hwnd(msg)
-        if not int(hwnd or 0):
+        if not hwnd.value:
             return False
         try:
             hdc = wintypes.HDC(int(msg.wParam or 0))

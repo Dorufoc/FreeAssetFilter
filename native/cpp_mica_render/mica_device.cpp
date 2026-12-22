@@ -27,26 +27,27 @@ pD3DCompile g_compile = nullptr;
 HMODULE g_compilerModule = nullptr;
 
 /// 解析 ``D3DCompile``。返回 false 表示编译器不可用。
+/// 使用 LOAD_LIBRARY_SEARCH_SYSTEM32 防止工作目录 DLL 劫持，并用 call_once 保证线程安全。
 bool LoadCompiler() {
-    if (g_compile != nullptr) {
-        return true;
-    }
-    static const char* const kNames[] = {"d3dcompiler_47.dll", "d3dcompiler_46.dll",
-                                         "d3dcompiler_43.dll"};
-    for (const char* name : kNames) {
-        HMODULE mod = ::LoadLibraryA(name);
-        if (mod == nullptr) {
-            continue;
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        static const char* const kNames[] = {"d3dcompiler_47.dll", "d3dcompiler_46.dll",
+                                             "d3dcompiler_43.dll"};
+        for (const char* name : kNames) {
+            HMODULE mod = ::LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (mod == nullptr) {
+                continue;
+            }
+            auto fn = reinterpret_cast<pD3DCompile>(::GetProcAddress(mod, "D3DCompile"));
+            if (fn != nullptr) {
+                g_compilerModule = mod;
+                g_compile = fn;
+                return;
+            }
+            ::FreeLibrary(mod);
         }
-        auto fn = reinterpret_cast<pD3DCompile>(::GetProcAddress(mod, "D3DCompile"));
-        if (fn != nullptr) {
-            g_compilerModule = mod;
-            g_compile = fn;
-            return true;
-        }
-        ::FreeLibrary(mod);
-    }
-    return false;
+    });
+    return g_compile != nullptr;
 }
 
 /// UTF-16 -> UTF-8，失败时返回空串。

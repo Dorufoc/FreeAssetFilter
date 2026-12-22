@@ -670,12 +670,47 @@ class _SourceView(_StyledPreviewScrollArea):
 # ──────────────────────────────────────────────────────────────────────────────
 
 class _LinkTextBrowser(QTextBrowser):
-    """QTextBrowser 子类：为超链接提供右键上下文菜单。"""
+    """QTextBrowser 子类：为超链接提供右键上下文菜单，并拦截危险协议与外部资源加载。"""
+
+    _ALLOWED_EXTERNAL_SCHEMES = frozenset({"http", "https", "mailto"})
+    _BLOCKED_LOCAL_EXEC_EXTS = frozenset({
+        ".exe", ".bat", ".cmd", ".com", ".msi", ".msp", ".scr", ".pif",
+        ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+        ".hta", ".lnk", ".url", ".reg", ".inf", ".cpl", ".dll", ".ocx",
+        ".jar", ".py", ".pyw", ".sh", ".msc", ".appref-ms",
+    })
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._current_file: str = ""
         self.anchorClicked.connect(self._on_anchor_clicked)
+
+    def loadResource(self, resource_type: int, name: QUrl):  # noqa: N802
+        """拦截 Markdown 富文本中的网络/UNC/越界本地资源加载，防止未点击外连与 NTLM 泄漏。"""
+        scheme = (name.scheme() or "").lower()
+        raw = name.toString()
+        if raw.startswith("\\\\") or raw.startswith("//"):
+            return None
+        if scheme in ("http", "https", "ftp", "smb", "data"):
+            return None
+        if scheme and scheme != "file":
+            return None
+        if not self._current_file:
+            return None
+        try:
+            base_dir = Path(self._current_file).parent.resolve()
+            local_path = name.toLocalFile() if scheme == "file" else raw
+            if not local_path or local_path.startswith("\\\\"):
+                return None
+            target = Path(local_path)
+            if not target.is_absolute():
+                target = base_dir / target
+            resolved = target.resolve()
+            if not resolved.is_relative_to(base_dir):
+                return None
+        except Exception:
+            return None
+        return super().loadResource(resource_type, QUrl.fromLocalFile(str(resolved)))
 
     def _on_anchor_clicked(self, url: QUrl) -> None:
         """处理点击的超链接：#锚点 滚动到对应位置，外部链接用系统打开。"""
@@ -718,13 +753,28 @@ class _LinkTextBrowser(QTextBrowser):
         self.selectAll()
 
     def _open_anchor(self, anchor: str) -> None:
-        """在浏览器/系统中打开链接；相对路径基于当前文件目录解析。"""
-        url = QUrl(anchor)
-        if url.isRelative() and self._current_file:
-            base_dir = Path(self._current_file).parent
-            resolved = (base_dir / anchor).resolve()
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(resolved)))
-        else:
+        """在浏览器/系统中打开链接；仅允许安全协议与当前目录内非可执行相对路径。"""
+        text = str(anchor or "").strip()
+        if not text or text.startswith("\\\\") or text.startswith("//"):
+            return
+        url = QUrl(text)
+        scheme = (url.scheme() or "").lower()
+        if url.isRelative() and not scheme:
+            if not self._current_file:
+                return
+            try:
+                base_dir = Path(self._current_file).parent.resolve()
+                resolved = (base_dir / text).resolve()
+                if not resolved.is_relative_to(base_dir):
+                    return
+                if resolved.suffix.lower() in self._BLOCKED_LOCAL_EXEC_EXTS:
+                    return
+                if resolved.exists():
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(str(resolved)))
+            except Exception:
+                return
+            return
+        if scheme in self._ALLOWED_EXTERNAL_SCHEMES:
             QDesktopServices.openUrl(url)
 
     def _copy_anchor(self, anchor: str) -> None:
@@ -2321,6 +2371,8 @@ class TextPreviewerLayout(QWidget):
             return matches, resume_pos, has_more
 
         total_lines = text.count("\n") + 1
+        line = text.count("\n", 0, start) + 1
+        prev_line_pos = start
 
         for m in compiled.finditer(text, pos=start):
             match_start = m.start()
@@ -2339,7 +2391,8 @@ class TextPreviewerLayout(QWidget):
             if len(context) > 80:
                 context = context[:77] + "..."
 
-            line = text[:match_start].count("\n") + 1
+            line += text.count("\n", prev_line_pos, match_start)
+            prev_line_pos = match_start
             progress = int(match_start / text_len * 100)
             line_progress = 0 if total_lines <= 1 else int((line - 1) / total_lines * 100)
 

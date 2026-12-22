@@ -18,11 +18,12 @@ with an LRU cache and closest-zoom fallback.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import fitz
 
@@ -32,6 +33,11 @@ from sopeek.core import pools as thread_pools
 from PySide6.QtGui import QImage
 
 from sopeek.utils.app_logger import debug
+
+# 单页渲染像素与单边硬上限（防止 10x 缩放 + 高 DPR 引发数 GB OOM）
+_MAX_RENDER_PIXELS: int = 16_000_000  # 16M px (~48 MB RGB888)
+_MAX_RENDER_SIDE: int = 8192
+_MAX_POOLED_DOCS_PER_PATH: int = 2
 
 
 # ── Data classes (sioyek RenderRequest / RenderResponse) ──────────────
@@ -120,10 +126,14 @@ class _RenderTask(QRunnable):
         self,
         request: RenderRequest,
         callback: Callable[[RenderRequest, Optional[QImage]], None],
+        acquire_doc: Optional[Callable[[str], tuple[Optional[fitz.Document], int]]] = None,
+        release_doc: Optional[Callable[[str, fitz.Document, int], None]] = None,
     ) -> None:
         super().__init__()
         self._request: RenderRequest = request
         self._callback: Callable[[RenderRequest, Optional[QImage]], None] = callback
+        self._acquire_doc = acquire_doc
+        self._release_doc = release_doc
         self._cancelled: bool = False
 
     # ── Public ─────────────────────────────────────────────────────────
@@ -136,41 +146,58 @@ class _RenderTask(QRunnable):
         """
         self._cancelled = True
 
+    @staticmethod
+    def _clamped_scale(page_width: float, page_height: float, scale: float) -> float:
+        """将渲染倍率钳位到像素与单边上限内，防止 OOM。"""
+        if scale <= 0.0:
+            return 0.01
+        w = max(page_width, 1.0)
+        h = max(page_height, 1.0)
+        max_side_scale = _MAX_RENDER_SIDE / max(w, h)
+        max_area_scale = math.sqrt(_MAX_RENDER_PIXELS / (w * h))
+        return max(0.01, min(scale, max_side_scale, max_area_scale))
+
     # ── QRunnable ──────────────────────────────────────────────────────
 
     def run(self) -> None:
         """Execute the render.
 
-        1. Opens ``fitz.open(self._request.path)`` (per-thread document).
+        1. Acquires a pooled ``fitz.Document`` for ``self._request.path``
+           (exclusive to this task while rendering).
         2. Loads the target page and calls ``get_pixmap()`` with
-           ``zoom * dpr``.
-        3. Converts the pixmap to a ``QImage``.
+           clamped ``zoom * dpr``.
+        3. Converts the pixmap to an owning ``QImage``.
         4. Invokes ``self._callback(request, image)``.
-
-        If the file cannot be opened, the page index is out of range,
-        or the task was cancelled, the callback is invoked with
-        ``image=None``.
         """
         if self._cancelled:
             self._callback(self._request, None)
             return
 
-        # Open a fresh document per task (thread-safe pattern)
+        doc: Optional[fitz.Document] = None
+        doc_gen: int = 0
         try:
-            doc: fitz.Document = fitz.open(self._request.path)
+            if self._acquire_doc is not None:
+                doc, doc_gen = self._acquire_doc(self._request.path)
+            else:
+                doc = fitz.open(self._request.path)
         except Exception:
+            doc = None
+
+        if doc is None:
             self._callback(self._request, None)
             return
 
         try:
             page: fitz.Page = doc.load_page(self._request.page)
-            mat: fitz.Matrix = fitz.Matrix(
-                self._request.zoom * self._request.dpr,
-                self._request.zoom * self._request.dpr,
+            rect = page.rect
+            scale = self._clamped_scale(
+                float(rect.width),
+                float(rect.height),
+                float(self._request.zoom) * float(self._request.dpr),
             )
+            mat: fitz.Matrix = fitz.Matrix(scale, scale)
             pix: fitz.Pixmap = page.get_pixmap(matrix=mat, alpha=False)
 
-            # Copy samples out of the pixmap before it goes out of scope
             samples: bytes = bytes(pix.samples)
             w: int = pix.width
             h: int = pix.height
@@ -178,14 +205,17 @@ class _RenderTask(QRunnable):
             fmt: QImage.Format = (
                 QImage.Format_RGBA8888 if pix.alpha else QImage.Format_RGB888
             )
-            image: QImage = QImage(samples, w, h, stride, fmt)
+            image: Optional[QImage] = QImage(samples, w, h, stride, fmt).copy()
         except Exception:
             image = None
         finally:
-            try:
-                doc.close()
-            except Exception as exc:
-                debug(f"关闭 PDF 文档失败：{exc}")
+            if self._release_doc is not None:
+                self._release_doc(self._request.path, doc, doc_gen)
+            else:
+                try:
+                    doc.close()
+                except Exception as exc:
+                    debug(f"关闭 PDF 文档失败：{exc}")
 
         # If the task was cancelled while rendering, discard the result
         if self._cancelled:
@@ -263,8 +293,59 @@ class PdfBackgroundRenderer(QObject):
         # Tasks that have been submitted but have not yet completed.
         self._pending: List[_RenderTask] = []
 
+        # 受锁的 fitz.Document 复用池：避免每页重复 fitz.open，同时保证
+        # 每个 Document 实例同一时刻只被一个工作线程独占访问；cancel_all()
+        # 时立即关闭空闲句柄并使在途句柄归还时自动关闭。
+        self._doc_pool_lock: threading.Lock = threading.Lock()
+        self._doc_pool: Dict[str, List[fitz.Document]] = {}
+        self._doc_generation: int = 0
+
         # 默认使用全局线程池；允许注入私有池（测试隔离 / 嵌入式场景）。
         self._pool: QThreadPool = pool if pool is not None else thread_pools.pool("decode")
+
+    def _acquire_doc(self, path: str) -> tuple[Optional[fitz.Document], int]:
+        """从文档复用池借出一个独占 fitz.Document，池空时新开一个。"""
+        with self._doc_pool_lock:
+            gen = self._doc_generation
+            bucket = self._doc_pool.get(path)
+            if bucket:
+                return bucket.pop(), gen
+        try:
+            return fitz.open(path), gen
+        except Exception:
+            return None, gen
+
+    def _release_doc(self, path: str, doc: fitz.Document, gen: int) -> None:
+        """归还 fitz.Document 到复用池；若池已过期或满载则直接关闭。"""
+        should_close = False
+        with self._doc_pool_lock:
+            if gen != self._doc_generation:
+                should_close = True
+            else:
+                bucket = self._doc_pool.setdefault(path, [])
+                if len(bucket) < _MAX_POOLED_DOCS_PER_PATH:
+                    bucket.append(doc)
+                else:
+                    should_close = True
+        if should_close:
+            try:
+                doc.close()
+            except Exception as exc:
+                debug(f"关闭 PDF 文档失败：{exc}")
+
+    def _close_pooled_docs(self) -> None:
+        """递增代数并关闭所有空闲池中文档句柄。"""
+        docs_to_close: List[fitz.Document] = []
+        with self._doc_pool_lock:
+            self._doc_generation += 1
+            for bucket in self._doc_pool.values():
+                docs_to_close.extend(bucket)
+            self._doc_pool.clear()
+        for doc in docs_to_close:
+            try:
+                doc.close()
+            except Exception as exc:
+                debug(f"关闭缓存 PDF 文档失败：{exc}")
 
     # ── Public API ─────────────────────────────────────────────────────
 
@@ -324,62 +405,60 @@ class PdfBackgroundRenderer(QObject):
                 task.cancel()
             self._pending = [t for t in self._pending if t not in stale]
 
-            task = _RenderTask(request, self._on_render_complete)
+            task = _RenderTask(
+                request,
+                self._on_render_complete,
+                acquire_doc=self._acquire_doc,
+                release_doc=self._release_doc,
+            )
             self._pending.append(task)
 
         self._pool.start(task)
         return request.request_id
 
-    def find_cached(self, page: int, zoom: float) -> Optional[RenderResponse]:
+    def find_cached(
+        self,
+        page: int,
+        zoom: float,
+        *,
+        path: Optional[str] = None,
+        dpr: Optional[float] = None,
+    ) -> Optional[RenderResponse]:
         """Look up a cached render response.
 
-        Behaviour matches sioyek's ``PdfRenderer::find_rendered_page()``:
-
-        1. First, try an exact ``(page, zoom)`` match (zoom within
-           1e-6 tolerance).
-        2. If no exact match is found, fall back to the closest zoom
-           level for the same page *only if the zoom difference is
-           within 20 %* (sioyek's ``try_closest_rendered_page()``).
-
-           **Zoom-gate**: a fallback image whose zoom differs by more
-           than 20 % is rejected — rendering it would stretch a
-           low-resolution pixmap across a much larger display area,
-           producing extreme pixelation.  The caller will instead see
-           a "rendering..." placeholder until the exact-zoom render
-           completes.
-
-        Parameters
-        ----------
-        page : int
-            Zero-based page index.
-        zoom : float
-            Target zoom level.
-
-        Returns
-        -------
-        RenderResponse | None
-            The cached response if a match (exact or closest-zoom) was
-            found, or ``None`` if nothing could be served.  When
-            ``None`` is returned, the caller should call ``submit()``
-            and wait for the ``render_ready`` signal.
+        Validates ``path`` and ``dpr`` when provided so switching documents
+        or monitors with different DPI never serves stale bitmaps.
         """
+        def _matches_context(resp: RenderResponse) -> bool:
+            if path is not None and resp.request.path != path:
+                return False
+            if dpr is not None and abs(resp.request.dpr - dpr) > 1e-3:
+                return False
+            return True
+
         with self._lock:
-            # 1. Exact (page, zoom) match
+            # 1. Exact (page, zoom, path, dpr) match
             for req_id, resp in reversed(self._cache.items()):
-                if resp.request.page == page and abs(resp.request.zoom - zoom) < 1e-6:
+                if (
+                    resp.request.page == page
+                    and abs(resp.request.zoom - zoom) < 1e-6
+                    and _matches_context(resp)
+                ):
                     resp.timestamp = time.monotonic_ns()
                     self._cache.move_to_end(req_id)
                     return resp
 
             # 2. Closest-zoom fallback with zoom-gate
-            #    (sioyek try_closest_rendered_page, but limited to
-            #     avoid stretching a tiny pixmap across the viewport)
             best_key: Optional[int] = None
             best_resp: Optional[RenderResponse] = None
             best_diff: float = float("inf")
 
             for req_id, resp in self._cache.items():
-                if resp.request.page == page and resp.image is not None:
+                if (
+                    resp.request.page == page
+                    and resp.image is not None
+                    and _matches_context(resp)
+                ):
                     diff: float = abs(resp.request.zoom - zoom)
                     if diff < best_diff:
                         best_diff = diff
@@ -397,20 +476,13 @@ class PdfBackgroundRenderer(QObject):
             return best_resp
 
     def cancel_all(self) -> None:
-        """Cancel all pending requests and clear the cache.
-
-        Equivalent to sioyek's ``delete_old_pages(true)`` with the
-        force-all flag set.
-
-        All queued ``_RenderTask`` instances are marked as cancelled;
-        any that have already started rendering will skip storing
-        their result.  The LRU cache is emptied.
-        """
+        """Cancel all pending requests, clear the cache, and close pooled docs."""
         with self._lock:
             for task in self._pending:
                 task.cancel()
             self._pending.clear()
             self._cache.clear()
+        self._close_pooled_docs()
 
     def clear_cache(self) -> None:
         """Clear the LRU cache without cancelling pending requests.

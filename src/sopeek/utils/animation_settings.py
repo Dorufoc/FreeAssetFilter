@@ -19,29 +19,37 @@ from typing import Any, Optional
 #: 3~4ms）。滚动/悬停这类热路径每次重建实例就等于每次读一次设置文件——实测
 #: 滚动时主线程被拖住 100ms/次，正是"交互卡顿"的主因之一。这里复用一个实例，
 #: 并用设置文件的 mtime 判断是否需要刷新，既不读盘也不会吃到过期值。
+import time
+
 _cached_manager: Optional[Any] = None
 _cached_mtime_ns: int = -1
+_cached_stat_at: float = 0.0
+_STAT_THROTTLE_S: float = 0.5
 
 
 def _shared_settings_manager():
-    """取进程内复用的 V2 设置管理器（文件变更时自动重载）。"""
-    global _cached_manager, _cached_mtime_ns
+    """取进程内复用的 V2 设置管理器（文件变更时自动重载，热路径对 os.stat 节流）。"""
+    global _cached_manager, _cached_mtime_ns, _cached_stat_at
 
     from sopeek.core.managers.settings_manager_v2 import SettingsManagerV2
 
-    if _cached_manager is None:
+    first_init = _cached_manager is None
+    if first_init:
         _cached_manager = SettingsManagerV2()
 
-    try:
-        mtime_ns = os.stat(_cached_manager.file_path).st_mtime_ns
-    except OSError:
-        mtime_ns = -1
-    if mtime_ns != _cached_mtime_ns:
-        _cached_mtime_ns = mtime_ns
+    now = time.monotonic()
+    if first_init or (now - _cached_stat_at) >= _STAT_THROTTLE_S:
+        _cached_stat_at = now
         try:
-            _cached_manager.load(force=True)
-        except Exception:  # noqa: BLE001 - 读盘失败就退回缓存
-            pass
+            mtime_ns = os.stat(_cached_manager.file_path).st_mtime_ns
+        except OSError:
+            mtime_ns = -1
+        if mtime_ns != _cached_mtime_ns:
+            _cached_mtime_ns = mtime_ns
+            try:
+                _cached_manager.load(force=True)
+            except Exception:  # noqa: BLE001 - 读盘失败就退回缓存
+                pass
     return _cached_manager
 
 

@@ -198,6 +198,8 @@ pub struct SpkDirRow {
     pub created_len: u32,
     pub size: u64,
     pub is_dir: u8,
+    /// 显式初始化 3 字节填充，消除将 SpkDirRow 作为字节切片读取时的未定义行为（UB），ABI 保持 56 字节不变。
+    pub _pad: [u8; 3],
     /// Windows 属性位（P3.4；非 Windows 恒 0）。
     pub attrs: u32,
 }
@@ -266,6 +268,7 @@ pub fn rows_pod(handle: u64, first: i32, count: i32) -> Option<PodRows> {
             created_len,
             size,
             is_dir,
+            _pad: [0; 3],
             attrs,
         });
     }

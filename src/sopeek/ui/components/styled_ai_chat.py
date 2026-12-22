@@ -650,7 +650,8 @@ class StyledAIMessageList(QScrollArea):
         # 淡入），因此这里按发送时刻写入。需要固定文案时用 set_row_time_text。
         row.bubble.set_time_text(datetime.now().strftime("%H:%M"))
         self._column.insertWidget(self._column.count() - 1, row)
-        self._apply_row_widths()
+        self._apply_column_margins()
+        row.set_max_width(self._content_width())
         self.scroll_to_bottom()
         return row
 
@@ -843,7 +844,7 @@ class StyledAIMessageList(QScrollArea):
         content_width = self._content_width()
         rows = self._host.findChildren(ChatMessageRow)
         for row in rows:
-            row.set_max_width(content_width)
+            row.set_max_width(content_width, activate_parent=False)
         fallback_width = int(content_width * MESSAGE_WIDTH_RATIO)
         for bubble in self._host.findChildren(StyledChatBubble):
             # 行内的气泡可能嵌在行的内部容器里（如"头像 + 气泡"那一层），因此要
@@ -852,6 +853,9 @@ class StyledAIMessageList(QScrollArea):
             if self._belongs_to_row(bubble):
                 continue
             bubble.set_max_width(fallback_width)
+        if rows and self._host.layout() is not None:
+            self._host.layout().invalidate()
+            self._host.layout().activate()
 
     @staticmethod
     def _belongs_to_row(widget: QWidget) -> bool:

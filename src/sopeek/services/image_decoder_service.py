@@ -104,6 +104,34 @@ class ImageDecoderService:
     _RAW_LARGE_THRESHOLD: int = 10 * 1024 * 1024   # 10 MB
     _HEIF_LARGE_THRESHOLD: int = 20 * 1024 * 1024  # 20 MB
     _MAX_HEIF_DIMENSION: int = 2048
+    _MAX_DECODE_PIXELS: int = 64_000_000           # 64M px (~256 MB RGBA)
+    _MAX_IMAGE_DIMENSION: int = 16_384             # 单边上限
+    _HARD_REJECT_PIXELS: int = 256_000_000         # 超过 256M px 的 PSD 等无法预缩放格式直接拒绝
+
+    @classmethod
+    def _compute_bounded_size(
+        cls,
+        width: int,
+        height: int,
+        *,
+        max_pixels: Optional[int] = None,
+        max_dimension: Optional[int] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """若 ``(width, height)`` 超过像素或单边上限，返回等比缩放后的目标尺寸；否则 ``None``。"""
+        if width <= 0 or height <= 0:
+            return None
+        pixel_limit = max_pixels if max_pixels is not None else cls._MAX_DECODE_PIXELS
+        dim_limit = max_dimension if max_dimension is not None else cls._MAX_IMAGE_DIMENSION
+        ratio = 1.0
+        if max(width, height) > dim_limit:
+            ratio = min(ratio, dim_limit / max(width, height))
+        if width * height > pixel_limit:
+            import math
+
+            ratio = min(ratio, math.sqrt(pixel_limit / (width * height)))
+        if ratio >= 1.0:
+            return None
+        return max(1, int(width * ratio)), max(1, int(height * ratio))
 
     # ── 公共 API ─────────────────────────────────────────────────────
 
@@ -213,10 +241,21 @@ class ImageDecoderService:
             ``(True, QImage)`` 解码成功；``(False, "错误消息")`` 失败。
         """
         try:
+            from PySide6.QtCore import QSize
             from PySide6.QtGui import QImageReader
 
             reader = QImageReader(file_path)
             reader.setAutoTransform(True)
+            # 尺寸预检：超大图在解码前设置 scaledSize，避免全分辨率 OOM
+            size = reader.size()
+            if size.isValid():
+                bounded = cls._compute_bounded_size(size.width(), size.height())
+                if bounded is not None:
+                    debug(
+                        f"[ImageDecoderService] 标准图片超限预缩放 "
+                        f"{size.width()}x{size.height()} -> {bounded[0]}x{bounded[1]}: {file_path}"
+                    )
+                    reader.setScaledSize(QSize(bounded[0], bounded[1]))
             qimage = reader.read()
             if qimage.isNull():
                 return False, f"无法加载图片: {reader.errorString()}"
@@ -322,33 +361,40 @@ class ImageDecoderService:
 
         try:
             debug(f"[ImageDecoderService] 解码 HEIF/AVIF: {file_path}")
+            file_size = os.path.getsize(file_path)
             with PILImage.open(file_path) as img:
-                # ── 色彩模式转换 ─────────────────────────────────────
-                if img.mode in ('RGBA', 'LA', 'P'):
-                    img = img.convert('RGBA')
-                elif img.mode == 'L':
-                    img = img.convert('RGB')
-                elif img.mode in ('RGBX', 'RGBa'):
-                    img = img.convert('RGBA')
-                elif img.mode == '1':
-                    img = img.convert('RGB')
+                # 1. 先按文件头尺寸预检并决定目标缩放尺寸（未触发全图色彩转换）
+                orig_w, orig_h = img.size
+                max_dim = (
+                    cls._MAX_HEIF_DIMENSION
+                    if file_size > cls._HEIF_LARGE_THRESHOLD
+                    else cls._MAX_IMAGE_DIMENSION
+                )
+                target_size = cls._compute_bounded_size(
+                    orig_w, orig_h, max_dimension=max_dim
+                )
+
+                # 2. 若需要缩放，优先在色彩模式转换前缩小（避免全分辨率下再分配一份转色缓冲）
+                if target_size is not None:
+                    debug(
+                        f"[ImageDecoderService] HEIF/AVIF 预缩放 "
+                        f"{orig_w}x{orig_h} -> {target_size[0]}x{target_size[1]}: {file_path}"
+                    )
+                    try:
+                        img.draft(img.mode, target_size)
+                    except Exception:
+                        pass
+                    img.thumbnail(target_size, PILImage.Resampling.LANCZOS)
+
+                # 3. 色彩模式转换（此时已处于目标尺寸）
+                if img.mode in ('RGBA', 'LA', 'P', 'RGBX', 'RGBa'):
+                    out = img.convert('RGBA')
+                elif img.mode == 'RGB':
+                    out = img.copy()
                 else:
-                    img = img.convert('RGB')
+                    out = img.convert('RGB')
 
-                # ── 大文件降采样 ─────────────────────────────────────
-                file_size = os.path.getsize(file_path)
-                if file_size > cls._HEIF_LARGE_THRESHOLD:
-                    if (img.width > cls._MAX_HEIF_DIMENSION
-                            or img.height > cls._MAX_HEIF_DIMENSION):
-                        ratio = min(
-                            cls._MAX_HEIF_DIMENSION / img.width,
-                            cls._MAX_HEIF_DIMENSION / img.height,
-                        )
-                        new_width = int(img.width * ratio)
-                        new_height = int(img.height * ratio)
-                        img = img.resize((new_width, new_height), PILImage.Resampling.LANCZOS)
-
-                return img
+                return out
         except (OSError, IOError, ValueError, AssertionError) as e:
             raise CorruptFileError(f"HEIF/AVIF 文件损坏或不可读: {e}") from e
 
@@ -416,10 +462,22 @@ class ImageDecoderService:
         try:
             debug(f"[ImageDecoderService] 解码 PSD: {file_path}")
             psd = PSDImage.open(file_path)
+            psd_w = int(getattr(psd, "width", 0) or 0)
+            psd_h = int(getattr(psd, "height", 0) or 0)
+            if psd_w > 0 and psd_h > 0 and psd_w * psd_h > cls._HARD_REJECT_PIXELS:
+                raise MemoryError(
+                    f"PSD 画布尺寸过大 ({psd_w}x{psd_h})，超过安全内存上限"
+                )
             composited = psd.composite()
 
             if composited is None:
                 raise CorruptFileError("PSD 合成结果为空")
+
+            bounded = cls._compute_bounded_size(composited.width, composited.height)
+            if bounded is not None:
+                from PIL import Image as PILImage
+
+                composited.thumbnail(bounded, PILImage.Resampling.LANCZOS)
 
             if composited.mode != 'RGBA':
                 composited = composited.convert('RGBA')
@@ -464,7 +522,6 @@ class ImageDecoderService:
         """
         try:
             from PIL import Image as PILImage
-            import numpy as np
             from PySide6.QtGui import QImage
         except ImportError as e:
             warning(f"[ImageDecoderService] 转换 QImage 缺少依赖: {e}")
@@ -476,30 +533,31 @@ class ImageDecoderService:
                 warning("[ImageDecoderService] _pil_to_qimage 输入不是 PIL Image")
                 return None
 
-            # 统一到 RGBA 或 RGB
+            # 统一到 RGBA 或 RGB（仅在必要时转换）
             has_alpha = pil_image.mode in ('RGBA', 'LA', 'PA')
-            if pil_image.mode not in ('RGB', 'RGBA'):
-                pil_image = pil_image.convert('RGBA' if has_alpha else 'RGB')
+            target_mode = 'RGBA' if has_alpha else 'RGB'
+            if pil_image.mode != target_mode:
+                pil_image = pil_image.convert(target_mode)
 
-            img_array = np.array(pil_image)
-            height, width = img_array.shape[:2]
+            width, height = pil_image.size
+            channels = 4 if target_mode == 'RGBA' else 3
+            fmt = (
+                QImage.Format.Format_RGBA8888
+                if target_mode == 'RGBA'
+                else QImage.Format.Format_RGB888
+            )
+            bytes_per_line = width * channels
 
-            if pil_image.mode == 'RGBA':
-                bytes_per_line = width * 4
-                qimage = QImage(
-                    img_array.tobytes(),
-                    width, height,
-                    bytes_per_line,
-                    QImage.Format.Format_RGBA8888,
-                ).copy()
+            # 直接从 PIL 导出原始字节，跳过 numpy 中间数组拷贝；
+            # 若 QImage 行步长与紧凑行宽一致，直接写入 QImage 缓冲区（零额外 .copy()）。
+            raw = pil_image.tobytes("raw", target_mode)
+            qimage = QImage(width, height, fmt)
+            if not qimage.isNull() and qimage.bytesPerLine() == bytes_per_line:
+                buf = qimage.bits()
+                buf[: len(raw)] = raw
             else:
-                bytes_per_line = width * 3
-                qimage = QImage(
-                    img_array.tobytes(),
-                    width, height,
-                    bytes_per_line,
-                    QImage.Format.Format_RGB888,
-                ).copy()
+                qimage = QImage(raw, width, height, bytes_per_line, fmt).copy()
+            del raw
 
             if qimage.isNull():
                 warning("[ImageDecoderService] _pil_to_qimage 返回空 QImage")

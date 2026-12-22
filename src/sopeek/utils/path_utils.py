@@ -68,7 +68,7 @@ SENSITIVE_PATH_PATTERNS: List[str] = [
     r'^[A-Za-z]:\\ProgramData',
     r'^[A-Za-z]:\\Users\\[^\\]+\\AppData\\Local\\Microsoft',
     r'^[A-Za-z]:\\Users\\[^\\]+\\AppData\\Roaming\\Microsoft',
-    r'^[A-Za-z]:\\$Recycle\.Bin',
+    r'^[A-Za-z]:\\\$Recycle\.Bin',
     r'^[A-Za-z]:\\Config\.Msi',
     r'^[A-Za-z]:\\Documents and Settings',
     r'^[A-Za-z]:\\Boot',
@@ -249,16 +249,14 @@ def is_path_allowed(path: str, strict: bool = False) -> bool:
     # 初始化白名单
     _init_allowed_paths()
     
-    # 检查是否在白名单内
+    # 检查是否在白名单内（使用 normcase + commonpath 防止前缀绕过与盘符大小写误判）
+    norm_path_cmp = os.path.normcase(normalized_path)
     for allowed_path in _ALLOWED_BASE_PATHS:
         try:
-            # 检查路径是否以允许的路径开头
-            if normalized_path.lower().startswith(allowed_path.lower()):
+            allowed_cmp = os.path.normcase(os.path.normpath(os.path.abspath(allowed_path)))
+            if os.path.commonpath([norm_path_cmp, allowed_cmp]) == allowed_cmp:
                 return True
-            # 检查允许的路径是否以当前路径开头（当前路径是允许路径的父目录）
-            if allowed_path.lower().startswith(normalized_path.lower()):
-                return True
-        except Exception:
+        except (ValueError, OSError):
             continue
     
     # 非严格模式下，允许访问用户选择的文件（视频文件等）
@@ -467,11 +465,13 @@ def validate_safe_path(path: str, base_path: str = None) -> str:
     # 如果指定了基础路径，检查是否在基础路径下
     if base_path:
         base_path_resolved = os.path.realpath(os.path.abspath(os.path.expanduser(base_path)))
-        # 确保基础路径以分隔符结尾，防止部分匹配
-        if not base_path_resolved.endswith(os.sep):
-            base_path_resolved += os.sep
-        
-        if not resolved_path.startswith(base_path_resolved) and resolved_path != base_path_resolved.rstrip(os.sep):
+        resolved_cmp = os.path.normcase(resolved_path)
+        base_cmp = os.path.normcase(base_path_resolved)
+        try:
+            within = os.path.commonpath([resolved_cmp, base_cmp]) == base_cmp
+        except ValueError:
+            within = False
+        if not within:
             logger = _get_logger()
             if logger:
                 logger.error(f"路径遍历攻击检测: {path} 不在允许的目录 {base_path} 下")
@@ -492,14 +492,13 @@ def is_path_within_base(path: str, base_path: str) -> bool:
         bool: 如果路径在基础路径下返回True
     """
     try:
-        resolved_path = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
-        base_resolved = os.path.realpath(os.path.abspath(os.path.expanduser(base_path)))
-        
-        # 确保基础路径以分隔符结尾
-        if not base_resolved.endswith(os.sep):
-            base_resolved += os.sep
-        
-        return resolved_path.startswith(base_resolved) or resolved_path == base_resolved.rstrip(os.sep)
+        resolved_path = os.path.normcase(
+            os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+        )
+        base_resolved = os.path.normcase(
+            os.path.realpath(os.path.abspath(os.path.expanduser(base_path)))
+        )
+        return os.path.commonpath([resolved_path, base_resolved]) == base_resolved
     except Exception:
         return False
 

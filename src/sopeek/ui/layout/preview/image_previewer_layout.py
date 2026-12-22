@@ -1085,7 +1085,7 @@ class ImagePreviewerLayout(QWidget):
             py = int(round(local_pos.y()))
             w, h = frame_pixmap.width(), frame_pixmap.height()
             if 0 <= px < w and 0 <= py < h:
-                return QColor(frame_pixmap.toImage().pixel(px, py))
+                return QColor(frame_pixmap.copy(px, py, 1, 1).toImage().pixel(0, 0))
             return None
         pixmap = self._pixmap_item.pixmap()
         if pixmap.isNull():
@@ -1096,7 +1096,7 @@ class ImagePreviewerLayout(QWidget):
         py = int(round(local_pos.y()))
         w, h = pixmap.width(), pixmap.height()
         if 0 <= px < w and 0 <= py < h:
-            return QColor(pixmap.toImage().pixel(px, py))
+            return QColor(pixmap.copy(px, py, 1, 1).toImage().pixel(0, 0))
         return None
 
     def _copy_color_and_exit(self, event) -> None:

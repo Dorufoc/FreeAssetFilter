@@ -99,15 +99,17 @@ class FileIconManager(QObject):
             # 预算侧把它标为 pending，由这里在实例化时自己读档位。
             self._apply_budget_limits()
             self._icon_cache: OrderedDict = OrderedDict()
-            self._cache_lock = threading.Lock()
+            # 统一使用同一把 RLock 保护三套内存缓存，彻底消除跨缓存锁顺序反转
+            # （AB-BA 死锁）及 _trim_cache_family 无锁修改 _icon_cache 的竞态。
+            shared_cache_lock = threading.RLock()
+            self._cache_lock = shared_cache_lock
             self._system_icon_cache: OrderedDict[str, QPixmap] = OrderedDict()
-            self._system_icon_cache_lock = threading.Lock()
+            self._system_icon_cache_lock = shared_cache_lock
             # 主题化占位符缓存：键为 (file_path, *主题签名)。真实系统图标
             # 与主题无关，单独放在 _system_icon_cache；占位符由 SVG 主题色
             # 渲染，配色变化后需按新签名重新渲染。
             self._system_icon_placeholder_cache: OrderedDict = OrderedDict()
-            # RLock：占位符裁剪内会回调家族预算收敛（同一把锁重入）。
-            self._system_icon_placeholder_lock = threading.RLock()
+            self._system_icon_placeholder_lock = shared_cache_lock
 
     # ------------------------------------------------------------------
     # Public API

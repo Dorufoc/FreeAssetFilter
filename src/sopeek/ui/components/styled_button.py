@@ -384,9 +384,20 @@ class StyledButton(QPushButton):
 
     def _spin(self) -> None:
         """按墙钟时间推进 spinner 角度（与帧率无关，高刷下不会变快）。"""
+        if not self.isVisible():
+            return
         elapsed = time.monotonic() - self._spinner_started
         self._spinner_angle = (elapsed / self._SPINNER_PERIOD_S) * 360.0 % 360.0
         self.update()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._stop_spinner_timer()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._loading or self._progress is not None:
+            self._start_spinner_timer()
 
     def set_progress(self, value: float | None) -> None:
         """设置运行时进度模式（0.0 ~ 1.0），None 退出进度模式。

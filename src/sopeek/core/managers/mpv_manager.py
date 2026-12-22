@@ -241,8 +241,12 @@ class MPVManager(QObject):
         self._cleanup_event.set()  # 初始状态为已完成
         self._async_cleanup_thread: Optional[threading.Thread] = None
 
-        # 状态信号节流（默认最多 60fps）
-        self._state_emit_interval_ms = 16
+        # 状态信号节流（跟随面板帧间隔，120Hz 屏幕下可达 120fps，下限 4ms 上限 16ms）
+        try:
+            from sopeek.core.managers.frame_scheduler import panel_frame_ms
+            self._state_emit_interval_ms = max(4, min(16, int(round(panel_frame_ms()))))
+        except Exception:
+            self._state_emit_interval_ms = 8
         self._last_state_emit_time = 0.0
         self._state_emit_pending = False
         self._state_emit_timer = QTimer(self)

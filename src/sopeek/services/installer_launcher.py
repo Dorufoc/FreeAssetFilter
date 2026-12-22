@@ -269,12 +269,137 @@ def _python_recheck(
         raise
 
 
+def _safe_working_dir() -> str:
+    """返回提权安装器使用的只读系统工作目录，避免用户可写目录引发 DLL 劫持。"""
+    system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return str(Path(system_root))
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _WINTRUST_FILE_INFO(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", wintypes.DWORD),
+        ("pcwszFilePath", wintypes.LPCWSTR),
+        ("hFile", wintypes.HANDLE),
+        ("pgKnownSubject", ctypes.POINTER(_GUID)),
+    ]
+
+
+class _WINTRUST_DATA(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", wintypes.DWORD),
+        ("pPolicyCallbackData", ctypes.c_void_p),
+        ("pSIPClientData", ctypes.c_void_p),
+        ("dwUIChoice", wintypes.DWORD),
+        ("fdwRevocationChecks", wintypes.DWORD),
+        ("dwUnionChoice", wintypes.DWORD),
+        ("pFile", ctypes.POINTER(_WINTRUST_FILE_INFO)),
+        ("dwStateAction", wintypes.DWORD),
+        ("hWVTStateData", wintypes.HANDLE),
+        ("pwszURLReference", wintypes.LPCWSTR),
+        ("dwProvFlags", wintypes.DWORD),
+        ("dwUIContext", wintypes.DWORD),
+        ("pSignatureSettings", ctypes.c_void_p),
+    ]
+
+
+_WTD_UI_NONE = 2
+_WTD_REVOKE_NONE = 0
+_WTD_CHOICE_FILE = 1
+_WTD_STATEACTION_VERIFY = 1
+_WTD_STATEACTION_CLOSE = 2
+_WINTRUST_ACTION_GENERIC_VERIFY_V2 = _GUID(
+    0x00AAC56B,
+    0xCD44,
+    0x11D0,
+    (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE),
+)
+_TRUST_E_NOSIGNATURE = 0x800B0100
+
+
+def _verify_authenticode(path: Path) -> tuple[bool, str]:
+    """通过 WinVerifyTrust 校验安装包的 Windows Authenticode 数字签名。
+
+    Returns:
+        tuple[bool, str]: ``(是否通过, 失败原因)``。
+    """
+    if os.name != "nt":
+        return True, ""
+    try:
+        wintrust = ctypes.WinDLL("wintrust", use_last_error=True)
+        win_verify_trust = wintrust.WinVerifyTrust
+        win_verify_trust.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(_GUID),
+            ctypes.POINTER(_WINTRUST_DATA),
+        ]
+        win_verify_trust.restype = ctypes.c_long
+
+        file_info = _WINTRUST_FILE_INFO(
+            cbStruct=ctypes.sizeof(_WINTRUST_FILE_INFO),
+            pcwszFilePath=str(path),
+            hFile=None,
+            pgKnownSubject=None,
+        )
+        trust_data = _WINTRUST_DATA(
+            cbStruct=ctypes.sizeof(_WINTRUST_DATA),
+            pPolicyCallbackData=None,
+            pSIPClientData=None,
+            dwUIChoice=_WTD_UI_NONE,
+            fdwRevocationChecks=_WTD_REVOKE_NONE,
+            dwUnionChoice=_WTD_CHOICE_FILE,
+            pFile=ctypes.pointer(file_info),
+            dwStateAction=_WTD_STATEACTION_VERIFY,
+            hWVTStateData=None,
+            pwszURLReference=None,
+            dwProvFlags=0,
+            dwUIContext=0,
+            pSignatureSettings=None,
+        )
+        action_guid = _GUID(
+            _WINTRUST_ACTION_GENERIC_VERIFY_V2.Data1,
+            _WINTRUST_ACTION_GENERIC_VERIFY_V2.Data2,
+            _WINTRUST_ACTION_GENERIC_VERIFY_V2.Data3,
+            (ctypes.c_ubyte * 8)(*_WINTRUST_ACTION_GENERIC_VERIFY_V2.Data4),
+        )
+        status = int(
+            win_verify_trust(None, ctypes.byref(action_guid), ctypes.byref(trust_data))
+        )
+        # 释放 WinVerifyTrust 状态句柄
+        trust_data.dwStateAction = _WTD_STATEACTION_CLOSE
+        win_verify_trust(None, ctypes.byref(action_guid), ctypes.byref(trust_data))
+
+        unsigned_status = status & 0xFFFFFFFF
+        if unsigned_status == 0:
+            return True, ""
+        if unsigned_status == _TRUST_E_NOSIGNATURE:
+            return False, "安装包未包含有效的 Authenticode 数字签名，已取消安装。"
+        return (
+            False,
+            f"安装包 Authenticode 数字签名校验失败（0x{unsigned_status:08X}），已取消安装。",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, f"安装包数字签名校验异常：{exc}"
+
+
 def _safe_delete(path: Optional[Path]) -> None:
-    """Delete an installer quietly (missing files are not an error)."""
+    """Delete an installer quietly only if it is safely within the download root."""
     if path is None:
         return
+    resolved = _launch_path(str(path))
+    if resolved is None:
+        warning(f"拒绝删除越界或非法安装包路径: {path}")
+        return
     try:
-        path.unlink()
+        resolved.unlink()
     except FileNotFoundError:
         return
     except OSError as exc:
@@ -350,7 +475,7 @@ def launch_installer(path: Path | str) -> int:
         "runas",
         str(installer),
         None,
-        str(installer.parent),
+        _safe_working_dir(),
         SW_SHOWNORMAL,
     )
     return int(result or 0)
@@ -569,7 +694,22 @@ class InstallerLauncher(QObject):
             )
             return False
 
-        task = _VerifyTask(self._signals, self._service, Path(path_text), digest)
+        resolved = _launch_path(path_text)
+        if resolved is None:
+            self._signals.finished.emit(
+                (
+                    path_text,
+                    False,
+                    False,
+                    False,
+                    None,
+                    None,
+                    "安装包路径无效，已取消安装。",
+                )
+            )
+            return False
+
+        task = _VerifyTask(self._signals, self._service, resolved, digest)
         self._tasks.append(task)
         self._task_pool.start(task)
         return True
@@ -594,12 +734,18 @@ class InstallerLauncher(QObject):
                 identity,
                 error,
             ) = payload
-            path = Path(path_text) if path_text else None
+            resolved = _launch_path(path_text)
             try:
+                if resolved is None:
+                    _close_handle(handle)
+                    handle = None
+                    self._ensure_bridge_once()
+                    self._notify_failure(error or "安装包路径无效，已取消安装。")
+                    return
                 if not verified:
                     _close_handle(handle)
                     handle = None
-                    _safe_delete(path)
+                    _safe_delete(resolved)
                     self._ensure_bridge_once()
                     self._notify_failure(
                         error or "安装包校验未通过，已取消安装。"
@@ -616,19 +762,20 @@ class InstallerLauncher(QObject):
                 if not recheck_ok:
                     _close_handle(handle)
                     handle = None
-                    _safe_delete(path)
+                    _safe_delete(resolved)
                     self._ensure_bridge_once()
                     self._notify_failure(
                         error or "安装包复核失败，已取消安装。"
                     )
                     return
 
-                resolved = _launch_path(path_text)
-                if resolved is None:
+                sig_ok, sig_error = _verify_authenticode(resolved)
+                if not sig_ok:
                     _close_handle(handle)
                     handle = None
+                    _safe_delete(resolved)
                     self._ensure_bridge_once()
-                    self._notify_failure("安装包路径无效，已取消安装。")
+                    self._notify_failure(sig_error)
                     return
 
                 try:
@@ -811,6 +958,10 @@ def verify_and_launch_installer(
             return InstallerLaunchResult(
                 False, "安装包复核失败（哈希或文件标识不一致），已取消安装。"
             )
+
+        sig_ok, sig_error = _verify_authenticode(resolved)
+        if not sig_ok:
+            return InstallerLaunchResult(False, sig_error)
 
         try:
             ret = _shell_execute(resolved)

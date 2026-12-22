@@ -884,7 +884,12 @@ class StyledFluidBackground(QWidget):
 
     def _on_tick(self) -> None:
         """Advance animation state and request a repaint (GPU path only)."""
-        if not self._loaded or self._renderer != "gpu" or self._gpu_widget is None:
+        if (
+            not self._loaded
+            or self._renderer != "gpu"
+            or self._gpu_widget is None
+            or not self.isVisible()
+        ):
             return
         now = time.monotonic()
         last = self._last_tick_wall
@@ -1076,7 +1081,14 @@ class StyledFluidBackground(QWidget):
         # 否则 _ensure_gpu_renderer_after_show 会因 _suspended 直接返回。
         if self._suspended and self._loaded:
             self.resume(force=True)
+        elif self._loaded and self._renderer == "gpu":
+            self._start_animation()
         self._ensure_gpu_renderer_after_show()
+
+    def hideEvent(self, event) -> None:
+        """控件不可见时停止高频心跳，避免在后台以 120/240Hz 空转消耗 CPU/GPU。"""
+        self._stop_animation()
+        super().hideEvent(event)
 
     def _ensure_gpu_renderer_after_show(self) -> None:
         """GPU 控件未就绪时重建（节流 1s，避免 show/hide 抖动反复重建）。"""

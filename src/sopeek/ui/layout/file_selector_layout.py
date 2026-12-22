@@ -3452,14 +3452,20 @@ class FileSelectorLayout(QWidget):
         )
 
     def _matches_filter(self, name: str) -> bool:
-        """判断文件名是否匹配当前筛选正则（不区分大小写）。"""
+        """判断文件名是否匹配当前筛选正则（不区分大小写，缓存编译对象避免万级目录重复编译）。"""
         pattern = self._filter_pattern
         if not pattern:
             return True
-        try:
-            return re.search(pattern, name, re.IGNORECASE) is not None
-        except re.error:
-            return True
+        cached_pattern = getattr(self, "_compiled_filter_pattern", None)
+        compiled = getattr(self, "_compiled_filter_regex", None)
+        if cached_pattern != pattern or compiled is None:
+            try:
+                compiled = re.compile(pattern, re.IGNORECASE)
+            except re.error:
+                return True
+            self._compiled_filter_pattern = pattern
+            self._compiled_filter_regex = compiled
+        return compiled.search(name) is not None
 
     @staticmethod
     def _is_valid_regex(pattern: str) -> bool:

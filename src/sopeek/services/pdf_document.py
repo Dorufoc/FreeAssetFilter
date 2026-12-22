@@ -258,7 +258,7 @@ class PdfDocument:
         fmt: QImage.Format = (
             QImage.Format_RGBA8888 if alpha else QImage.Format_RGB888
         )
-        return QImage(samples, w, h, stride, fmt)
+        return QImage(samples, w, h, stride, fmt).copy()
 
     # ── Text extraction ───────────────────────────────────────────────
 

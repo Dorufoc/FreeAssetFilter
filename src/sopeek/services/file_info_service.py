@@ -193,6 +193,144 @@ _ARCHIVE_SIGNATURES = (
 
 _CACHE_LOCK = threading.Lock()
 _MAX_CACHE_ENTRIES = 800
+_CACHE_FLUSH_DEBOUNCE_SEC = 0.35
+# 内存缓存：{resolved_cache_file: (disk_sig, store_dict)}
+_STORE_MEMORY_CACHE: Dict[Path, Tuple[Optional[Tuple[int, int]], Dict[str, Any]]] = {}
+_DIRTY_STORES: Dict[Path, Dict[str, Any]] = {}
+_FLUSH_TIMERS: Dict[Path, threading.Timer] = {}
+
+# 媒体 ffprobe 探测内存缓存与异步在途集合（避免 UI 线程同步启动 ffprobe）
+_MEDIA_PROBE_CACHE_LOCK = threading.Lock()
+_MEDIA_PROBE_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+_MEDIA_PROBE_INFLIGHT: set[str] = set()
+_MEDIA_PROBE_CACHE_MAX = 256
+
+
+def _is_qt_main_thread() -> bool:
+    """判断当前是否运行在 Qt 主 UI 线程（不主动触发 PySide6 导入）。"""
+    import sys
+
+    qtcore = sys.modules.get("PySide6.QtCore")
+    if qtcore is None:
+        return False
+    try:
+        app = qtcore.QCoreApplication.instance()
+        if app is None:
+            return False
+        return qtcore.QThread.currentThread() == app.thread()
+    except Exception:
+        return False
+
+
+def _get_cached_media_probe(path: str) -> Optional[Dict[str, Any]]:
+    """读取命中的媒体探测内存缓存；指纹不符或未命中返回 None。"""
+    fp = _stat_fingerprint(path)
+    if fp is None:
+        return None
+    key = _cache_key(path)
+    with _MEDIA_PROBE_CACHE_LOCK:
+        cached = _MEDIA_PROBE_CACHE.get(key)
+        if cached is not None and cached[0] == fp["mtime_ns"] and cached[1] == fp["size"]:
+            return dict(cached[2])
+    return None
+
+
+def _store_media_probe_cache(path: str, probe: Dict[str, Any]) -> None:
+    """写入媒体探测内存缓存。"""
+    fp = _stat_fingerprint(path)
+    if fp is None:
+        return
+    key = _cache_key(path)
+    with _MEDIA_PROBE_CACHE_LOCK:
+        if len(_MEDIA_PROBE_CACHE) >= _MEDIA_PROBE_CACHE_MAX:
+            _MEDIA_PROBE_CACHE.clear()
+        _MEDIA_PROBE_CACHE[key] = (fp["mtime_ns"], fp["size"], dict(probe))
+
+
+def probe_media_async(
+    path: str,
+    callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+) -> None:
+    """在后台线程异步执行 ffprobe 并填充内存缓存。"""
+    key = _cache_key(path)
+    cached = _get_cached_media_probe(path)
+    if cached is not None:
+        if callback is not None:
+            callback(path, cached)
+        return
+
+    with _MEDIA_PROBE_CACHE_LOCK:
+        if key in _MEDIA_PROBE_INFLIGHT and callback is None:
+            return
+        _MEDIA_PROBE_INFLIGHT.add(key)
+
+    def _worker() -> None:
+        try:
+            probe = _media_probe(path)
+            _store_media_probe_cache(path, probe)
+            if callback is not None:
+                callback(path, probe)
+        except Exception as exc:  # noqa: BLE001
+            debug(f"[file_info_service] 后台 ffprobe 探测失败: {exc}")
+            if callback is not None:
+                callback(path, {})
+        finally:
+            with _MEDIA_PROBE_CACHE_LOCK:
+                _MEDIA_PROBE_INFLIGHT.discard(key)
+
+    threading.Thread(
+        target=_worker,
+        name="file-info-ffprobe",
+        daemon=True,
+    ).start()
+
+
+def _disk_sig(cache_file: Path) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(cache_file)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _flush_single_store(cache_file: Path) -> None:
+    """将指定缓存文件的脏内存数据原子落盘。"""
+    with _CACHE_LOCK:
+        timer = _FLUSH_TIMERS.pop(cache_file, None)
+        if timer is not None:
+            timer.cancel()
+        store = _DIRTY_STORES.pop(cache_file, None)
+        if store is None:
+            return
+        snapshot = {
+            "version": store.get("version", CACHE_VERSION),
+            "files": {k: dict(v) for k, v in store.get("files", {}).items() if isinstance(v, dict)},
+        }
+    try:
+        from sopeek.utils.atomic_json import write_json_atomic
+
+        write_json_atomic(cache_file, snapshot, indent=2, backup=False)
+        sig = _disk_sig(cache_file)
+        with _CACHE_LOCK:
+            if cache_file not in _DIRTY_STORES and cache_file in _STORE_MEMORY_CACHE:
+                _STORE_MEMORY_CACHE[cache_file] = (sig, _STORE_MEMORY_CACHE[cache_file][1])
+    except OSError as exc:
+        error(f"[file_info_service] 写入缓存失败: {exc}")
+
+
+def flush_cache(cache_path: Optional[str] = None) -> None:
+    """立即将防抖队列中的文件信息缓存落盘（进程退出或测试同步用）。"""
+    if cache_path is not None:
+        _flush_single_store(get_cache_path(cache_path).resolve())
+        return
+    with _CACHE_LOCK:
+        pending_files = list(_DIRTY_STORES.keys())
+    for cf in pending_files:
+        _flush_single_store(cf)
+
+
+import atexit
+atexit.register(flush_cache)
 
 
 # ---------------------------------------------------------------------------
@@ -212,12 +350,22 @@ def get_cache_path(cache_path: Optional[str] = None) -> Path:
 
 
 def _read_store(cache_path: Optional[str] = None) -> Dict[str, Any]:
-    """读取整份缓存仓库（失败返回空结构）。
+    """读取缓存仓库（优先命中内存缓存，避免每次全量 JSON 磁盘读取）。
 
     校验：顶层为 dict、``version`` 匹配、``files`` 为 dict；不满足
     均视为损坏缓存返回空结构（下次写入时整体重建）。
     """
-    cache_file = get_cache_path(cache_path)
+    cache_file = get_cache_path(cache_path).resolve()
+    with _CACHE_LOCK:
+        dirty = _DIRTY_STORES.get(cache_file)
+        if dirty is not None:
+            return dirty
+        sig = _disk_sig(cache_file)
+        cached = _STORE_MEMORY_CACHE.get(cache_file)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
+    store: Dict[str, Any] = {"version": CACHE_VERSION, "files": {}}
     try:
         if cache_file.exists():
             with open(cache_file, "r", encoding="utf-8") as f:
@@ -227,10 +375,16 @@ def _read_store(cache_path: Optional[str] = None) -> Dict[str, Any]:
                 and data.get("version") == CACHE_VERSION
                 and isinstance(data.get("files"), dict)
             ):
-                return data
+                store = data
     except (OSError, ValueError, TypeError):
         pass
-    return {"version": CACHE_VERSION, "files": {}}
+
+    sig = _disk_sig(cache_file)
+    with _CACHE_LOCK:
+        if cache_file in _DIRTY_STORES:
+            return _DIRTY_STORES[cache_file]
+        _STORE_MEMORY_CACHE[cache_file] = (sig, store)
+        return store
 
 
 def _stat_fingerprint(path: str) -> Optional[Dict[str, Any]]:
@@ -253,25 +407,20 @@ def read_cached(path: str, cache_path: Optional[str] = None) -> Optional[Dict[st
     if fingerprint is None:
         return None
     store = _read_store(cache_path)
-    entry = store.get("files", {}).get(key)
-    if not isinstance(entry, dict):
-        return None
-    if entry.get("mtime_ns") != fingerprint["mtime_ns"] or entry.get("size") != fingerprint["size"]:
-        return None
+    with _CACHE_LOCK:
+        entry = store.get("files", {}).get(key)
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("mtime_ns") != fingerprint["mtime_ns"] or entry.get("size") != fingerprint["size"]:
+            return None
+        details = entry.get("details")
+        hashes = entry.get("hashes")
+        details_copy = [list(row) for row in details] if isinstance(details, list) and all(
+            isinstance(row, (list, tuple)) and len(row) == 2 for row in details
+        ) else []
+        hashes_copy = dict(hashes) if isinstance(hashes, dict) else {}
 
-    # 结构校验：details 必须是 [[label, value], ...] 的二维列表；
-    # hashes 必须是 dict。任一不符时丢弃对应字段（宁缺毋滥）。
-    result: Dict[str, Any] = {}
-    details = entry.get("details")
-    if isinstance(details, list) and all(
-        isinstance(row, list) and len(row) == 2 for row in details
-    ):
-        result["details"] = details
-    else:
-        result["details"] = []
-    hashes = entry.get("hashes")
-    result["hashes"] = hashes if isinstance(hashes, dict) else {}
-    return result
+    return {"details": details_copy, "hashes": hashes_copy}
 
 
 def write_cached(
@@ -281,13 +430,14 @@ def write_cached(
     hashes: Optional[Dict[str, str]] = None,
     cache_path: Optional[str] = None,
 ) -> None:
-    """写入缓存条目（原子替换，后台线程调用）。"""
+    """写入缓存条目（更新内存缓存并防抖异步落盘）。"""
     fingerprint = _stat_fingerprint(path)
     if fingerprint is None:
         return
     key = _cache_key(path)
+    cache_file = get_cache_path(cache_path).resolve()
+    store = _read_store(cache_path)
     with _CACHE_LOCK:
-        store = _read_store(cache_path)
         entry = store.setdefault("files", {}).get(key)
         if not isinstance(entry, dict):
             entry = {}
@@ -295,25 +445,29 @@ def write_cached(
         entry["mtime_ns"] = fingerprint["mtime_ns"]
         entry["size"] = fingerprint["size"]
         if details is not None:
-            entry["details"] = list(details)
+            entry["details"] = [list(row) for row in details]
         if hashes is not None:
             entry["hashes"] = dict(hashes)
         files = store["files"]
-        # LRU：本次写入的条目冒泡到末尾（最近使用），超出上限时从头部
-        # （最旧）驱逐。_read_store 返回 json.load 的普通 dict（无
-        # move_to_end），用「取出再放回」等价实现。
+        # LRU：本次写入的条目冒泡到末尾（最近使用），超出上限时从头部（最旧）驱逐。
         if key in files:
             files[key] = files.pop(key)
         if len(files) > _MAX_CACHE_ENTRIES:
             for stale_key in list(files)[: len(files) - _MAX_CACHE_ENTRIES]:
                 files.pop(stale_key, None)
-        cache_file = get_cache_path(cache_path)
-        try:
-            from sopeek.utils.atomic_json import write_json_atomic
 
-            write_json_atomic(cache_file, store, indent=2, backup=False)
-        except OSError as exc:
-            error(f"[file_info_service] 写入缓存失败: {exc}")
+        _STORE_MEMORY_CACHE[cache_file] = (_disk_sig(cache_file), store)
+        _DIRTY_STORES[cache_file] = store
+
+        existing_timer = _FLUSH_TIMERS.pop(cache_file, None)
+        if existing_timer is not None:
+            existing_timer.cancel()
+        timer = threading.Timer(
+            _CACHE_FLUSH_DEBOUNCE_SEC, _flush_single_store, args=(cache_file,)
+        )
+        timer.daemon = True
+        _FLUSH_TIMERS[cache_file] = timer
+        timer.start()
 
 
 # ---------------------------------------------------------------------------
@@ -1023,14 +1177,16 @@ def _font_name_rows(path: str) -> List[Tuple[str, str]]:
     return rows
 
 
-def collect_light_rows(file_info: Dict[str, Any]) -> List[Tuple[str, str]]:
+def collect_light_rows(
+    file_info: Dict[str, Any],
+    *,
+    allow_blocking_probe: Optional[bool] = None,
+) -> List[Tuple[str, str]]:
     """按文件类型采集「选中即展示」的属性行。
 
     行序：类别 / 大小 / 修改时间 / 创建时间 + 类型附加行。
-    「分类」与「格式」合并为「类别」：值 = 大写扩展名 + 分类值
-    （如 PNG 图片、TXT 文本/代码、ZIP 压缩包）；图片类附加行中的
-    「格式」行不再重复展示。
-    目录与无法读取的文件仍返回类别等基础行，绝不抛异常。
+    视频类在 Qt 主线程调用时绝不同步启动 ffprobe（避免 80~300ms 阻塞）：
+    优先返回内存缓存结果，未命中则触发后台线程异步预热并先返回占位行。
     """
     path = str(file_info.get("path", ""))
     suffix = str(file_info.get("suffix", "")).lower()
@@ -1050,7 +1206,22 @@ def collect_light_rows(file_info: Dict[str, Any]) -> List[Tuple[str, str]]:
     elif is_audio_suffix(suffix):
         rows.extend(_audio_light_rows(path))
     elif is_video_suffix(suffix):
-        rows.extend(_video_light_rows(_media_probe(path)))
+        cached_probe = _get_cached_media_probe(path)
+        if cached_probe is not None:
+            rows.extend(_video_light_rows(cached_probe))
+        else:
+            can_block = (
+                allow_blocking_probe
+                if allow_blocking_probe is not None
+                else (not _is_qt_main_thread())
+            )
+            if can_block:
+                probe = _media_probe(path)
+                _store_media_probe_cache(path, probe)
+                rows.extend(_video_light_rows(probe))
+            else:
+                probe_media_async(path)
+                rows.extend(_video_light_rows({}))
     elif is_text_suffix(suffix):
         rows.extend(_text_light_rows(path))
     elif is_archive_suffix(suffix):
@@ -1059,6 +1230,18 @@ def collect_light_rows(file_info: Dict[str, Any]) -> List[Tuple[str, str]]:
         rows.extend(_font_name_rows(path))
     # 已并入「类别」的图片“格式”行不再重复展示
     return [(label, value) for label, value in rows if label != "格式"]
+
+
+def collect_light_rows_async(
+    file_info: Dict[str, Any],
+    callback: Callable[[List[Tuple[str, str]]], None],
+) -> None:
+    """在后台线程采集完整 light rows（含 ffprobe），完成后回调。"""
+    def _run() -> None:
+        rows = collect_light_rows(file_info, allow_blocking_probe=True)
+        callback(rows)
+
+    threading.Thread(target=_run, name="file-info-light-rows", daemon=True).start()
 
 
 # ---------------------------------------------------------------------------

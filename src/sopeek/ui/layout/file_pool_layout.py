@@ -3348,18 +3348,25 @@ class FilePoolLayout(QWidget):
         if import_mode == 0:
             self.clear_all_without_confirmation()
 
-        # 逐条导入，检查文件是否存在
+        # 逐条导入，检查文件是否存在并清洗 display_name 防止导出路径遍历
         success_count = 0
         unlinked = []
         for item in items:
             if not isinstance(item, dict) or "path" not in item:
                 continue
             item_path = item.get("path", "")
+            sanitized = dict(item)
+            raw_display = sanitized.get("display_name")
+            if isinstance(raw_display, str) and raw_display:
+                safe_name = os.path.basename(raw_display.replace("\\", "/")).strip()
+                if not safe_name or safe_name in (".", ".."):
+                    safe_name = os.path.basename(os.path.normpath(str(item_path)))
+                sanitized["display_name"] = safe_name
             if os.path.exists(item_path):
-                self.add_file(item)
+                self.add_file(sanitized)
                 success_count += 1
             else:
-                unlinked.append(item)
+                unlinked.append(sanitized)
 
         # 显示未链接文件处理
         if unlinked:
@@ -3848,7 +3855,7 @@ class FilePoolLayout(QWidget):
 
     @staticmethod
     def _get_unique_target_path(directory: str, filename: str) -> str:
-        """生成目标路径，避免文件名冲突。
+        """生成目标路径，避免文件名冲突，并严格约束在目标目录内防止路径遍历。
 
         Args:
             directory: 目标目录。
@@ -3857,12 +3864,19 @@ class FilePoolLayout(QWidget):
         Returns:
             唯一的完整目标路径。
         """
-        base, ext = os.path.splitext(filename)
-        candidate = os.path.join(directory, filename)
+        safe_name = os.path.basename(str(filename or "").replace("\\", "/")).strip()
+        if not safe_name or safe_name in (".", ".."):
+            safe_name = "unnamed"
+        real_dir = os.path.realpath(os.path.abspath(directory))
+        base, ext = os.path.splitext(safe_name)
+        candidate = os.path.join(directory, safe_name)
         counter = 1
         while os.path.exists(candidate):
             candidate = os.path.join(directory, f"{base}_{counter}{ext}")
             counter += 1
+        real_candidate = os.path.realpath(os.path.abspath(candidate))
+        if os.path.commonpath([os.path.normcase(real_dir), os.path.normcase(real_candidate)]) != os.path.normcase(real_dir):
+            raise ValueError(f"非法导出目标路径（路径遍历）: {filename!r}")
         return candidate
 
     # ═════════════════════════════════════════════════════════════════════

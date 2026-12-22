@@ -236,30 +236,33 @@ impl NativeEngine {
 fn candidate_native_dir_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
-    if let Ok(cwd) = env::current_dir() {
-        paths.push(cwd.join("sopeek").join("core").join("native"));
-        paths.push(cwd.join("core").join("native"));
-        paths.push(cwd.join("native"));
-        paths.push(cwd.join("sopeek").join("core").join("native").join("bin"));
-        paths.push(cwd.join("core").join("native").join("bin"));
-        paths.push(cwd.join("native").join("bin"));
-    }
-
+    // 优先搜索当前可执行文件所在的可信安装目录，防止不可信工作目录中的恶意 ffmpeg.exe 劫持。
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            paths.push(dir.join("sopeek").join("core").join("native"));
-            paths.push(dir.join("core").join("native"));
-            paths.push(dir.join("native"));
             paths.push(dir.join("sopeek").join("core").join("native").join("bin"));
             paths.push(dir.join("core").join("native").join("bin"));
             paths.push(dir.join("native").join("bin"));
+            paths.push(dir.join("sopeek").join("core").join("native"));
+            paths.push(dir.join("core").join("native"));
+            paths.push(dir.join("native"));
         }
     }
 
-    paths.push(PathBuf::from("sopeek").join("core").join("native"));
-    paths.push(PathBuf::from("core").join("native"));
+    if let Ok(cwd) = env::current_dir() {
+        paths.push(cwd.join("src").join("sopeek").join("core").join("native").join("bin"));
+        paths.push(cwd.join("sopeek").join("core").join("native").join("bin"));
+        paths.push(cwd.join("core").join("native").join("bin"));
+        paths.push(cwd.join("native").join("bin"));
+        paths.push(cwd.join("sopeek").join("core").join("native"));
+        paths.push(cwd.join("core").join("native"));
+        paths.push(cwd.join("native"));
+    }
+
+    paths.push(PathBuf::from("src").join("sopeek").join("core").join("native").join("bin"));
     paths.push(PathBuf::from("sopeek").join("core").join("native").join("bin"));
     paths.push(PathBuf::from("core").join("native").join("bin"));
+    paths.push(PathBuf::from("sopeek").join("core").join("native"));
+    paths.push(PathBuf::from("core").join("native"));
 
     let mut dedup = Vec::new();
     for p in paths {
@@ -331,20 +334,45 @@ pub(crate) fn run_command_with_timeout(
     }
 
     let mut child = command.spawn()?;
-    let start = Instant::now();
+    // 立即接管并在后台线程持续排空 stdout/stderr，避免 Windows 默认 4KB 匿名管道写满导致子进程永久死锁。
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        }
+        buf
+    });
+    let stderr_handle = thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        }
+        buf
+    });
 
-    loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(exit_status) = child.try_wait()? {
+            break exit_status;
         }
 
         if start.elapsed() >= timeout {
             let _ = child.kill();
-            return child.wait_with_output();
+            break child.wait()?;
         }
 
-        thread::sleep(Duration::from_millis(20));
-    }
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 // todo 24：ffprobe 时长探测 / seek 候选 / HW 命中判定 / MJPEG 抽帧编排
@@ -412,7 +440,12 @@ fn decode_via_t1(
 ) -> Option<Result<(Vec<u8>, u32, u32), i32>> {
     use infra::registry::{sniff_format, FormatId};
 
+    const MAX_T1_FILE_BYTES: u64 = 256 * 1024 * 1024;
     let fmt = sniff_format(path)?;
+    let file_len = fs::metadata(path).ok()?.len();
+    if file_len == 0 || file_len > MAX_T1_FILE_BYTES {
+        return Some(Err(STATUS_DECODE_FAILED));
+    }
     let bytes = fs::read(path).ok()?;
 
     let t1 = match fmt {
