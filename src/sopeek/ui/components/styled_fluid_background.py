@@ -218,9 +218,12 @@ class StyledFluidBackground(QWidget):
         self._gpu_attempted = False
         self._gpu_widget: QWidget | None = None
         self._static_pixmap: QPixmap | None = None
+        self._frozen_pixmap: QPixmap | None = None
         self._tick_count = 0
         self._last_tick_wall = 0.0
         self._time_state: _FluidTimeState | None = None
+        self._fps_mode: str = "auto"
+        self._min_frame_interval_s: float = 0.0
         self._parent_layout_slot: int | None = None
         self._theme_changed_slot: Callable | None = None
         self._colors_updated_slot: Callable | None = None
@@ -307,6 +310,7 @@ class StyledFluidBackground(QWidget):
             animate
             and self._loaded
             and not self._suspended
+            and self._fps_mode != "static"
             and self._renderer == "gpu"
             and self._gpu_widget is not None
             and len(self._palette) == self._PALETTE_SIZE
@@ -364,6 +368,43 @@ class StyledFluidBackground(QWidget):
         """
         return self._renderer
 
+    def target_fps_mode(self) -> str:
+        """返回当前动态背景帧率模式（``"auto"`` / ``"120"`` / ``"60"`` / ``"45"`` / ``"30"`` / ``"15"`` / ``"static"``）。"""
+        return self._fps_mode
+
+    def set_target_fps(self, mode: str) -> None:
+        """设置动态背景目标帧率（幂等）。
+
+        - ``"auto"``：跟随屏幕刷新率（不限速）；
+        - ``"120"`` / ``"60"`` / ``"45"`` / ``"30"`` / ``"15"``：按目标 FPS 节流；
+        - ``"static"``：静止（停掉高频心跳，保留单帧 GPU/CPU 画面）。
+        """
+        normalized = str(mode or "").strip().lower()
+        if normalized not in ("auto", "120", "60", "45", "30", "15", "static"):
+            normalized = "auto"
+        if normalized == self._fps_mode:
+            return
+        self._fps_mode = normalized
+        if normalized in ("auto", "static"):
+            self._min_frame_interval_s = 0.0
+        else:
+            self._min_frame_interval_s = 1.0 / float(int(normalized))
+
+        if not self._loaded or self._suspended:
+            return
+        if normalized == "static":
+            self._transition_from = None
+            self._transition_elapsed = 0.0
+            self._stop_animation()
+            if self._renderer == "gpu":
+                if self._time_state is None:
+                    self._time_state = self._create_time_state()
+                self._sync_gpu_widget()
+                if self._gpu_widget is not None:
+                    self._gpu_widget.update()
+        elif self._renderer == "gpu" and self.isVisible():
+            self._start_animation()
+
     def load(self, parent_layout_slot: int | None = None) -> None:
         """Prepare rendering and start the appropriate animation path.
 
@@ -388,20 +429,52 @@ class StyledFluidBackground(QWidget):
             # frame is already scrimmed instead of waiting for the first tick.
             self._sync_gpu_widget()
         elif self._renderer == "gpu_pending":
-            # P6.3：GPU 管线就绪前先用 CPU 静态帧占位（不再阻塞主线程）。
-            self._bake_static_frame()
+            # GPU 管线仅需 ~1 帧即可就绪：不再在主线程同步烘焙高开销 CPU 静态帧，
+            # 避免初次启动加载音频时阻塞 UI 线程；过渡期间由 paintEvent 用极轻量
+            # 线性渐变（或已冻结静帧）占位。
+            pass
         elif self._renderer == "cpu":
             self._bake_static_frame()
         self.update()
 
-    def suspend(self) -> None:
+    def _capture_gpu_frame(self) -> QPixmap | None:
+        """从当前 GPU 渲染控件抽取此刻的静态画面（失焦冻结复用，避免算法切换突变）。"""
+        gpu = self._gpu_widget
+        if gpu is None:
+            return None
+        try:
+            if hasattr(gpu, "is_ready") and not gpu.is_ready():
+                return None
+            image = gpu.grabFramebuffer()
+            if image is not None and not image.isNull():
+                pixmap = QPixmap.fromImage(image)
+                if not pixmap.isNull():
+                    return pixmap
+        except Exception:  # noqa: BLE001 - 离屏/驱动不支持抽帧时静默降级
+            pass
+        return None
+
+    def suspend(self, *, freeze_frame: bool = False) -> None:
         """挂起渲染：停 tick + 释放 GPU 纹理/静态帧（P7.4，可逆）。
 
-        最小化时调用；不销毁控件、不断开主题信号，因此 :meth:`resume`
-        可以直接重建。释放的显存是流体纹理（``w×h×4``，4K 下约 33MB）。
+        最小化/托盘时传 ``freeze_frame=False`` 彻底释放全部显存与内存；
+        窗口失焦但仍可见于桌面时传 ``freeze_frame=True``，从 GPU 抽取当前帧
+        静止展示并保留动画相位，恢复时无缝续播且无需拉起 CPU 重绘。
         """
         if not self._loaded:
             return
+        if freeze_frame and self.isVisible():
+            captured = self._capture_gpu_frame()
+            if captured is not None:
+                self._frozen_pixmap = captured
+            elif self._static_pixmap is not None and not self._static_pixmap.isNull():
+                self._frozen_pixmap = self._static_pixmap
+            elif self._frozen_pixmap is None or self._frozen_pixmap.isNull():
+                self._bake_static_frame()
+                self._frozen_pixmap = self._static_pixmap
+        else:
+            self._frozen_pixmap = None
+
         self._suspended = True
         self._transition_from = None
         self._transition_elapsed = 0.0
@@ -411,7 +484,7 @@ class StyledFluidBackground(QWidget):
         self.update()
 
     def resume(self, force: bool = False) -> None:
-        """从 :meth:`suspend` 恢复（P7.4）：重选渲染器并重建首帧。
+        """从 :meth:`suspend` 恢复（P7.4）：重选渲染器并从原相位续播。
 
         Args:
             force: 为 True 时跳过可见性检查（供 ``showEvent`` 在控件即将
@@ -425,21 +498,32 @@ class StyledFluidBackground(QWidget):
         self._suspended = False
         self._renderer = self._choose_renderer()
         if self._renderer == "gpu":
+            self._frozen_pixmap = None
             self._start_animation()
             self._sync_gpu_widget()
-        elif self._renderer in {"gpu_pending", "cpu"}:
+        elif self._renderer == "gpu_pending":
+            # 保留冻结的 GPU 静帧做无缝过渡，不拉起 CPU 重绘
+            pass
+        elif self._renderer == "cpu":
+            self._frozen_pixmap = None
             self._bake_static_frame()
         self.update()
 
     @classmethod
-    def suspend_all(cls) -> int:
+    def suspend_all(cls, *, freeze_frame: bool = False) -> int:
         """挂起所有存活实例（P7.4）；返回实际挂起的实例数。"""
         count = 0
         for widget in list(cls._LIVE_INSTANCES):
             try:
                 if widget._loaded and not getattr(widget, "_suspended", False):
-                    widget.suspend()
+                    widget.suspend(freeze_frame=freeze_frame)
                     count += 1
+                elif (
+                    widget._loaded
+                    and getattr(widget, "_suspended", False)
+                    and not freeze_frame
+                ):
+                    widget._frozen_pixmap = None
             except RuntimeError:
                 # C++ 对象已销毁（弱集滞后一拍），跳过
                 continue
@@ -473,6 +557,8 @@ class StyledFluidBackground(QWidget):
         self._stop_animation()
         self._release_gpu_widget()
         self._static_pixmap = None
+        self._frozen_pixmap = None
+        self._time_state = None
         self._renderer = None
         self._disconnect_theme_signals()
         type(self)._LIVE_INSTANCES.discard(self)
@@ -749,6 +835,7 @@ class StyledFluidBackground(QWidget):
             except RuntimeError:
                 pass
             self._static_pixmap = None
+            self._frozen_pixmap = None
             self._start_animation()
             self._sync_gpu_widget()
             self.update()
@@ -758,6 +845,7 @@ class StyledFluidBackground(QWidget):
             logger.warning("GPU fluid renderer not ready in time; falling back to CPU")
             self._release_gpu_widget()
             self._renderer = "cpu"
+            self._frozen_pixmap = None
             if self._static_pixmap is None:
                 self._bake_static_frame()
             self.update()
@@ -802,7 +890,11 @@ class StyledFluidBackground(QWidget):
         实测只有 21fps，是"界面帧率明显低于屏幕上限"的主要来源之一。
         空闲时帧调度器会自动降到 30fps 省电（见 frame_scheduler）。
         """
-        self._time_state = self._create_time_state()
+        if self._time_state is None:
+            self._time_state = self._create_time_state()
+        # 静止模式下不注册高频心跳，只渲染单帧 GPU 画面
+        if self._fps_mode == "static":
+            return
         # Reset the wall-clock baseline so the first post-start delta
         # measures from here instead of from an arbitrarily old tick.
         self._last_tick_wall = time.monotonic()
@@ -889,12 +981,20 @@ class StyledFluidBackground(QWidget):
             or self._renderer != "gpu"
             or self._gpu_widget is None
             or not self.isVisible()
+            or self._fps_mode == "static"
         ):
             return
         now = time.monotonic()
         last = self._last_tick_wall
+        elapsed = now - last if last > 0.0 else 0.033
+        if (
+            self._min_frame_interval_s > 0.0
+            and last > 0.0
+            and elapsed < self._min_frame_interval_s * 0.96
+        ):
+            return
         self._last_tick_wall = now
-        delta = now - last if last > 0.0 else 0.033
+        delta = elapsed
         self._tick_count += 1
         if self._time_state is None:
             self._time_state = self._create_time_state()
@@ -910,8 +1010,10 @@ class StyledFluidBackground(QWidget):
 
     def _sync_gpu_widget(self) -> None:
         """Upload the current animation state to the GPU shader widget."""
-        if self._gpu_widget is None or not self._palette or self._time_state is None:
+        if self._gpu_widget is None or not self._palette:
             return
+        if self._time_state is None:
+            self._time_state = self._create_time_state()
 
         state = self._time_state
         # 切歌过渡期间使用当前插值色，平滑融入新曲目色彩
@@ -1110,7 +1212,7 @@ class StyledFluidBackground(QWidget):
         if self._renderer == "gpu":
             self._start_animation()
             self._sync_gpu_widget()
-        elif self._renderer in {"gpu_pending", "cpu"}:
+        elif self._renderer == "cpu":
             self._bake_static_frame()
         self.update()
 
@@ -1129,10 +1231,32 @@ class StyledFluidBackground(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        if self._loaded and self._renderer == "cpu":
+        if (
+            self._frozen_pixmap is not None
+            and not self._frozen_pixmap.isNull()
+            and (self._suspended or self._renderer == "gpu_pending")
+        ):
+            painter.drawPixmap(
+                self.rect(), self._frozen_pixmap, self._frozen_pixmap.rect()
+            )
+        elif self._loaded and self._renderer == "cpu":
             pixmap = self._static_pixmap
             if pixmap is not None and not pixmap.isNull():
                 painter.drawPixmap(self.rect(), pixmap, pixmap.rect())
+        elif self._loaded and self._renderer == "gpu_pending" and self._palette:
+            from PySide6.QtGui import QLinearGradient
+
+            grad = QLinearGradient(0, 0, self.width(), self.height())
+            c_anchor = self._palette[3] if len(self._palette) > 3 else self._palette[0]
+            c_primary = self._palette[0]
+            c_second = self._palette[1] if len(self._palette) > 1 else c_primary
+            grad.setColorAt(0.0, c_anchor)
+            grad.setColorAt(0.5, c_primary)
+            grad.setColorAt(1.0, c_second)
+            painter.fillRect(self.rect(), grad)
+            ov = self._overlay_color()
+            if ov.alpha() > 0:
+                painter.fillRect(self.rect(), ov)
         # GPU 模式由子 QRhiWidget 完整绘制；宿主层保持透明，不能再用
         # palette[0] 绘制兜底底色，否则尺寸边缘会露出一圈非流体颜色。
         painter.end()

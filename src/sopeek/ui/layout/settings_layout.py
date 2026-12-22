@@ -50,6 +50,7 @@ from components.settings_card import (
     apply_settings_value_style,
 )
 from components.styled_dialog import create_danger_dialog
+from components.styled_combobox import StyledComboBox
 from components.styled_color_picker import _ColorPanel
 from components.custom_background import import_custom_background_image
 from components.theme_transition_overlay import (
@@ -806,10 +807,31 @@ class AppearanceSettingsPage(QWidget):
     }
 
     # 音频播放背景效果与分段索引的双向映射（顺序与 _build_ui 添加顺序一致）。
-    # fluid = 现有流体动态背景；cover = 封面高斯模糊 + 主色半透明遮罩。
-    AUDIO_EFFECT_MODES: tuple[str, ...] = ("fluid", "cover")
-    AUDIO_EFFECT_LABELS: tuple[str, ...] = ("流体", "模糊封面")
-    AUDIO_EFFECT_INDEX: dict[str, int] = {"fluid": 0, "cover": 1}
+    # fluid = 流体动态背景；aurora = 极光光谱背景（频谱联动）；cover = 模糊封面。
+    AUDIO_EFFECT_MODES: tuple[str, ...] = ("fluid", "aurora", "cover")
+    AUDIO_EFFECT_LABELS: tuple[str, ...] = ("流体", "极光", "模糊封面")
+    AUDIO_EFFECT_INDEX: dict[str, int] = {"fluid": 0, "aurora": 1, "cover": 2}
+
+    # 动态背景帧率配置与下拉索引的双向映射（顺序与 _build_ui 添加顺序一致）。
+    AUDIO_FPS_MODES: tuple[str, ...] = ("auto", "120", "60", "45", "30", "15", "static")
+    AUDIO_FPS_LABELS: tuple[str, ...] = (
+        "跟随屏幕刷新率",
+        "120FPS",
+        "60FPS",
+        "45FPS",
+        "30FPS",
+        "15FPS",
+        "静止",
+    )
+    AUDIO_FPS_INDEX: dict[str, int] = {
+        "auto": 0,
+        "120": 1,
+        "60": 2,
+        "45": 3,
+        "30": 4,
+        "15": 5,
+        "static": 6,
+    }
 
     #: 外观类设置（深色模式 / 主题色 / 窗口背景模式与弥散开关）发生用户改动时发出。
     #: 宿主 ``SettingsLayout`` 据此做实时预览：立即下发 ``tm`` 与主窗口（带过渡），
@@ -856,10 +878,15 @@ class AppearanceSettingsPage(QWidget):
         self._bg_params_updating: bool = False  # 编程式设置滑动条的守卫标志
         self._bg_params_row: QWidget | None = None  # 参数区容器（仅图像模式可见）
         # 音频播放背景效果（初值在 _build_ui 中从暂存缓存覆盖）
-        self._audio_effect: str = "fluid"  # "fluid"（流体） / "cover"（模糊封面）
+        self._audio_effect: str = "fluid"  # "fluid"（流体） / "aurora"（极光） / "cover"（模糊封面）
         self._audio_effect_updating: bool = False  # 编程式切换分段控件的守卫标志
         self._audio_row: SettingsRow | None = None
         self._audio_segmented: StyledSegmented | None = None
+        # 动态背景帧率（初值在 _build_ui 中从暂存缓存覆盖）
+        self._audio_fps: str = "auto"
+        self._audio_fps_updating: bool = False
+        self._audio_fps_row: SettingsRow | None = None
+        self._audio_fps_combo: StyledComboBox | None = None
         self._blur_slider: StyledSlider | None = None
         self._transparency_slider: StyledSlider | None = None
         self._blur_name_label: QLabel | None = None
@@ -983,6 +1010,12 @@ class AppearanceSettingsPage(QWidget):
             if _raw_audio_effect in self.AUDIO_EFFECT_MODES
             else "fluid"
         )
+        _raw_audio_fps = str(saved_bg.get("audio_fps", "auto") or "auto").strip().lower()
+        self._audio_fps = (
+            _raw_audio_fps
+            if _raw_audio_fps in self.AUDIO_FPS_MODES
+            else "auto"
+        )
 
         # ── 分组 2：窗口背景（简约 / 云母 / 图像） ──
         bg_group = QVBoxLayout()
@@ -1102,6 +1135,30 @@ class AppearanceSettingsPage(QWidget):
             self._audio_effect_updating = False
         self._audio_row.set_control(self._audio_segmented)
         bg_group.addWidget(self._audio_row)
+
+        # 动态背景帧率（仅流体 / 极光动态背景时可见）：下拉菜单实时预览并随外观持久化
+        self._audio_fps_row = SettingsRow(
+            title="动态背景帧率",
+            description="控制流体与极光背景的渲染帧率，静止模式仅渲染单帧",
+        )
+        self._audio_fps_combo = StyledComboBox(
+            items=list(self.AUDIO_FPS_LABELS),
+            size="sm",
+            align_right=True,
+        )
+        self._audio_fps_combo.setMinimumWidth(148)
+        self._audio_fps_updating = True
+        try:
+            self._audio_fps_combo.setCurrentIndex(
+                self.AUDIO_FPS_INDEX.get(self._audio_fps, 0)
+            )
+        finally:
+            self._audio_fps_updating = False
+        self._audio_fps_combo.current_index_changed.connect(
+            self._on_audio_fps_changed
+        )
+        self._audio_fps_row.set_control(self._audio_fps_combo)
+        bg_group.addWidget(self._audio_fps_row)
 
         layout.addLayout(bg_group)
 
@@ -1230,6 +1287,7 @@ class AppearanceSettingsPage(QWidget):
             "blur": self._bg_blur,
             "transparency": self._bg_transparency,
             "audio_effect": self._audio_effect,
+            "audio_fps": self._audio_fps,
         })
         self._update_bg_ui_state()
         self.appearance_changed.emit()
@@ -1238,7 +1296,7 @@ class AppearanceSettingsPage(QWidget):
         """音频播放背景效果切换处理（仅写入暂存并触发实时预览）。
 
         Args:
-            index: 新选中的分段索引（0 = 流体，1 = 模糊封面）。
+            index: 新选中的分段索引（0 = 流体，1 = 极光，2 = 模糊封面）。
         """
         if self._audio_effect_updating:
             return
@@ -1250,6 +1308,21 @@ class AppearanceSettingsPage(QWidget):
         if effect == self._audio_effect:
             return
         self._audio_effect = effect
+        self._stage_background_settings(self._bg_mode)
+        self.appearance_changed.emit()
+
+    def _on_audio_fps_changed(self, index: int) -> None:
+        """动态背景帧率下拉切换处理（仅写入暂存并触发实时预览）。"""
+        if self._audio_fps_updating:
+            return
+        fps_mode = (
+            self.AUDIO_FPS_MODES[index]
+            if 0 <= index < len(self.AUDIO_FPS_MODES)
+            else "auto"
+        )
+        if fps_mode == self._audio_fps:
+            return
+        self._audio_fps = fps_mode
         self._stage_background_settings(self._bg_mode)
         self.appearance_changed.emit()
 
@@ -1392,6 +1465,7 @@ class AppearanceSettingsPage(QWidget):
             "blur": self._bg_blur,
             "transparency": self._bg_transparency,
             "audio_effect": self._audio_effect,
+            "audio_fps": self._audio_fps,
         })
         self._update_bg_ui_state()
 
@@ -1417,6 +1491,7 @@ class AppearanceSettingsPage(QWidget):
                 "blur": self._bg_blur,
                 "transparency": self._bg_transparency,
                 "audio_effect": self._audio_effect,
+                "audio_fps": self._audio_fps,
             })
             v2.save()
         except Exception as exc:
@@ -1438,6 +1513,8 @@ class AppearanceSettingsPage(QWidget):
             self._bg_params_row.setVisible(is_image)
         if self._ambient_row is not None:
             self._ambient_row.setVisible(is_minimalist)
+        if self._audio_fps_row is not None:
+            self._audio_fps_row.setVisible(self._audio_effect in ("fluid", "aurora"))
 
     def _resolve_staged_theme_mode(self) -> str:
         """从暂存缓存解析主题偏好三态。
@@ -1898,6 +1975,12 @@ class AppearanceSettingsPage(QWidget):
             if _raw_audio_effect in self.AUDIO_EFFECT_MODES
             else "fluid"
         )
+        _raw_audio_fps = str(saved_bg.get("audio_fps", "auto") or "auto").strip().lower()
+        self._audio_fps = (
+            _raw_audio_fps
+            if _raw_audio_fps in self.AUDIO_FPS_MODES
+            else "auto"
+        )
         if self._ambient_toggle is not None:
             try:
                 self._ambient_toggle.toggled.disconnect(self._on_ambient_toggled)
@@ -1908,6 +1991,7 @@ class AppearanceSettingsPage(QWidget):
         self._sync_bg_segment()
         self._sync_bg_param_sliders()
         self._sync_audio_effect_segment()
+        self._sync_audio_fps_combo()
         self._update_bg_ui_state()
 
         # 性能档位：从暂存恢复展示（取消/关闭未提交时恢复原始值）。
@@ -1946,6 +2030,17 @@ class AppearanceSettingsPage(QWidget):
             self._audio_segmented.set_current_index(target, animate=False)
         finally:
             self._audio_effect_updating = False
+
+    def _sync_audio_fps_combo(self) -> None:
+        """按暂存的动态背景帧率同步下拉控件（守卫内切换，不触发处理器）。"""
+        if self._audio_fps_combo is None:
+            return
+        target = self.AUDIO_FPS_INDEX.get(self._audio_fps, 0)
+        self._audio_fps_updating = True
+        try:
+            self._audio_fps_combo.setCurrentIndex(target)
+        finally:
+            self._audio_fps_updating = False
 
     def get_staging_cache(self) -> SettingsStagingCache:
         """返回本页绑定的暂存缓存（调试与提交链路使用）。
@@ -5438,8 +5533,11 @@ class SettingsLayout(QWidget):
             bg.get("transparency", IMAGE_BG_TRANSPARENCY_DEFAULT)
         )
         audio_effect = bg.get("audio_effect", "fluid")
-        if audio_effect not in ("fluid", "cover"):
+        if audio_effect not in ("fluid", "aurora", "cover"):
             audio_effect = "fluid"
+        audio_fps = str(bg.get("audio_fps", "auto") or "auto").strip().lower()
+        if audio_fps not in ("auto", "120", "60", "45", "30", "15", "static"):
+            audio_fps = "auto"
         colors_dict = tm.snapshot_colors()
         try:
             colors_dict["accent"]["primary"] = saved_accent
@@ -5458,6 +5556,7 @@ class SettingsLayout(QWidget):
             "blur": bg_blur,
             "transparency": bg_transparency,
             "audio_effect": audio_effect,
+            "audio_fps": audio_fps,
         })
         v2.save()
 
@@ -5517,8 +5616,11 @@ class SettingsLayout(QWidget):
             staged_bg.get("transparency", IMAGE_BG_TRANSPARENCY_DEFAULT)
         )
         audio_effect = staged_bg.get("audio_effect", "fluid")
-        if audio_effect not in ("fluid", "cover"):
+        if audio_effect not in ("fluid", "aurora", "cover"):
             audio_effect = "fluid"
+        audio_fps = str(staged_bg.get("audio_fps", "auto") or "auto").strip().lower()
+        if audio_fps not in ("auto", "120", "60", "45", "30", "15", "static"):
+            audio_fps = "auto"
 
         # 通用页：主界面布局（classic 经典三栏 / workspace 新布局）。
         staged_general = staged.get("general", {}) if isinstance(staged, dict) else {}
@@ -5728,6 +5830,7 @@ class SettingsLayout(QWidget):
                 "blur": bg_blur,
                 "transparency": bg_transparency,
                 "audio_effect": audio_effect,
+                "audio_fps": audio_fps,
             })
             v2.set("general.layout_mode", layout_mode)
             v2.set("general.enable_ai_entry", ai_entry)
@@ -5869,8 +5972,11 @@ class SettingsLayout(QWidget):
             staged_bg.get("transparency", IMAGE_BG_TRANSPARENCY_DEFAULT)
         )
         audio_effect = staged_bg.get("audio_effect", "fluid")
-        if audio_effect not in ("fluid", "cover"):
+        if audio_effect not in ("fluid", "aurora", "cover"):
             audio_effect = "fluid"
+        audio_fps = str(staged_bg.get("audio_fps", "auto") or "auto").strip().lower()
+        if audio_fps not in ("auto", "120", "60", "45", "30", "15", "static"):
+            audio_fps = "auto"
         # 背景图片身份 = (文件名, 导入修订号)。单槽位同名覆盖时文件名恒定，
         # 必须并入修订号才能识别"再次选图内容已更换"（否则整段被跳过）。
         try:
@@ -5886,6 +5992,7 @@ class SettingsLayout(QWidget):
             bg_blur,
             bg_transparency,
             audio_effect,
+            audio_fps,
         )
         if state == self._last_applied_bg_state:
             return
@@ -5895,6 +6002,8 @@ class SettingsLayout(QWidget):
                 return
             if hasattr(mw, "set_audio_background_effect"):
                 mw.set_audio_background_effect(audio_effect)
+            if hasattr(mw, "set_audio_background_fps"):
+                mw.set_audio_background_fps(audio_fps)
             if mode == "image" and image_name:
                 image_path = str(backgrounds_dir() / image_name)
                 # 图片只在切换/更换时下发一次；滑块拖动预览（同一图片）仅更新

@@ -20,6 +20,7 @@ GNU Affero General Public License for more details.
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -42,6 +43,7 @@ from components.styled_fluid_background import (
     StyledFluidBackground,
     prewarm_top_level_rhi,
 )
+from components.styled_aurora_background import StyledAuroraBackground
 from components.styled_cover_background import StyledCoverBackground
 from components.styled_loading import StyledLoading
 from components.styled_music_info_panel import StyledMusicInfoPanel
@@ -741,51 +743,124 @@ class VideoPlayerLayout(QWidget):
             f"frames={result.frame_count} duration={result.duration:.2f}s"
         )
 
+    def _sample_live_spectrum_frame(self) -> Optional[Any]:
+        """按当前高精度平滑播放时钟采样实时频谱帧（供极光光谱背景调用）。
+
+        音频暂停、未就绪或频谱尚未完成预生成时返回 ``None``，背景据此平滑
+        回落至静谧自然流动，不影响播放。
+        """
+        if not self._current_media_is_audio or not self._media_ready:
+            return None
+        result = self._spectrum_result
+        if result is None:
+            return None
+        bar = self._player_bar
+        if bar is None:
+            return None
+        if not getattr(bar, "_playing", False) or getattr(
+            bar, "_smooth_clock_paused", False
+        ):
+            return None
+        if getattr(bar, "_smooth_interacting", False):
+            pos = float(getattr(bar, "_smooth_pos", self._current_position) or 0.0)
+        else:
+            anchor_ts = float(getattr(bar, "_smooth_anchor_ts", 0.0) or 0.0)
+            target_pos = float(
+                getattr(bar, "_smooth_target_pos", self._current_position) or 0.0
+            )
+            speed = float(getattr(bar, "_smooth_speed", 1.0) or 1.0)
+            dur = float(getattr(bar, "_smooth_duration", self._duration) or 0.0)
+            if anchor_ts > 0.0:
+                pos = target_pos + (time.monotonic() - anchor_ts) * speed
+            else:
+                pos = float(self._current_position or 0.0)
+            if dur > 0.0:
+                pos = max(0.0, min(dur, pos))
+            else:
+                pos = max(0.0, pos)
+        return result.frame_at(pos)
+
+    def set_audio_background_fps(self, fps_mode: str) -> None:
+        """设置动态音频背景（流体/极光）的目标帧率（幂等；主窗口/预览器宿主下发）。
+
+        Args:
+            fps_mode: ``"auto"`` / ``"120"`` / ``"60"`` / ``"45"`` / ``"30"`` / ``"15"`` / ``"static"``；
+                非法值按 ``"auto"`` 处理。
+        """
+        normalized = str(fps_mode or "").strip().lower()
+        if normalized not in ("auto", "120", "60", "45", "30", "15", "static"):
+            normalized = "auto"
+        self._audio_background_fps = normalized
+        if self._fluid_background is not None:
+            self._fluid_background.set_target_fps(normalized)
+        if self._aurora_background is not None:
+            self._aurora_background.set_target_fps(normalized)
+
     def set_audio_background_effect(self, effect: str) -> None:
         """切换音频播放背景效果（幂等；主窗口/预览器宿主下发）。
 
-        "fluid" 显示现有流体动态背景；"cover" 显示封面高斯模糊 + 主色
-        半透明遮罩；无封面时该层退化为主题色静态渐变（不启用流体动画）。
+        - ``"fluid"``：流体动态背景；
+        - ``"aurora"``：极光光谱动态背景（GPU 原生 + 实时音频频谱响应）；
+        - ``"cover"``：封面高斯模糊 + 主色半透明遮罩。
 
         Args:
-            effect: 目标效果，"cover" 或 "fluid"；其余值按 "fluid" 处理。
+            effect: 目标效果，``"fluid"`` / ``"aurora"`` / ``"cover"``；其余值按 ``"fluid"`` 处理。
         """
-        effect = "cover" if effect == "cover" else "fluid"
+        effect = effect if effect in ("fluid", "aurora", "cover") else "fluid"
         if effect == self._audio_background_effect:
             return
         self._audio_background_effect = effect
         self._apply_audio_background_layer()
 
     def _apply_audio_background_layer(self) -> None:
-        """按当前设置切换两层背景的可见性并管理流体渲染生命周期。
+        """按当前设置切换三层背景的可见性并管理 GPU 渲染生命周期。
 
-        - 封面模式：隐藏流体层；已加载的流体层挂起以释放动画/GPU 资源，
-          未加载则不加载（封面层无封面时自带主题色兜底）。
-        - 流体模式：显示流体层；音频表面可见时按需惰性加载或恢复渲染。
+        同一时刻仅激活一层背景：未激活的 GPU 层隐藏并挂起以释放动画/显存资源，
+        激活的 GPU 层在音频表面可见时按需惰性加载或恢复渲染。
         """
-        use_cover = self._audio_background_effect == "cover"
+        effect = self._audio_background_effect
+        use_cover = effect == "cover"
+        use_fluid = effect == "fluid"
+        use_aurora = effect == "aurora"
+
         if self._cover_background is not None:
             self._cover_background.setVisible(use_cover)
-        if self._fluid_background is None:
-            return
-        self._fluid_background.setVisible(not use_cover)
-        if use_cover:
-            if self._fluid_background_loaded:
-                try:
-                    self._fluid_background.suspend()
-                except RuntimeError:
-                    pass
-            return
-        if not self._current_media_is_audio:
-            return
-        if self._fluid_background_loaded:
-            try:
-                self._fluid_background.resume()
-            except RuntimeError:
-                pass
-        elif self.is_audio_mode:
-            self._fluid_background.load()
-            self._fluid_background_loaded = True
+
+        if self._fluid_background is not None:
+            self._fluid_background.setVisible(use_fluid)
+            if not use_fluid:
+                if self._fluid_background_loaded:
+                    try:
+                        self._fluid_background.suspend()
+                    except RuntimeError:
+                        pass
+            elif self._current_media_is_audio:
+                if self._fluid_background_loaded:
+                    try:
+                        self._fluid_background.resume()
+                    except RuntimeError:
+                        pass
+                elif self.is_audio_mode:
+                    self._fluid_background.load()
+                    self._fluid_background_loaded = True
+
+        if self._aurora_background is not None:
+            self._aurora_background.setVisible(use_aurora)
+            if not use_aurora:
+                if self._aurora_background_loaded:
+                    try:
+                        self._aurora_background.suspend()
+                    except RuntimeError:
+                        pass
+            elif self._current_media_is_audio:
+                if self._aurora_background_loaded:
+                    try:
+                        self._aurora_background.resume()
+                    except RuntimeError:
+                        pass
+                elif self.is_audio_mode:
+                    self._aurora_background.load()
+                    self._aurora_background_loaded = True
 
     def _current_preview_widget(self) -> QWidget:
         """返回当前可见的预览控件。
@@ -883,11 +958,15 @@ class VideoPlayerLayout(QWidget):
             if candidate.loadFromData(cover_data):
                 pixmap = candidate
 
-        # 流体背景配色：热切换时平滑过渡到新配色，冷启动直接就位
+        # 流体与极光光谱背景配色：热切换时平滑过渡到新配色，冷启动直接就位
         if len(palette) >= 2:
             self._fluid_background.set_custom_colors(palette, animate=animate)
+            if self._aurora_background is not None:
+                self._aurora_background.set_custom_colors(palette, animate=animate)
         else:
             self._fluid_background.use_accent_theme(animate=animate)
+            if self._aurora_background is not None:
+                self._aurora_background.use_accent_theme(animate=animate)
 
         # 封面模糊背景：原子更新封面与主色遮罩（热切换时平滑交叉淡入）
         if self._cover_background is not None:
@@ -996,7 +1075,7 @@ class VideoPlayerLayout(QWidget):
             f"video_player_layout_sync_{id(self)}"
         )
 
-        # 停止流体背景动画并释放其资源
+        # 停止流体与极光光谱背景动画并释放其资源
         if self._fluid_background is not None:
             try:
                 self._fluid_background.unload()
@@ -1004,6 +1083,12 @@ class VideoPlayerLayout(QWidget):
                 # 允许重复 cleanup 或已释放时忽略
                 pass
         self._fluid_background_loaded = False
+        if self._aurora_background is not None:
+            try:
+                self._aurora_background.unload()
+            except RuntimeError:
+                pass
+        self._aurora_background_loaded = False
         # 释放封面模糊背景持有的原图与缓存
         if self._cover_background is not None:
             try:
@@ -1280,15 +1365,19 @@ class VideoPlayerLayout(QWidget):
         audio_layout.setSpacing(0)
 
         self._fluid_background = StyledFluidBackground(self._audio_surface)
+        self._aurora_background = StyledAuroraBackground(self._audio_surface)
+        self._aurora_background.set_spectrum_provider(self._sample_live_spectrum_frame)
         self._cover_background = StyledCoverBackground(self._audio_surface)
         self._music_info_panel = StyledMusicInfoPanel(self._audio_surface)
 
         # 背景与信息面板共享同一单元格，信息面板居中浮于背景之上。
-        # 两层背景（流体 / 封面模糊）同格叠放，按设置项切换可见性。
+        # 三层背景（流体 / 极光光谱 / 封面模糊）同格叠放，按设置项切换可见性。
         audio_layout.addWidget(self._cover_background, 0, 0)
         audio_layout.addWidget(self._fluid_background, 0, 0)
+        audio_layout.addWidget(self._aurora_background, 0, 0)
         audio_layout.addWidget(self._music_info_panel, 0, 0, alignment=Qt.AlignCenter)
         self._cover_background.setVisible(False)
+        self._aurora_background.setVisible(False)
 
         self._audio_surface_index = self._stack.addWidget(self._audio_surface)
 
@@ -1326,8 +1415,11 @@ class VideoPlayerLayout(QWidget):
         self._audio_hot_switching: bool = False
         self._current_media_is_audio = False
         self._fluid_background_loaded: bool = False
-        # 音频播放背景效果："fluid"（流体动态背景） | "cover"（封面高斯模糊）
+        self._aurora_background_loaded: bool = False
+        # 音频播放背景效果："fluid"（流体） | "aurora"（极光光谱） | "cover"（模糊封面）
         self._audio_background_effect: str = "fluid"
+        # 动态音频背景帧率："auto"（跟随屏幕刷新率） | "120" | "60" | "45" | "30" | "15" | "static"
+        self._audio_background_fps: str = "auto"
         self._duration = 0.0
         self._current_position = 0.0
         self._current_speed = 1.0

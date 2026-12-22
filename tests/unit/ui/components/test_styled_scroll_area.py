@@ -313,3 +313,47 @@ def test_floating_external_scrollbar_receives_overscroll_sync(qapp) -> None:
     assert floating_bar._get_handle_rect().height() < floating_bar._compute_target_handle_size()
     wf.stop()
     assert floating_bar._overscroll_offset == pytest.approx(0.0, abs=0.1)
+
+
+def test_reverse_wheel_during_bottom_overscroll_never_jumps_scrollbar_to_top(qapp) -> None:
+    """回归：底部边界弹性回弹过程中立即反向向上滚轮，滚动条绝不闪现到顶部。"""
+    area = _make_scrollable_area(qapp, viewport_h=300, content_h=1800)
+    vbar = area.verticalScrollBar()
+    assert isinstance(vbar, StyledScrollBar)
+    wf: _WheelSmoothScrollFilter = area.viewport()._smooth_wheel_filter
+
+    # 滚到底部并继续向下滚轮，进入底部弹性状态（overscroll < 0）
+    vbar.setValue(vbar.maximum())
+    wf._v_axis.stop()
+    ev_down = _make_wheel_event(angle_delta=QPoint(0, -120))
+    assert wf._handle_wheel_event(ev_down) is True
+
+    # 推进若干帧使弹性已进入回弹阶段（overscroll < 0 且 overscroll_vel > 0）
+    now = time.perf_counter()
+    for i in range(10):
+        _val, _ov, _active = wf._v_axis.step(vbar, 42.0, 0.016, now + i * 0.016)
+        wf._sync_overscroll_visuals()
+    assert wf._v_axis.overscroll < -1.0
+    assert wf._v_axis.overscroll_vel > 0.0
+
+    # 立即反向向上滚轮
+    ev_up = _make_wheel_event(angle_delta=QPoint(0, 120))
+    assert wf._handle_wheel_event(ev_up) is True
+    assert wf._v_axis.overscroll == pytest.approx(0.0, abs=0.1)
+    assert wf._v_axis.overscroll_vel == pytest.approx(0.0, abs=0.1)
+
+    # 后续每一帧：overscroll 绝不能翻正，滑块 y 坐标始终停留在底部附近平滑上移（绝不闪现到 0）
+    bottom_y_before = vbar._get_handle_rect().y()
+    assert bottom_y_before > 180.0
+    now2 = time.perf_counter()
+    for i in range(40):
+        val, ov, _active = wf._v_axis.step(vbar, 42.0, 0.016, now2 + i * 0.016)
+        if val is not None:
+            vbar.setValue(val)
+        wf._sync_overscroll_visuals()
+        assert ov <= 0.0
+        assert vbar._get_handle_rect().y() > 150.0
+
+    assert vbar.value() < vbar.maximum()
+    wf.stop()
+

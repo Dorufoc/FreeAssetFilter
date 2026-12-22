@@ -107,6 +107,8 @@ class UnifiedPreviewerLayout(QWidget):
         self._show_system_files: bool = False
         # 音频播放背景效果（由主窗口下发；媒体预览器消费，默认流体背景）
         self._audio_background_effect: str = "fluid"
+        # 动态音频背景帧率（由主窗口下发；媒体预览器消费，默认跟随屏幕刷新率）
+        self._audio_background_fps: str = "auto"
         # Office 预览方式（由主窗口下发；Office 预览器消费，默认 Office 原生）
         self._office_preview_mode: str = "native"
         self._placeholder_label: Optional[QLabel] = None
@@ -744,12 +746,25 @@ class UnifiedPreviewerLayout(QWidget):
         创建时再下发。
 
         Args:
-            effect: "fluid"（流体动态背景）或 "cover"（封面高斯模糊）。
+            effect: "fluid"（流体动态背景）、"aurora"（极光光谱背景）或 "cover"（封面高斯模糊）。
         """
-        effect = "cover" if effect == "cover" else "fluid"
+        effect = effect if effect in ("fluid", "aurora", "cover") else "fluid"
         self._audio_background_effect = effect
         if self._current_preview_widget is not None:
             self._apply_audio_background_effect(self._current_preview_widget)
+
+    def set_audio_background_fps(self, fps_mode: str) -> None:
+        """运行时切换动态音频背景帧率（幂等；主窗口启动/设置提交路径调用）。
+
+        Args:
+            fps_mode: ``"auto"`` / ``"120"`` / ``"60"`` / ``"45"`` / ``"30"`` / ``"15"`` / ``"static"``。
+        """
+        normalized = str(fps_mode or "").strip().lower()
+        if normalized not in ("auto", "120", "60", "45", "30", "15", "static"):
+            normalized = "auto"
+        self._audio_background_fps = normalized
+        if self._current_preview_widget is not None:
+            self._apply_audio_background_fps(self._current_preview_widget)
 
     def set_office_preview_mode(self, mode: str) -> None:
         """运行时切换 Office 预览方式（幂等；主窗口启动/设置提交路径调用）。
@@ -783,6 +798,16 @@ class UnifiedPreviewerLayout(QWidget):
             setter(self._audio_background_effect)
         except Exception as exc:  # noqa: BLE001 - 开关下发失败不影响预览
             warning(f"音频背景效果下发失败: {exc}")
+
+    def _apply_audio_background_fps(self, widget: QWidget) -> None:
+        """将动态音频背景帧率下发给支持的预览器（不支持则静默跳过）。"""
+        setter = getattr(widget, "set_audio_background_fps", None)
+        if not callable(setter):
+            return
+        try:
+            setter(self._audio_background_fps)
+        except Exception as exc:  # noqa: BLE001 - 帧率下发失败不影响预览
+            warning(f"动态音频背景帧率下发失败: {exc}")
 
     def _apply_office_preview_mode(self, widget: QWidget) -> None:
         """将 Office 预览方式下发给支持的预览器（不支持则静默跳过）。"""
@@ -969,8 +994,9 @@ class UnifiedPreviewerLayout(QWidget):
                 self._apply_ai_entry_flag(self._current_preview_widget)
                 # Office 预览方式下发（Office 预览器消费；默认 PDF 转换）
                 self._apply_office_preview_mode(self._current_preview_widget)
-                # 音频背景效果下发（媒体预览器消费；默认流体背景）
+                # 音频背景效果与帧率下发（媒体预览器消费；默认流体背景 / 跟随屏幕刷新率）
                 self._apply_audio_background_effect(self._current_preview_widget)
+                self._apply_audio_background_fps(self._current_preview_widget)
                 # 显示隐藏/系统文件开关下发（仅支持的预览器；文件夹预览器消费）
                 self._apply_hidden_system_flags(self._current_preview_widget)
                 # 运行中操作宿主变化通知（Office 转换完成后 PDF 顶栏接管时迁移按钮）

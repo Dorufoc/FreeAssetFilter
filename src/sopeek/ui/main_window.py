@@ -950,8 +950,9 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         self._background_ambient = bool(background_saved.get("ambient", True))
         self._background_blur = background_saved.get("blur", 0.0)
         self._background_transparency = background_saved.get("transparency", 80)
-        # 音频播放背景效果（appearance.background.audio_effect；"fluid" | "cover"）
+        # 音频播放背景效果与动态背景帧率（appearance.background.audio_effect / audio_fps）
         self._audio_background_effect = background_saved.get("audio_effect", "fluid")
+        self._audio_background_fps = background_saved.get("audio_fps", "auto")
         self._blur_radius = blur_radius if blur_radius is not None else mica_saved["blur_radius"]
         # 背景色仅作回退默认值；实际绘制由 mixin 按主题决定（深色纯黑/浅色纯白）
         self._surface_color = surface_color if surface_color is not None else cfg["surface_color"]
@@ -1055,6 +1056,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             "blur": 0,
             "transparency": 80,
             "audio_effect": "fluid",
+            "audio_fps": "auto",
         }
         try:
             # 优先复用应用引导层提前加载的设置管理器（app/main.py 在
@@ -1091,8 +1093,11 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                     transparency = 80
                 transparency = max(0, min(100, transparency))
                 audio_effect = saved.get("audio_effect", "fluid")
-                if audio_effect not in ("fluid", "cover"):
+                if audio_effect not in ("fluid", "aurora", "cover"):
                     audio_effect = "fluid"
+                audio_fps = str(saved.get("audio_fps", "auto") or "auto").strip().lower()
+                if audio_fps not in ("auto", "120", "60", "45", "30", "15", "static"):
+                    audio_fps = "auto"
                 return {
                     "mode": mode,
                     "image": str(saved.get("image", "")),
@@ -1100,6 +1105,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                     "blur": blur,
                     "transparency": transparency,
                     "audio_effect": audio_effect,
+                    "audio_fps": audio_fps,
                 }
         except Exception as exc:
             debug(f"读取背景设置失败（回退默认值）：{exc}")
@@ -2142,10 +2148,13 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                     self._previewer.set_ai_entry_enabled(self._ai_entry_enabled)
                 except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻塞构建
                     warning(f"AI 入口开关下发失败: {exc}")
-                # 音频播放背景效果随启动读取结果下发（默认流体背景）
+                # 音频播放背景效果与动态帧率随启动读取结果下发
                 try:
                     self._previewer.set_audio_background_effect(
                         self._audio_background_effect
+                    )
+                    self._previewer.set_audio_background_fps(
+                        self._audio_background_fps
                     )
                 except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻塞构建
                     warning(f"音频背景效果下发失败: {exc}")
@@ -4713,20 +4722,33 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
 
     # ── 显存释放（P7.4）──────────────────────────────────────────────
 
-    def _suspend_background_renderers(self) -> None:
-        """挂起流体背景（停 tick + 释放颜色纹理）并释放 Mica 层像素。"""
+    def _suspend_background_renderers(self, *, freeze_frame: bool = False) -> None:
+        """挂起动态背景（停 tick + 释放 GPU 纹理）并按需释放 Mica 层像素。
+
+        Args:
+            freeze_frame: 为 True（窗口失焦但仍在桌面可见）时，流体/极光背景从
+                GPU 抽取当前帧并静止展示，保留动画相位以便恢复时无缝续播；
+                为 False（最小化/进入托盘）时彻底清空帧缓冲。
+        """
         try:
             from components.styled_fluid_background import StyledFluidBackground
 
-            StyledFluidBackground.suspend_all()
+            StyledFluidBackground.suspend_all(freeze_frame=freeze_frame)
         except Exception:  # noqa: BLE001 - 可选组件
             pass
-        mica = self._mica_material()
-        if mica is not None:
-            try:
-                mica.release_cached_layers()
-            except Exception:  # noqa: BLE001 - 释放失败降级为下次重烘焙
-                pass
+        try:
+            from components.styled_aurora_background import StyledAuroraBackground
+
+            StyledAuroraBackground.suspend_all(freeze_frame=freeze_frame)
+        except Exception:  # noqa: BLE001 - 可选组件
+            pass
+        if not freeze_frame:
+            mica = self._mica_material()
+            if mica is not None:
+                try:
+                    mica.release_cached_layers()
+                except Exception:  # noqa: BLE001 - 释放失败降级为下次重烘焙
+                    pass
 
     def _resume_background_renderers(self) -> None:
         """恢复流体背景（重建首帧）；Mica 释放过的视口层在此按需重建。
@@ -4739,6 +4761,12 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             from components.styled_fluid_background import StyledFluidBackground
 
             StyledFluidBackground.resume_all()
+        except Exception:  # noqa: BLE001 - 可选组件
+            pass
+        try:
+            from components.styled_aurora_background import StyledAuroraBackground
+
+            StyledAuroraBackground.resume_all()
         except Exception:  # noqa: BLE001 - 可选组件
             pass
         try:
@@ -4801,7 +4829,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                 return
         except RuntimeError:
             return
-        self._suspend_background_renderers()
+        self._suspend_background_renderers(freeze_frame=True)
 
     def eventFilter(self, obj: QWidget, event: QEvent) -> bool:
         """事件过滤器 - 标题栏拖拽（快捷键已迁至 ShortcutDispatcher）。
@@ -6000,20 +6028,37 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
     def set_audio_background_effect(self, effect: str) -> None:
         """运行时切换音频播放背景效果（设置提交/实时预览路径调用；幂等）。
 
-        取值 "fluid"（流体动态背景，默认）或 "cover"（封面高斯模糊 +
-        主色半透明遮罩）。已构建的预览器由宿主逐级下发，尚未构建的预览器
-        在创建时读取本开关。
+        取值 "fluid"（流体动态背景，默认）、"aurora"（极光光谱背景）或
+        "cover"（封面高斯模糊 + 主色半透明遮罩）。已构建的预览器由宿主逐级下发，
+        尚未构建的预览器在创建时读取本开关。
 
         Args:
             effect: 目标效果；非法值按 "fluid" 处理。
         """
-        effect = "cover" if effect == "cover" else "fluid"
+        effect = effect if effect in ("fluid", "aurora", "cover") else "fluid"
         self._audio_background_effect = effect
         if self._previewer is not None:
             try:
                 self._previewer.set_audio_background_effect(effect)
             except Exception as exc:  # noqa: BLE001 - 开关应用失败不抛给调用方
                 warning(f"音频背景效果应用失败: {exc}")
+
+    def set_audio_background_fps(self, fps_mode: str) -> None:
+        """运行时切换动态音频背景帧率（设置提交/实时预览路径调用；幂等）。
+
+        Args:
+            fps_mode: ``"auto"`` / ``"120"`` / ``"60"`` / ``"45"`` / ``"30"`` / ``"15"`` / ``"static"``；
+                非法值按 ``"auto"`` 处理。
+        """
+        normalized = str(fps_mode or "").strip().lower()
+        if normalized not in ("auto", "120", "60", "45", "30", "15", "static"):
+            normalized = "auto"
+        self._audio_background_fps = normalized
+        if self._previewer is not None:
+            try:
+                self._previewer.set_audio_background_fps(normalized)
+            except Exception as exc:  # noqa: BLE001 - 帧率应用失败不抛给调用方
+                warning(f"动态音频背景帧率应用失败: {exc}")
 
     def set_include_remote_drives(self, enabled: bool) -> None:
         """运行时切换网络/映射盘与光驱加载（设置提交路径调用；幂等）。

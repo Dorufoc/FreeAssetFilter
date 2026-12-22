@@ -346,6 +346,11 @@ class StyledScrollBar(QScrollBar):
         """在边界弹性状态下按偏移比例平滑压缩滑块长度。"""
         if abs(self._overscroll_offset) < 0.05 or track_size <= 0.0 or base_len <= 0.0:
             return base_len
+        # 仅当滚动条确实处于对应边界时才施加压缩，防止反向脱离边界瞬间残留误压缩
+        if self._overscroll_offset > 0.05 and self.value() > self.minimum():
+            return base_len
+        if self._overscroll_offset < -0.05 and self.value() < self.maximum():
+            return base_len
         eff_limit = (
             self._overscroll_limit
             if self._overscroll_limit > 1.0
@@ -436,16 +441,9 @@ class StyledScrollBar(QScrollBar):
         handle_range = max(0.0, track_size - handle_size)
         thickness = self._anim_thickness
 
-        if self._overscroll_offset > 0.05:
-            # 拉过顶部/左端：滑块紧贴起点边界并向起点压缩
-            pos = 0.0
-        elif self._overscroll_offset < -0.05:
-            # 拉过底部/右端：滑块紧贴终点边界并向终点压缩
-            pos = handle_range
-        else:
-            norm = (self.value() - self.minimum()) / max(1, span)
-            norm = max(0.0, min(1.0, norm))
-            pos = handle_range * norm
+        norm = (self.value() - self.minimum()) / max(1, span)
+        norm = max(0.0, min(1.0, norm))
+        pos = handle_range * norm
 
         if self.orientation() == Qt.Vertical:
             x = self.width() - thickness - self._padding
@@ -1251,10 +1249,16 @@ class _ScrollAxisPhysics:
 
         # 若当前处于反方向边界弹性状态，先吸收回弹偏移再正常滚动
         if self.overscroll * scroll_delta > 0.0:
-            # overscroll > 0（贴顶）且 scroll_delta > 0（向下滚）：吸收弹性
+            # overscroll > 0（贴顶）且 scroll_delta > 0（向下滚），或
+            # overscroll < 0（贴底）且 scroll_delta < 0（向上滚）：吸收弹性
             absorbed = min(abs(self.overscroll), abs(scroll_delta))
             self.overscroll -= math.copysign(absorbed, self.overscroll)
-            self.overscroll_vel *= 0.25
+            # 吸收弹性时清零回弹速度，避免残留速度在下一帧跨零翻转到对侧边界
+            if abs(self.overscroll) < self.OVERSCROLL_EPSILON:
+                self.overscroll = 0.0
+                self.overscroll_vel = 0.0
+            else:
+                self.overscroll_vel = 0.0
             remainder = abs(scroll_delta) - absorbed
             scroll_delta = math.copysign(remainder, scroll_delta)
             if abs(scroll_delta) < 0.5:
@@ -1540,6 +1544,7 @@ class _ScrollAxisPhysics:
                 abs(self.overscroll) >= self.OVERSCROLL_EPSILON
                 or abs(self.overscroll_vel) >= self.OVERSCROLL_VEL_EPSILON
             ):
+                prev_overscroll = self.overscroll
                 self.overscroll, self.overscroll_vel = _step_critically_damped_spring(
                     self.overscroll,
                     0.0,
@@ -1547,7 +1552,11 @@ class _ScrollAxisPhysics:
                     self.OVERSCROLL_OMEGA,
                     dt,
                 )
-                if overscroll_limit > 0.0 and abs(self.overscroll) > overscroll_limit:
+                # 边界回弹绝不允许跨过 0 翻转到对侧边界
+                if prev_overscroll != 0.0 and self.overscroll * prev_overscroll < 0.0:
+                    self.overscroll = 0.0
+                    self.overscroll_vel = 0.0
+                elif overscroll_limit > 0.0 and abs(self.overscroll) > overscroll_limit:
                     self.overscroll = math.copysign(overscroll_limit, self.overscroll)
                     self.overscroll_vel *= 0.25
                 if (
@@ -1827,6 +1836,7 @@ class _WheelSmoothScrollFilter(QObject):
         )
         if not handled:
             return False
+        self._sync_overscroll_visuals()
         self._ensure_ticking()
         return True
 
