@@ -523,6 +523,8 @@ class FilePoolLayout(QWidget):
         self._content_area.installEventFilter(self)
         # 卡片容器纳入事件过滤：Ctrl+滚轮在容器任意位置缩放卡片
         self._card_container.installEventFilter(self)
+        # 底栏纳入事件过滤：点击底栏空白或按钮时同步清除卡片键盘焦点框
+        self._bottom_bar.installEventFilter(self)
 
         # ── 框选多选（左键按住拖拽 = 橡皮筋框选）────────────────────────
         # 框内卡片进入"框选选中态"（虚线 accent 边框 + 半透明填充，不触发预览）；
@@ -585,6 +587,12 @@ class FilePoolLayout(QWidget):
 
         # 注册快捷键处理器（区域 pool；Escape 消费链也在此登记）
         self._register_shortcuts()
+
+        # 监听应用级焦点切换：一旦焦点离开当前光标卡片（如键盘切出文件池、
+        # Tab 移至底栏按钮、打开弹窗或窗口失活），立即隐藏卡片键盘焦点框。
+        app = QApplication.instance()
+        if app is not None:
+            app.focusChanged.connect(self._on_app_focus_changed)
 
     # ═════════════════════════════════════════════════════════════════════
     #  底栏（骨架保留部分）
@@ -871,6 +879,9 @@ class FilePoolLayout(QWidget):
             self._update_empty_hint_geometry()
             # 尺寸变化的低频路径做一次 overlay 全量兜底（滚动路径只刷可见卡）
             self._refresh_all_card_overlays()
+        # 池内底栏鼠标按下：鼠标操作过程不显示卡片键盘焦点框
+        if obj is self._bottom_bar and event.type() == QEvent.MouseButtonPress:
+            self.clear_keyboard_focus_visual()
         # 池视口 / 卡片容器 / 卡片及其子控件：滚轮缩放 + 左键框选 + 右键批量移除
         is_pool_target = (
             obj is self._scroll_area.viewport()
@@ -886,6 +897,8 @@ class FilePoolLayout(QWidget):
                     self._handle_card_zoom(event)
                     return True
             elif event.type() == QEvent.MouseButtonPress:
+                # 鼠标操作（点卡片、点空白、拖拽框选、右键等）一律隐藏键盘焦点框
+                self.clear_keyboard_focus_visual()
                 if (
                     event.button() == Qt.LeftButton
                     and not isinstance(obj, QAbstractButton)
@@ -1258,10 +1271,12 @@ class FilePoolLayout(QWidget):
             return
         delta = event.angleDelta().y()
         if delta > 0:
-            new_scale = min(self._card_scale_max, self._card_scale + 0.1)
+            new_scale = min(self._card_scale_max, round(self._card_scale + 0.1, 2))
         elif delta < 0:
-            new_scale = max(self._card_scale_min, self._card_scale - 0.1)
+            new_scale = max(self._card_scale_min, round(self._card_scale - 0.1, 2))
         else:
+            return
+        if abs(new_scale - self._card_scale) < 1e-9:
             return
         self._card_scale = new_scale
         if self._view_mode == "grid":
@@ -2637,6 +2652,12 @@ class FilePoolLayout(QWidget):
 
     def _unregister_shortcuts(self) -> None:
         """注销本组件登记的快捷键处理器（清理路径调用，幂等）。"""
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.focusChanged.disconnect(self._on_app_focus_changed)
+            except (RuntimeError, TypeError):
+                pass
         try:
             from sopeek.core.shortcuts import shortcut_dispatcher
 
@@ -2762,12 +2783,34 @@ class FilePoolLayout(QWidget):
             return
         self._scroll_card_into_view(card)
 
+    def clear_keyboard_focus_visual(self) -> None:
+        """清除池内所有卡片的键盘焦点描边（幂等，保留逻辑光标位置）。
+
+        鼠标操作（点击卡片、点击任意空白区域、拖拽框选）或键盘焦点移出
+        文件池卡片区时调用，确保焦点框仅在键盘操作期间显示，不常驻画面。
+        """
+        for card in list(self._card_widgets.values()):
+            try:
+                if getattr(card, "_keyboard_focused", False):
+                    card.set_keyboard_focused(False)
+            except RuntimeError:
+                continue
+
+    def _on_app_focus_changed(self, _old, new) -> None:
+        """应用焦点变化回调：焦点离开当前光标卡片时隐藏卡片键盘焦点框。"""
+        if new is None:
+            self.clear_keyboard_focus_visual()
+            return
+        current_card = self._card_widgets.get(getattr(self, "_cursor_path", ""))
+        if current_card is None or new is not current_card:
+            self.clear_keyboard_focus_visual()
+
     def _sync_cursor_to(self, path: str) -> None:
-        """只更新键盘光标状态与描边（不抢焦点、不滚动）。
+        """只同步逻辑键盘光标位置并清除焦点描边（不抢焦点、不滚动、不显示框）。
 
         鼠标点击卡片时调用：与文件选择器的 ``_sync_nav_cursor`` 同口径，
-        使「点哪张，方向键就从哪张继续」；同时避免点击后 ``setFocus``
-        把焦点从卡片内部按钮抢走。
+        使「点哪张，后续按方向键就从哪张继续」；鼠标操作过程中绝不显示
+        键盘焦点框，并同步清除此前残留的键盘焦点描边。
 
         Args:
             path: 目标卡片路径（不在池中时静默忽略）。
@@ -2777,22 +2820,8 @@ class FilePoolLayout(QWidget):
         norm = os.path.normpath(path)
         if norm not in self._card_widgets:
             return
-        old_path = getattr(self, "_cursor_path", "")
-        if old_path and old_path != norm:
-            old_card = self._card_widgets.get(old_path)
-            if old_card is not None:
-                try:
-                    old_card.set_keyboard_focused(False)
-                except RuntimeError:
-                    pass
         self._cursor_path = norm
-        card = self._card_widgets.get(norm)
-        if card is None:
-            return
-        try:
-            card.set_keyboard_focused(True)
-        except RuntimeError:
-            pass
+        self.clear_keyboard_focus_visual()
 
     def _scroll_card_into_view(self, card) -> None:
         """把卡片滚动到池视口内（上下各留 8px 边距）。

@@ -189,3 +189,60 @@ def test_acrylic_theme_transition_uses_fade_not_circle_and_tweens_brightness(qap
             mw._force_quit = True
             mw.close()
             mw.deleteLater()
+
+
+def test_win10_fallback_for_native_acrylic_and_floating_pool(qapp):
+    from sopeek.ui.floating_pool_window import FloatingPoolWindow
+    from sopeek.ui.mica import winapi
+
+    # 1. Win10 (Build 19045): set_native_acrylic 必须先扩展帧再调用 WCA 亚克力
+    extend_calls = []
+    wca_calls = []
+    with (
+        patch.object(winapi, "windows_build_number", return_value=19045),
+        patch.object(
+            winapi,
+            "dwm_extend_frame_into_client_area",
+            side_effect=lambda h, e=True: extend_calls.append((h, e)) or True,
+        ),
+        patch.object(
+            winapi,
+            "set_window_acrylic",
+            side_effect=lambda h, en, **kw: wca_calls.append((h, en, kw)) or True,
+        ),
+    ):
+        assert winapi.set_native_acrylic(12345, True, dark=True, tint_rgba=(8, 8, 10, 180))
+        assert extend_calls == [(12345, True)]
+        assert len(wca_calls) == 1
+        assert wca_calls[0][2]["tint_rgba"] == (8, 8, 10, 180)
+
+    # 2. FloatingPoolWindow 在 RoundedAcrylicBackdrop 失败时自动回退到 WCA + SetWindowRgn
+    fp_wca = []
+    fp_rgn = []
+    with (
+        patch("sopeek.ui.floating_pool_window.is_system_transparency_enabled", return_value=True),
+        patch("sopeek.ui.floating_pool_window.is_battery_saver_enabled", return_value=False),
+        patch("sopeek.ui.floating_pool_window.RoundedAcrylicBackdrop.attach", return_value=False),
+        patch(
+            "sopeek.ui.floating_pool_window.set_window_acrylic",
+            side_effect=lambda h, en, **kw: fp_wca.append((h, en)) or True,
+        ),
+        patch(
+            "sopeek.ui.floating_pool_window.set_window_rounded_region",
+            side_effect=lambda *a: fp_rgn.append(a) or True,
+        ),
+        patch("sopeek.ui.floating_pool_window.clear_window_region", return_value=True),
+        patch.object(QApplication, "platformName", return_value="windows"),
+    ):
+        pool = FloatingPoolWindow()
+        try:
+            with patch.object(FloatingPoolWindow, "_native_hwnd", return_value=54321):
+                ok = pool._apply_native_acrylic(force=True)
+                assert ok is True
+                assert pool._acrylic_backend == "wca"
+                assert pool.is_acrylic_active is True
+                assert fp_wca and fp_wca[0] == (54321, True)
+                assert len(fp_rgn) >= 1
+        finally:
+            pool.close()
+            pool.deleteLater()

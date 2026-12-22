@@ -278,14 +278,24 @@ def test_pool_tab_wrap_focuses_card_ring_and_returns_to_bottom_bar(
     assert focused in pool._card_widgets.values()
     assert focused._keyboard_focused is True
 
-    # 下一项从卡片列表停靠点继续回到第一个底栏按钮，而不是把卡片逐个当成停靠点。
+    # 下一项从卡片列表停靠点继续回到第一个底栏按钮，卡片焦点描边随之隐藏。
     assert controller._cycle_zone_focus(False)
     assert QApplication.focusWidget() is rename
+    assert focused._keyboard_focused is False
 
     # 反向从编辑按钮进入卡片列表，同样必须显示卡片焦点描边。
     assert controller._cycle_zone_focus(True)
     focused = QApplication.focusWidget()
     assert focused in pool._card_widgets.values()
+    assert focused._keyboard_focused is True
+
+    # 点击宿主内任意 NoFocus 空白区域：卡片焦点描边立即消失。
+    QTest.mouseClick(host, Qt.MouseButton.LeftButton, pos=host.rect().topLeft())
+    QApplication.processEvents()
+    assert focused._keyboard_focused is False
+
+    # 键盘快捷键重新切回储存池：卡片焦点描边恢复显示。
+    assert controller._do_focus_pool() is True
     assert focused._keyboard_focused is True
 
 

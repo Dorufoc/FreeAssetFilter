@@ -165,6 +165,13 @@ class ShortcutController(QObject):
         etype = event.type()
         if etype == QEvent.Type.MouseButtonPress:
             if isinstance(watched, QWidget):
+                if self._event_in_host(watched):
+                    pool = self._pool()
+                    clear_focus_visual = getattr(
+                        pool, "clear_keyboard_focus_visual", None
+                    )
+                    if callable(clear_focus_visual):
+                        clear_focus_visual()
                 zone = self._zone_of(watched)
                 if zone:
                     self._zone = zone
@@ -588,6 +595,11 @@ class ShortcutController(QObject):
         if current is not None and focus is not None:
             try:
                 if focus is current or current.isAncestorOf(focus):
+                    # 若卡片此前通过鼠标点击获焦，焦点描边处于隐藏态；
+                    # 键盘快捷键显式切回储存池时必须重新显示焦点描边。
+                    set_kf = getattr(current, "set_keyboard_focused", None)
+                    if callable(set_kf):
+                        set_kf(True)
                     self._flash_zone("pool")
                     return True
             except RuntimeError:

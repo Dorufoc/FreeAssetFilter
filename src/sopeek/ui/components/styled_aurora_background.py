@@ -38,6 +38,7 @@ from PySide6.QtWidgets import QWidget
 
 from components._styled_aurora_cpu import render_aurora_static_frame
 from components._styled_fluid_math import ease_in_out_cubic, hsv_shift, mix_rgb, wrap_phase
+from components.styled_fluid_background import _FadeInScrim
 from sopeek.core.managers.heartbeat_manager import HeartbeatManager
 from sopeek.ui.theme import tm
 
@@ -192,6 +193,7 @@ class StyledAuroraBackground(QWidget):
     _PALETTE_DRIFT_SAT = 5.0
     _PALETTE_DRIFT_VAL = 4.0
     _PALETTE_TRANSITION_DURATION_S = 0.80
+    _FADE_IN_DURATION_S = 0.45
 
     _HUE_SHIFTS = (-24, 0, 22, 46, -48)
     _SAT_MULS = (1.30, 1.38, 1.22, 1.15, 1.45)
@@ -237,6 +239,10 @@ class StyledAuroraBackground(QWidget):
         self._last_baked_palette: list[QColor] | None = None
         self._last_gpu_rebuild_at: float = 0.0
         self._gpu_deadline: float = 0.0
+        self._fade_in_pending: bool = False
+        self._fade_in_active: bool = False
+        self._fade_in_elapsed: float = 0.0
+        self._fade_scrim: _FadeInScrim | None = None
 
         self.use_accent_theme()
 
@@ -311,6 +317,7 @@ class StyledAuroraBackground(QWidget):
         if normalized == "static":
             self._transition_from = None
             self._transition_elapsed = 0.0
+            self._stop_fade_in()
             self._stop_animation()
             if self._renderer == "gpu":
                 self._sync_gpu_widget()
@@ -319,15 +326,26 @@ class StyledAuroraBackground(QWidget):
         elif self._renderer == "gpu" and self.isVisible():
             self._start_animation()
 
-    def load(self) -> None:
-        """准备渲染器并启动高频帧动画。"""
+    def load(self, *, fade_in: bool = False) -> None:
+        """准备渲染器并启动高频帧动画。
+
+        Args:
+            fade_in: 为 True（且非静止模式）时，GPU 管线就绪后从轻量静态渐变
+                平滑渐进淡入极光动态动画。
+        """
         self._loaded = True
+        self._fade_in_pending = bool(fade_in) and self._fps_mode != "static"
         self._connect_theme_signals()
         self._renderer = self._choose_renderer()
         if self._renderer == "gpu":
             self._start_animation()
             self._sync_gpu_widget()
+            if self._fade_in_pending:
+                self._fade_in_pending = False
+                self._start_fade_in()
         elif self._renderer == "cpu":
+            self._fade_in_pending = False
+            self._stop_fade_in()
             self._bake_static_frame()
         self.update()
 
@@ -373,6 +391,8 @@ class StyledAuroraBackground(QWidget):
         self._suspended = True
         self._transition_from = None
         self._transition_elapsed = 0.0
+        self._fade_in_pending = False
+        self._stop_fade_in()
         self._stop_animation()
         self._release_gpu_widget()
         self._static_pixmap = None
@@ -432,6 +452,8 @@ class StyledAuroraBackground(QWidget):
         self._loaded = False
         self._transition_from = None
         self._transition_elapsed = 0.0
+        self._fade_in_pending = False
+        self._stop_fade_in(destroy=True)
         self._spectrum_provider = None
         self._stop_animation()
         self._release_gpu_widget()
@@ -713,10 +735,15 @@ class StyledAuroraBackground(QWidget):
             self._frozen_pixmap = None
             self._start_animation()
             self._sync_gpu_widget()
+            if self._fade_in_pending and self._fps_mode != "static":
+                self._fade_in_pending = False
+                self._start_fade_in()
             self.update()
             return
         if time.monotonic() >= self._gpu_deadline:
             logger.warning("GPU 极光背景管线就绪超时，回退 CPU 静态帧")
+            self._fade_in_pending = False
+            self._stop_fade_in()
             self._release_gpu_widget()
             self._renderer = "cpu"
             self._frozen_pixmap = None
@@ -833,6 +860,9 @@ class StyledAuroraBackground(QWidget):
                 self._transition_from = None
                 self._transition_elapsed = 0.0
 
+        if self._fade_in_active:
+            self._advance_fade_in(delta)
+
         self._sync_gpu_widget()
         self._gpu_widget.update()
 
@@ -888,10 +918,72 @@ class StyledAuroraBackground(QWidget):
     # Qt Events
     # ------------------------------------------------------------------
 
+    def _start_fade_in(self) -> None:
+        """启动 GPU 极光背景渐进淡入（在轻量占位渐变之上平滑显露）。"""
+        if self._fps_mode == "static" or self._FADE_IN_DURATION_S <= 0.0:
+            self._stop_fade_in()
+            return
+        if self._fade_scrim is None:
+            self._fade_scrim = _FadeInScrim(self, self._paint_placeholder_gradient)
+        self._fade_in_active = True
+        self._fade_in_elapsed = 0.0
+        self._fade_scrim.setGeometry(self.rect())
+        self._fade_scrim.set_opacity(1.0)
+        self._fade_scrim.show()
+        self._fade_scrim.raise_()
+
+    def _advance_fade_in(self, delta: float) -> None:
+        """推进渐进淡入遮罩透明度，收敛后自动隐藏。"""
+        self._fade_in_elapsed += max(0.0, min(0.25, float(delta)))
+        duration = max(0.05, float(self._FADE_IN_DURATION_S))
+        t = min(1.0, self._fade_in_elapsed / duration)
+        if t >= 1.0:
+            self._stop_fade_in()
+            return
+        inv = 1.0 - t
+        eased = 1.0 - inv * inv * inv
+        if self._fade_scrim is not None:
+            self._fade_scrim.set_opacity(1.0 - eased)
+
+    def _stop_fade_in(self, *, destroy: bool = False) -> None:
+        """停止渐进淡入并隐藏（或销毁）遮罩控件。"""
+        self._fade_in_active = False
+        self._fade_in_elapsed = 0.0
+        scrim = self._fade_scrim
+        if scrim is not None:
+            try:
+                scrim.hide()
+                if destroy:
+                    scrim.setParent(None)
+                    scrim.deleteLater()
+            except RuntimeError:
+                pass
+            if destroy:
+                self._fade_scrim = None
+
+    def _paint_placeholder_gradient(self, painter: QPainter) -> None:
+        """绘制与封面配色协调的极轻量静态线性渐变 + 主题遮罩（0 GPU 开销）。"""
+        if not self._palette:
+            return
+        from PySide6.QtGui import QLinearGradient
+
+        grad = QLinearGradient(0, 0, self.width(), self.height())
+        c_anchor = self._palette[3] if len(self._palette) > 3 else self._palette[0]
+        c_primary = self._palette[0]
+        grad.setColorAt(0.0, c_anchor)
+        grad.setColorAt(0.65, c_primary)
+        grad.setColorAt(1.0, c_anchor)
+        painter.fillRect(self.rect(), grad)
+        ov = self._overlay_color()
+        if ov.alpha() > 0:
+            painter.fillRect(self.rect(), ov)
+
     def resizeEvent(self, event: QResizeEvent | None = None) -> None:
         super().resizeEvent(event)
         if self._gpu_widget is not None:
             self._gpu_widget.setGeometry(self._gpu_geometry())
+        if self._fade_scrim is not None and self._fade_in_active:
+            self._fade_scrim.setGeometry(self.rect())
 
     def showEvent(self, event: QShowEvent | None = None) -> None:
         super().showEvent(event)
@@ -945,16 +1037,8 @@ class StyledAuroraBackground(QWidget):
             if pixmap is not None and not pixmap.isNull():
                 painter.drawPixmap(self.rect(), pixmap, pixmap.rect())
         elif self._loaded and self._renderer == "gpu_pending" and self._palette:
-            from PySide6.QtGui import QLinearGradient
-
-            grad = QLinearGradient(0, 0, self.width(), self.height())
-            c_anchor = self._palette[3] if len(self._palette) > 3 else self._palette[0]
-            c_primary = self._palette[0]
-            grad.setColorAt(0.0, c_anchor)
-            grad.setColorAt(0.65, c_primary)
-            grad.setColorAt(1.0, c_anchor)
-            painter.fillRect(self.rect(), grad)
-            ov = self._overlay_color()
-            if ov.alpha() > 0:
-                painter.fillRect(self.rect(), ov)
+            self._paint_placeholder_gradient(painter)
+        elif not self._loaded and self._palette:
+            # 延迟启动 GPU 动画前的轻量静态底衬（歌曲先播放 + 封面文字立显，0 卡顿）
+            self._paint_placeholder_gradient(painter)
         painter.end()

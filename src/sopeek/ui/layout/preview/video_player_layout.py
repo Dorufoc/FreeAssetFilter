@@ -49,6 +49,9 @@ from components.styled_loading import StyledLoading
 from components.styled_music_info_panel import StyledMusicInfoPanel
 from layout.preview.fullscreen_host import PreviewFullscreenHost
 from sopeek.core.managers.mpv_manager import MPVManager, MPVState
+
+#: 保存真实 MPVManager 类引用，避免单测 monkeypatch ``vpl.MPVManager`` 为工厂函数后 ``isinstance`` 失效。
+_REAL_MPV_MANAGER_CLASS = MPVManager
 from sopeek.core.native.bridges.mpv_player_core import MpvEndFileReason
 from sopeek.core.managers.heartbeat_manager import HeartbeatManager
 from sopeek.core.preview.cover_palette_extractor import (
@@ -270,9 +273,9 @@ class _SpectrumPrepareSignals(QObject):
 class _SpectrumPrepareTask(QRunnable):
     """音乐频谱预生成/缓存读取后台池任务。
 
-    ``run()`` 在 ``thread_pools.pool("interactive")`` 的池线程执行：首次播放
-    时解码并生成全曲频谱并落盘，后续播放直接命中缓存（``mmap``）。结果经
-    ``done`` 信号回主线程，由布局令牌守卫决定是否采纳。
+    ``run()`` 在低优先级单并发 ``background`` 池执行：首次播放时解码并生成
+    全曲频谱并落盘，后续播放直接命中缓存（``mmap``）。不占用交互池
+    （``interactive``），避免切歌/起播与封面元数据被重型离线解码饿死。
     """
 
     def __init__(self, file_path: str, token: int) -> None:
@@ -293,8 +296,8 @@ class _SpectrumPrepareTask(QRunnable):
         self._cancel_event.set()
 
     def start(self) -> None:
-        """投递到全局线程池执行。"""
-        thread_pools.pool("interactive").start(self)
+        """投递到低优先级 ``background`` 池执行（避免抢占起播与元数据线程）。"""
+        thread_pools.start(self, pool_name="background", priority=-1)
 
     def run(self) -> None:
         """生成或读取频谱；任何异常都降级为 ``ok=False`` 结果。"""
@@ -472,6 +475,11 @@ class VideoPlayerLayout(QWidget):
 
     close_requested = Signal()
 
+    #: 音频起播后错峰拉起 GPU 动态背景的延迟（毫秒），让歌曲先出声、封面与文字先就位
+    _AUDIO_BG_DEFER_MS: int = 180
+    #: 极光模式下音频起播后错峰启动频谱预生成的延迟（毫秒），避开起播与 GPU 管线初始化峰值
+    _SPECTRUM_DEFER_MS: int = 350
+
     def __init__(
         self,
         parent: Optional[QWidget] = None,
@@ -606,15 +614,13 @@ class VideoPlayerLayout(QWidget):
             if not is_audio_hot_switch and self._cover_background is not None:
                 self._cover_background.clear()
 
-        # 切换文件时使仍在途的音频元数据任务失效
+        # 切换文件时使仍在途的音频元数据任务失效，并取消延迟背景/频谱调度
         self._audio_meta_token += 1
+        self._pending_init_load = None
+        self._cancel_deferred_audio_background()
+        self._cancel_and_release_spectrum()
 
         if self._mpv_manager is None:
-            self._audio_hot_switching = False
-            self._show_error("无法初始化播放器")
-            return False
-
-        if not self._ensure_core_ready():
             self._audio_hot_switching = False
             self._show_error("无法初始化播放器")
             return False
@@ -624,23 +630,95 @@ class VideoPlayerLayout(QWidget):
                 self._show_loading("正在加载音频…")
             # 音频元数据/封面异步采集与媒体加载并行，UI 立即返回
             self._update_audio_metadata(file_path, animate=is_audio_hot_switch)
-            # 频谱预生成：首次播放生成并落盘，后续播放直接读缓存
-            self._prepare_spectrum(file_path)
         else:
             self._show_loading("正在加载视频…")
-            self._spectrum_token += 1
-            self._release_spectrum()
-            if self._spectrum_task is not None:
-                self._spectrum_task.request_cancel()
-                self._spectrum_task = None
+
+        # MPV 核心尚未就绪时（首次冷启动或崩溃重建）：真实 MPVManager 走非阻塞异步初始化，
+        # 绝不在 UI 线程同步阻塞等待 libmpv 初始化（避免低配机整窗冻结数秒）。
+        if not self._mpv_manager.is_core_operational():
+            if isinstance(self._mpv_manager, _REAL_MPV_MANAGER_CLASS):
+                self._is_mpv_embedded = False
+                win_id: Optional[int] = None
+                if not is_audio:
+                    win_id = self._prepare_video_surface_for_embed()
+                    self._show_loading("正在加载视频…")
+                self._pending_init_load = (token, file_path, bool(is_audio), win_id)
+                if not self._mpv_initializing:
+                    self._mpv_initializing = True
+                    self._mpv_manager.initialize_async(
+                        self._on_core_init_done,
+                        initial_window_id=win_id,
+                    )
+                return True
+            # 测试替身（Mock / Fake）保持原有同步语义
+            if not self._ensure_core_ready():
+                self._audio_hot_switching = False
+                self._show_error("无法初始化播放器")
+                return False
+
+        if not is_audio and not self._is_mpv_embedded:
+            self._embed_mpv_window()
             if not self._is_mpv_embedded:
-                self._embed_mpv_window()
+                self._show_error("无法初始化播放器")
+                return False
+            # 嵌入过程会切到视频表面，重新把加载遮罩置顶
+            self._show_loading("正在加载视频…")
+
+        self._launch_media_load_task(file_path, bool(is_audio), token)
+        return True
+
+    def _prepare_video_surface_for_embed(self) -> int:
+        """为视频表面准备原生窗口句柄（不执行阻塞 MPV 调用）。"""
+        self._stack.setCurrentIndex(0)
+        self._video_surface.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        self._video_surface.setAttribute(Qt.WA_NativeWindow, True)
+        win_id = int(self._video_surface.winId())
+        self._embedded_win_id = win_id
+        self._video_surface.installEventFilter(self)
+        return win_id
+
+    def _on_core_init_done(self, ok: bool) -> None:
+        """MPV 核心异步初始化完成回调（主线程，令牌守卫）。"""
+        from shiboken6 import isValid as _isValid
+
+        self._mpv_initializing = False
+        if not _isValid(self):
+            return
+        pending = self._pending_init_load
+        self._pending_init_load = None
+        if pending is None:
+            return
+        token, file_path, is_audio, win_id = pending
+        if token != self._media_load_token:
+            return
+        if not ok or self._mpv_manager is None:
+            self._media_ready = False
+            self._audio_hot_switching = False
+            self._show_error("无法初始化播放器")
+            return
+        if not is_audio:
+            try:
+                current_win_id = int(self._video_surface.winId())
+            except RuntimeError:
+                return
+            if win_id is not None and current_win_id == win_id:
+                self._finish_mpv_embed(True)
+            else:
+                self._embedded_win_id = current_win_id
+                embedded = self._mpv_manager.set_window_id(
+                    current_win_id, component_id=self._component_id
+                )
+                self._finish_mpv_embed(embedded)
                 if not self._is_mpv_embedded:
                     self._show_error("无法初始化播放器")
-                    return False
-                # 嵌入过程会切到视频表面，重新把加载遮罩置顶
-                self._show_loading("正在加载视频…")
+                    return
+            self._show_loading("正在加载视频…")
+        self._launch_media_load_task(file_path, is_audio, token)
 
+    def _launch_media_load_task(
+        self, file_path: str, is_audio: bool, token: int
+    ) -> None:
+        """投递后台媒体加载与起播任务。"""
         task = _MediaLoadTask(
             self._mpv_manager,
             file_path,
@@ -651,7 +729,6 @@ class VideoPlayerLayout(QWidget):
         task.done.connect(self._on_media_load_done)
         self._media_load_task = task
         task.start()
-        return True
 
     def _on_media_load_done(self, token: int, ok: bool, message: str) -> None:
         """后台加载/起播结果回调（令牌守卫）。
@@ -698,10 +775,62 @@ class VideoPlayerLayout(QWidget):
             return None
         return result.frame_at(position)
 
+    def _cancel_and_release_spectrum(self) -> None:
+        """取消在途/待调度的频谱任务并释放当前频谱结果（含 mmap 句柄）。"""
+        self._spectrum_token += 1
+        self._spectrum_defer_timer.stop()
+        self._pending_spectrum_path = ""
+        if self._spectrum_task is not None:
+            self._spectrum_task.request_cancel()
+            self._spectrum_task = None
+        self._release_spectrum()
+
+    def _schedule_spectrum_prepare(
+        self, file_path: str, *, delay_ms: int = 0
+    ) -> None:
+        """按需调度频谱预生成（仅极光模式需要；支持起播后错峰延迟启动）。"""
+        if not file_path or self._audio_background_effect != "aurora":
+            return
+        self._spectrum_token += 1
+        token = self._spectrum_token
+        self._spectrum_defer_timer.stop()
+        if self._spectrum_task is not None:
+            self._spectrum_task.request_cancel()
+            self._spectrum_task = None
+        self._release_spectrum()
+        self._pending_spectrum_path = file_path
+        if delay_ms <= 0:
+            self._run_scheduled_spectrum(token, file_path)
+            return
+        self._pending_spectrum_token = token
+        self._spectrum_defer_timer.start(max(1, int(delay_ms)))
+
+    def _on_spectrum_defer_timeout(self) -> None:
+        """错峰延迟定时器到期：若令牌与极光模式仍有效，启动低优频谱任务。"""
+        token = self._pending_spectrum_token
+        path = self._pending_spectrum_path
+        self._pending_spectrum_path = ""
+        self._run_scheduled_spectrum(token, path)
+
+    def _run_scheduled_spectrum(self, token: int, file_path: str) -> None:
+        if (
+            token != self._spectrum_token
+            or not file_path
+            or not self._current_media_is_audio
+            or self._audio_background_effect != "aurora"
+        ):
+            return
+        task = _SpectrumPrepareTask(file_path, token)
+        task.done.connect(self._on_spectrum_done)
+        self._spectrum_task = task
+        task.start()
+
     def _prepare_spectrum(self, file_path: str) -> None:
         """异步预生成/读取该音频的频谱数据（令牌守卫，非阻塞）。"""
         self._spectrum_token += 1
         token = self._spectrum_token
+        self._spectrum_defer_timer.stop()
+        self._pending_spectrum_path = ""
         if self._spectrum_task is not None:
             self._spectrum_task.request_cancel()
             self._spectrum_task = None
@@ -810,14 +939,76 @@ class VideoPlayerLayout(QWidget):
         if effect == self._audio_background_effect:
             return
         self._audio_background_effect = effect
-        self._apply_audio_background_layer()
+        self._apply_audio_background_layer(defer_initial_load=False)
+        # 按需启停频谱：仅极光背景消费频谱，切入时按需补生成，切出时立即释放
+        if effect == "aurora":
+            if (
+                self._current_media_is_audio
+                and self._media_ready
+                and self._current_file
+                and self._spectrum_result is None
+                and self._spectrum_task is None
+            ):
+                self._schedule_spectrum_prepare(self._current_file, delay_ms=0)
+        else:
+            self._cancel_and_release_spectrum()
 
-    def _apply_audio_background_layer(self) -> None:
+    def _cancel_deferred_audio_background(self) -> None:
+        """取消尚未执行的 GPU 动态背景延迟加载调度。"""
+        self._audio_bg_defer_token += 1
+        self._audio_bg_defer_effect = ""
+        self._audio_bg_defer_timer.stop()
+
+    def _schedule_deferred_audio_background(self, effect: str) -> None:
+        """错峰延迟拉起 GPU 动态背景（先让歌曲播放与封面文字渲染到位，再渐进淡入）。"""
+        self._audio_bg_defer_token += 1
+        self._audio_bg_defer_effect = effect
+        self._audio_bg_defer_timer.start(self._AUDIO_BG_DEFER_MS)
+
+    def _on_deferred_audio_bg_timeout(self) -> None:
+        """延迟定时器到期：在音频表面仍可见且模式未变时启动 GPU 背景并渐进淡入。"""
+        from shiboken6 import isValid as _isValid
+
+        if not _isValid(self):
+            return
+        effect = self._audio_bg_defer_effect
+        self._audio_bg_defer_effect = ""
+        if (
+            not effect
+            or effect != self._audio_background_effect
+            or not self._current_media_is_audio
+            or not self.is_audio_mode
+        ):
+            return
+        if effect == "fluid" and self._fluid_background is not None:
+            if not self._fluid_background_loaded:
+                self._fluid_background.load(fade_in=True)
+                self._fluid_background_loaded = True
+            else:
+                try:
+                    self._fluid_background.resume()
+                except RuntimeError:
+                    pass
+        elif effect == "aurora" and self._aurora_background is not None:
+            if not self._aurora_background_loaded:
+                self._aurora_background.load(fade_in=True)
+                self._aurora_background_loaded = True
+            else:
+                try:
+                    self._aurora_background.resume()
+                except RuntimeError:
+                    pass
+
+    def _apply_audio_background_layer(self, *, defer_initial_load: bool = False) -> None:
         """按当前设置切换三层背景的可见性并管理 GPU 渲染生命周期。
 
         同一时刻仅激活一层背景：未激活的 GPU 层隐藏并挂起以释放动画/显存资源，
-        激活的 GPU 层在音频表面可见时按需惰性加载或恢复渲染。
+        激活的 GPU 层在音频表面可见时按需惰性加载或恢复渲染。当
+        ``defer_initial_load=True`` 且目标 GPU 层尚未初始化时，先保留零开销的
+        轻量静态封面配色渐变，延迟 ``_AUDIO_BG_DEFER_MS`` 后再拉起 GPU 管线并
+        平滑渐进淡入，避免初次起播音频时 GPU 着色器编译阻塞主线程。
         """
+        self._cancel_deferred_audio_background()
         effect = self._audio_background_effect
         use_cover = effect == "cover"
         use_fluid = effect == "fluid"
@@ -841,8 +1032,12 @@ class VideoPlayerLayout(QWidget):
                     except RuntimeError:
                         pass
                 elif self.is_audio_mode:
-                    self._fluid_background.load()
-                    self._fluid_background_loaded = True
+                    if defer_initial_load:
+                        self._fluid_background.update()
+                        self._schedule_deferred_audio_background("fluid")
+                    else:
+                        self._fluid_background.load(fade_in=True)
+                        self._fluid_background_loaded = True
 
         if self._aurora_background is not None:
             self._aurora_background.setVisible(use_aurora)
@@ -859,8 +1054,12 @@ class VideoPlayerLayout(QWidget):
                     except RuntimeError:
                         pass
                 elif self.is_audio_mode:
-                    self._aurora_background.load()
-                    self._aurora_background_loaded = True
+                    if defer_initial_load:
+                        self._aurora_background.update()
+                        self._schedule_deferred_audio_background("aurora")
+                    else:
+                        self._aurora_background.load(fade_in=True)
+                        self._aurora_background_loaded = True
 
     def _current_preview_widget(self) -> QWidget:
         """返回当前可见的预览控件。
@@ -1047,12 +1246,10 @@ class VideoPlayerLayout(QWidget):
         self._audio_meta_token += 1
         self._tracks_token += 1
         self._media_load_token += 1
+        self._pending_init_load = None
+        self._cancel_deferred_audio_background()
         # 频谱任务失效并释放结果（含 mmap 句柄）
-        self._spectrum_token += 1
-        if self._spectrum_task is not None:
-            self._spectrum_task.request_cancel()
-            self._spectrum_task = None
-        self._release_spectrum()
+        self._cancel_and_release_spectrum()
         if self._media_load_task is not None:
             self._media_load_task.request_cancel()
             self._media_load_task = None
@@ -1176,6 +1373,9 @@ class VideoPlayerLayout(QWidget):
             self._volume_apply_timer.stop()
             self._flush_pending_volume()
         self._media_load_token += 1
+        self._pending_init_load = None
+        self._cancel_deferred_audio_background()
+        self._cancel_and_release_spectrum()
         if self._media_load_task is not None:
             self._media_load_task.request_cancel()
             self._media_load_task = None
@@ -1410,12 +1610,20 @@ class VideoPlayerLayout(QWidget):
         # 异步媒体加载状态：token 丢弃陈旧结果；cancel_event 阻止过期 load/play
         self._media_load_token: int = 0
         self._media_load_task: Optional[_MediaLoadTask] = None
+        self._mpv_initializing: bool = False
+        self._pending_init_load: Optional[tuple] = None
         self._media_ready: bool = False
         self._is_buffering: bool = False
         self._audio_hot_switching: bool = False
         self._current_media_is_audio = False
         self._fluid_background_loaded: bool = False
         self._aurora_background_loaded: bool = False
+        # 错峰延迟加载 GPU 动态背景（先起播 + 展示封面与文字，稍后平滑淡入动画）
+        self._audio_bg_defer_token: int = 0
+        self._audio_bg_defer_effect: str = ""
+        self._audio_bg_defer_timer = QTimer(self)
+        self._audio_bg_defer_timer.setSingleShot(True)
+        self._audio_bg_defer_timer.timeout.connect(self._on_deferred_audio_bg_timeout)
         # 音频播放背景效果："fluid"（流体） | "aurora"（极光光谱） | "cover"（模糊封面）
         self._audio_background_effect: str = "fluid"
         # 动态音频背景帧率："auto"（跟随屏幕刷新率） | "120" | "60" | "45" | "30" | "15" | "static"
@@ -1452,10 +1660,15 @@ class VideoPlayerLayout(QWidget):
         self._audio_meta_token = 0
         self._audio_meta_tasks: List["_AudioMetadataTask"] = []
 
-        # 频谱预生成任务令牌与结果（首次播放生成并落盘，后续播放读缓存）
+        # 频谱预生成任务令牌与结果（仅极光模式按需延迟启动，低优 background 池执行）
         self._spectrum_token = 0
         self._spectrum_task: Optional["_SpectrumPrepareTask"] = None
         self._spectrum_result: Optional[Any] = None
+        self._pending_spectrum_token: int = 0
+        self._pending_spectrum_path: str = ""
+        self._spectrum_defer_timer = QTimer(self)
+        self._spectrum_defer_timer.setSingleShot(True)
+        self._spectrum_defer_timer.timeout.connect(self._on_spectrum_defer_timeout)
 
         # 音轨/字幕轨采集任务令牌与在途任务引用（同 audio meta 模式：
         # 文件加载后后台取轨，切歌令牌递增丢弃陈旧结果）
@@ -1494,7 +1707,7 @@ class VideoPlayerLayout(QWidget):
             # P6.3：初始化改异步（原 ``initialize()`` 在主线程最长阻塞 10s）。
             # 仅对真实 MPVManager 走异步；测试替身（Mock）仍走同步语义，
             # 避免 Mock 自动生成 ``initialize_async`` 却永不回调。
-            if isinstance(self._mpv_manager, MPVManager):
+            if isinstance(self._mpv_manager, _REAL_MPV_MANAGER_CLASS):
                 self._mpv_manager.initialize_async(
                     lambda ok, w=win_id: self._on_mpv_initialized(ok, w),
                     initial_window_id=win_id,
@@ -2377,9 +2590,15 @@ class VideoPlayerLayout(QWidget):
         # 这里在 FILE_LOADED 时主动纠正，确保视频/音频表面可见。
         if self._current_media_is_audio:
             self._stack.setCurrentIndex(self._audio_surface_index)
-            # 音频表面可见后按设置启用对应背景层（流体首次在此惰性加载；
-            # 封面模式不启动流体，无封面时由封面层绘制主题色兜底）。
-            self._apply_audio_background_layer()
+            # 音频表面可见后立即展示封面/文字与零开销静态渐变，首次 GPU 动态背景
+            # 错峰延迟拉起并渐进淡入，避免首帧与着色器编译竞争卡顿。
+            self._apply_audio_background_layer(defer_initial_load=True)
+            # 仅极光模式消费频谱：在起播后再错峰于低优 background 池启动，不抢占起播资源
+            if self._audio_background_effect == "aurora":
+                self._schedule_spectrum_prepare(
+                    self._current_file or file_path,
+                    delay_ms=self._SPECTRUM_DEFER_MS,
+                )
         else:
             self._stack.setCurrentIndex(0)  # 视频表面
         # OSD 定位目标跟随当前渲染表面（音频模式 → 音频表面，视频模式 → 视频表面）
@@ -2388,9 +2607,12 @@ class VideoPlayerLayout(QWidget):
         resumed = self._apply_layout_switch_resume(file_path)
         # 立即用 mpv 权威状态对齐播放栏（消除加载结束到 200ms 延迟初始化之间的空白与跳动）
         self._sync_initial_progress_after_loaded(resumed)
-        # 文件加载完成后再设置循环模式（避免与 loadfile 命令竞争）
+        # 文件加载完成后异步设置循环模式（不阻塞 UI 线程）
         if self._mpv_manager:
-            self._mpv_manager.set_loop("yes", component_id=self._component_id)
+            if hasattr(self._mpv_manager, "set_loop_async"):
+                self._mpv_manager.set_loop_async("yes", component_id=self._component_id)
+            else:
+                self._mpv_manager.set_loop("yes", component_id=self._component_id)
         # 后台采集音轨/字幕轨并填充设置弹窗（阻塞式查询，不进 UI 线程）
         self._refresh_player_tracks()
 

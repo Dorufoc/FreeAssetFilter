@@ -1691,6 +1691,8 @@ class FileCardDelegate(QStyledItemDelegate):
         self._precache_preview_paths()
 
     def set_card_scale(self, scale: float) -> None:
+        if abs(self._card_scale - scale) < 1e-9:
+            return
         self._card_scale = scale
         self._precache_preview_paths()
 

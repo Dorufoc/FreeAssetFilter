@@ -34,7 +34,20 @@ from components.favorites_dialog_view import FavoritesDialogContent
 from components.styled_scroll_area import StyledScrollBar, StyledScrollArea
 from components.styled_loading import StyledLoading
 from components.box_selection import BoxSelectionGesture
-from components.file_list_model import FileListModel, FilePathRole, FileNameRole, IsDirRole, FileSizeRole, ModifiedRole, CreatedRole, SuffixRole, IsPreviewingRole, IconPixmapRole
+from components.file_list_model import (
+    FileListModel,
+    FilePathRole,
+    FileNameRole,
+    IsDirRole,
+    FileSizeRole,
+    ModifiedRole,
+    CreatedRole,
+    SuffixRole,
+    IsPreviewingRole,
+    IconPixmapRole,
+    resolve_icon_size_tier,
+)
+from components.icon_utils import render_icon, svg_tinted_pixmap
 from components.file_card_delegate import (
     FileCardDelegate,
     CARD_CONFIG,
@@ -365,7 +378,8 @@ class FileSelectorLayout(QWidget):
         self._file_list.setResizeMode(QListView.Fixed)
         self._file_list.setMovement(QListView.Static)
         self._file_list.setFlow(QListView.LeftToRight)
-        self._file_list.setSpacing(0)
+        if self._file_list.spacing() != 0:
+            self._file_list.setSpacing(0)
         # 无选择模式：单击 = 预览/进入目录（右键为单卡入池/移出池），
         # 同时杜绝 Qt 内建拖拽框选与选中高亮（批量框选已移除）。
         self._file_list.setSelectionMode(QAbstractItemView.NoSelection)
@@ -464,6 +478,33 @@ class FileSelectorLayout(QWidget):
         self._loading_show_timer = QTimer(self)
         self._loading_show_timer.setSingleShot(True)
         self._loading_show_timer.timeout.connect(self._on_loading_indicator_timeout)
+
+        # ── 空目录 / 筛选无结果占位层 ────────────────────────────────────
+        # 鼠标穿透（不阻断空白区右键返回上一级/菜单），跟随 _content_area 尺寸。
+        self._empty_state_widget = QWidget(self._content_area)
+        self._empty_state_widget.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        register_widget_qss(
+            self._empty_state_widget, "background: transparent; border: none;"
+        )
+        empty_layout = QVBoxLayout(self._empty_state_widget)
+        empty_layout.setContentsMargins(24, 24, 24, 24)
+        empty_layout.setSpacing(10)
+        empty_layout.setAlignment(Qt.AlignCenter)
+        self._empty_icon_label = QLabel(self._empty_state_widget)
+        self._empty_icon_label.setAlignment(Qt.AlignCenter)
+        self._empty_icon_label.setFixedSize(48, 48)
+        register_widget_qss(
+            self._empty_icon_label, "background: transparent; border: none;"
+        )
+        self._empty_text_label = QLabel("", self._empty_state_widget)
+        self._empty_text_label.setAlignment(Qt.AlignCenter)
+        self._empty_text_label.setWordWrap(True)
+        empty_layout.addWidget(self._empty_icon_label, 0, Qt.AlignHCenter)
+        empty_layout.addWidget(self._empty_text_label, 0, Qt.AlignHCenter)
+        self._empty_state_mode: str = ""
+        self._has_loaded_once: bool = False
+        self._empty_state_widget.hide()
+        self._content_area.installEventFilter(self)
 
         # 导航状态
         self._current_path: str = "All"
@@ -629,9 +670,9 @@ class FileSelectorLayout(QWidget):
             True 表示事件已消费，False 表示放行给默认处理。
         """
         # 路径框：Resize 跟动内嵌跳转按钮，FocusOut 回填未提交的手动编辑。
-        # 需先于文件列表分支处理：路径框事件可能在 _file_list 创建前到达，
-        # 此刻读取 self._file_list 会抛 AttributeError；处理完直接放行。
-        if obj is self._path_input:
+        # 需先于文件列表/内容区分支处理：路径框事件可能在 _content_area/_file_list 创建前到达，
+        # 此刻读取它们会抛 AttributeError；处理完直接放行。
+        if obj is getattr(self, "_path_input", None):
             if event.type() == QEvent.Resize:
                 self._position_path_jump_btn()
             elif event.type() == QEvent.FocusOut:
@@ -641,6 +682,10 @@ class FileSelectorLayout(QWidget):
                 self._update_path_input(self._current_path)
                 self._path_input.clearFocus()
                 return True
+            return super().eventFilter(obj, event)
+        if obj is getattr(self, "_content_area", None):
+            if event.type() == QEvent.Resize:
+                self._update_empty_state_geometry()
             return super().eventFilter(obj, event)
         # 同时监听 viewport 和 QListView 的 Resize（与旧 file_selector.py 一致）
         if obj is self._file_list.viewport() or obj is self._file_list:
@@ -958,6 +1003,8 @@ class FileSelectorLayout(QWidget):
         finally:
             self._file_list.setUpdatesEnabled(True)
         self._file_list.viewport().update()
+        self._has_loaded_once = True
+        self._sync_content_placeholder()
 
     @staticmethod
     def _is_supported_drive_type(
@@ -1617,6 +1664,8 @@ class FileSelectorLayout(QWidget):
             finally:
                 self._file_list.setUpdatesEnabled(True)
             self._file_list.viewport().update()
+            self._has_loaded_once = True
+            self._sync_content_placeholder()
             return
         self._apply_directory_entries(path, entries)
 
@@ -1650,11 +1699,101 @@ class FileSelectorLayout(QWidget):
         finally:
             file_list.setUpdatesEnabled(True)
         file_list.viewport().update()
+        self._has_loaded_once = True
+        self._sync_content_placeholder()
 
-    # ── 加载指示器 ────────────────────────────────────────────────────────
+    # ── 加载指示器与空状态占位 ────────────────────────────────────────────
+
+    def _update_empty_state_geometry(self) -> None:
+        """同步空状态占位层几何，使其在内容区内居中铺满。"""
+        if not hasattr(self, "_empty_state_widget") or not hasattr(self, "_content_area"):
+            return
+        self._empty_state_widget.setGeometry(self._content_area.rect())
+        if self._empty_state_widget.isVisible():
+            self._empty_state_widget.raise_()
+            if hasattr(self, "_file_scrollbar"):
+                self._file_scrollbar.raise_()
+            if hasattr(self, "_loading_overlay") and self._loading_overlay.isVisible():
+                self._loading_overlay.raise_()
+
+    def _refresh_empty_state_visuals(self, mode: str) -> None:
+        """按空状态类型与当前主题刷新占位图标和提示文案。"""
+        self._empty_state_mode = mode
+        dpr = 1.0
+        try:
+            screen = self.screen() or (
+                QApplication.instance().primaryScreen()
+                if QApplication.instance() is not None
+                else None
+            )
+            if screen is not None and screen.devicePixelRatio() > 0:
+                dpr = float(screen.devicePixelRatio())
+        except (RuntimeError, AttributeError, TypeError, ValueError):
+            dpr = 1.0
+
+        if mode == "filtered_empty":
+            pixmap = svg_tinted_pixmap("sift", 40, tm.text_hint)
+            text = "没有匹配筛选条件的文件"
+        else:
+            from PySide6.QtCore import QRectF as _QRectF
+            from PySide6.QtGui import QPainter as _QPainter, QPixmap as _QPixmap
+
+            logical_size = 44
+            phys_size = max(1, int(round(logical_size * dpr)))
+            pixmap = _QPixmap(phys_size, phys_size)
+            pixmap.fill(Qt.transparent)
+            painter = _QPainter(pixmap)
+            try:
+                painter.scale(dpr, dpr)
+                render_icon(
+                    painter,
+                    "folder_open",
+                    _QRectF(0.0, 0.0, float(logical_size), float(logical_size)),
+                    tm.text_hint,
+                    pen_width=1.5,
+                )
+            finally:
+                painter.end()
+            pixmap.setDevicePixelRatio(dpr)
+            text = "此文件夹为空"
+
+        self._empty_icon_label.setPixmap(pixmap)
+        self._empty_text_label.setText(text)
+        register_widget_qss(
+            self._empty_text_label,
+            "background: transparent; border: none;"
+            f"color: {tm.qss_color(tm.text_hint)}; font-size: 13px;",
+        )
+
+    def _sync_content_placeholder(self) -> None:
+        """统一维护加载中与空目录占位层的互斥显隐。
+
+        - 目录仍在读取（``_stream_active_token >= 0``）：绝不显示空状态提示；
+        - 已加载完成且当前列表为空：显示图标与提示文本（区分空目录与筛选无结果）；
+        - 其余情况：隐藏空状态占位层。
+        """
+        if not hasattr(self, "_empty_state_widget"):
+            return
+        if self._stream_active_token >= 0:
+            self._empty_state_widget.hide()
+            return
+        if self._has_loaded_once and self._file_model.rowCount() == 0:
+            mode = (
+                "filtered_empty"
+                if (self._filter_pattern and self._raw_entries)
+                else "empty"
+            )
+            if self._empty_state_mode != mode or self._empty_icon_label.pixmap().isNull():
+                self._refresh_empty_state_visuals(mode)
+            self._empty_state_widget.show()
+            self._update_empty_state_geometry()
+        else:
+            self._empty_state_widget.hide()
 
     def _start_loading_indicator(self) -> None:
-        """进入加载态：启动延迟显示计时器（到点才显示遮罩与「加载中…」）。"""
+        """进入加载态：隐藏空状态占位并启动延迟显示计时器（到点显示加载动画）。"""
+        if hasattr(self, "_empty_state_widget"):
+            self._empty_state_widget.hide()
         self._loading_show_timer.start(DIR_LOADING_INDICATOR_DELAY_MS)
 
     def _on_loading_indicator_timeout(self) -> None:
@@ -1823,7 +1962,6 @@ class FileSelectorLayout(QWidget):
         self._pending_transition_direction = 0
         self._pending_initial_load = False
         self._pending_history_rollback = False
-        self._stop_loading_indicator()
         batch = self._stream_hold_entries
         self._stream_hold_entries = []
         self._stream_hold_path = ""
@@ -1850,6 +1988,10 @@ class FileSelectorLayout(QWidget):
             finally:
                 file_list.setUpdatesEnabled(True)
             file_list.viewport().update()
+        # 渐进模式下若首帧尚无可见条目（如筛选未命中），保留加载动画直到后续批次到来或扫描结束
+        if not streaming or self._file_model.rowCount() > 0:
+            self._stop_loading_indicator()
+        self._sync_content_placeholder()
         if direction != 0:
             # 快照前同步完成布局：Batched 模式下入帧快照可能只含部分卡片
             self._file_list.flush_pending_layout()
@@ -1920,7 +2062,9 @@ class FileSelectorLayout(QWidget):
         finally:
             file_list.setUpdatesEnabled(True)
         file_list.viewport().update()
+        self._stop_loading_indicator()
         self._set_count_loading(self._file_model.rowCount())
+        self._sync_content_placeholder()
 
     def _count_held_display(self) -> int:
         """缓冲窗口内已读条目按当前筛选口径的可展示数（计数标签反馈用）。"""
@@ -2003,6 +2147,8 @@ class FileSelectorLayout(QWidget):
             self._pending_auto_select = False
             self.clear_previewing_state()
         self._update_file_count(final_n)
+        self._has_loaded_once = True
+        self._sync_content_placeholder()
         if self._pending_locate_path:
             self._handle_pending_locate()
         legacy_entries = (
@@ -2029,6 +2175,7 @@ class FileSelectorLayout(QWidget):
         self._pending_locate_path = ""
         self._file_list.cancel_path_transition()
         self._update_file_count(self._file_model.rowCount())
+        self._sync_content_placeholder()
         if initial:
             debug(f"启动恢复路径不可读，回退到 All 视图: {path}")
             self._navigate_to_all()
@@ -2292,6 +2439,8 @@ class FileSelectorLayout(QWidget):
         finally:
             file_list.setUpdatesEnabled(True)
         file_list.viewport().update()
+        self._has_loaded_once = True
+        self._sync_content_placeholder()
 
     def _apply_filter_or_reload(self) -> None:
         """筛选应用/清除后：raw 缓存可用则内存重排，否则回退重扫磁盘。
@@ -3528,6 +3677,8 @@ class FileSelectorLayout(QWidget):
             )
         else:
             register_widget_qss(self._file_count_label, self._count_label_style())
+        if getattr(self, "_empty_state_mode", ""):
+            self._refresh_empty_state_visuals(self._empty_state_mode)
 
     # ── 滚动条同步 ────────────────────────────────────────────────────────
 
@@ -3549,13 +3700,16 @@ class FileSelectorLayout(QWidget):
     def _handle_card_zoom(self, event) -> None:
         delta = event.angleDelta().y()
         if delta > 0:
-            new_scale = min(self._card_scale_max, self._card_scale + 0.1)
+            new_scale = min(self._card_scale_max, round(self._card_scale + 0.1, 2))
         elif delta < 0:
-            new_scale = max(self._card_scale_min, self._card_scale - 0.1)
+            new_scale = max(self._card_scale_min, round(self._card_scale - 0.1, 2))
         else:
+            return
+        if abs(new_scale - self._card_scale) < 1e-9:
             return
         self._card_scale = new_scale
         self._card_delegate.set_card_scale(new_scale)
+        self._file_model.set_icon_size(resolve_icon_size_tier(new_scale))
         self._update_grid_size()
 
     def _invalidate_file_rows(self, rows) -> None:
@@ -4841,7 +4995,8 @@ class FileSelectorLayout(QWidget):
         if batch_changed:
             self._file_list.setBatchSize(aligned_batch)
 
-        self._file_list.setSpacing(0)
+        if self._file_list.spacing() != 0:
+            self._file_list.setSpacing(0)
         new_grid = QSize(grid_cell_width, grid_cell_height)
         grid_changed = self._file_list.gridSize() != new_grid
         if grid_changed:

@@ -1450,6 +1450,59 @@ class _WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
     ]
 
 
+def windows_build_number() -> int:
+    """返回当前 Windows 内部版本号（如 Win10 22H2=19045、Win11 22H2=22621）；非 Windows 返回 0。"""
+    if not IS_WINDOWS:
+        return 0
+    try:
+        return int(sys.getwindowsversion().build)
+    except (AttributeError, OSError, ValueError):
+        return 0
+
+
+def dwm_supports_system_backdrop() -> bool:
+    """当前系统是否支持 ``DWMWA_SYSTEMBACKDROP_TYPE``（Windows 11 22H2 Build 22621+）。"""
+    return windows_build_number() >= 22621
+
+
+def is_battery_saver_enabled() -> bool:
+    """查询 Windows 是否处于「节能模式 / 省电模式」（开启时 DWM 会自动关闭亚克力模糊）。"""
+    if not IS_WINDOWS:
+        return False
+    try:
+        class _SYSTEM_POWER_STATUS(ctypes.Structure):
+            _fields_ = [
+                ("ACLineStatus", ctypes.c_ubyte),
+                ("BatteryFlag", ctypes.c_ubyte),
+                ("BatteryLifePercent", ctypes.c_ubyte),
+                ("SystemStatusFlag", ctypes.c_ubyte),
+                ("BatteryLifeTime", wintypes.DWORD),
+                ("BatteryFullLifeTime", wintypes.DWORD),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(_SYSTEM_POWER_STATUS)]
+        k32.GetSystemPowerStatus.restype = wintypes.BOOL
+        status = _SYSTEM_POWER_STATUS()
+        if k32.GetSystemPowerStatus(ctypes.byref(status)):
+            return bool(status.SystemStatusFlag & 1)
+    except (OSError, AttributeError, ValueError):
+        pass
+    return False
+
+
+def acrylic_environment_diagnostics() -> dict:
+    """返回当前系统的亚克力环境诊断信息，便于排查跨机不生效原因。"""
+    build = windows_build_number()
+    return {
+        "build": build,
+        "transparency_enabled": is_system_transparency_enabled(),
+        "battery_saver": is_battery_saver_enabled(),
+        "supports_system_backdrop": build >= 22621,
+        "supports_host_backdrop": build >= 22000,
+    }
+
+
 def is_system_transparency_enabled() -> bool:
     """查询 Windows 系统设置中的「透明效果」总开关。
 
@@ -1542,9 +1595,10 @@ def set_window_acrylic(
 
     r, g, b, a = tint_rgba
     # Win11 下 GradientColor 的 alpha=0 会使 ACCENT_ENABLE_ACRYLICBLURBEHIND
-    # 失效变为全透明，因此开启时至少保留 1。
+    # 失效变为全透明，因此开启时至少保留 1；AccentFlags=2 是 Win10 1803–22H2
+    # 启用亚克力渐变染色与模糊的关键标志位。
     gradient_color = rgba_to_abgr(r, g, b, max(1, int(a)))
-    policy = _ACCENT_POLICY(ACCENT_ENABLE_ACRYLICBLURBEHIND, 0, gradient_color, 0)
+    policy = _ACCENT_POLICY(ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, gradient_color, 0)
     data = _WINDOWCOMPOSITIONATTRIBDATA(
         WCA_ACCENT_POLICY,
         ctypes.addressof(policy),
@@ -1559,7 +1613,7 @@ def set_window_acrylic(
     if not fallback_blur:
         return False
 
-    blur_policy = _ACCENT_POLICY(ACCENT_ENABLE_BLURBEHIND, 0, gradient_color, 0)
+    blur_policy = _ACCENT_POLICY(ACCENT_ENABLE_BLURBEHIND, 2, gradient_color, 0)
     blur_data = _WINDOWCOMPOSITIONATTRIBDATA(
         WCA_ACCENT_POLICY,
         ctypes.addressof(blur_policy),
@@ -1682,9 +1736,11 @@ def set_native_acrylic(
         ok_wca = set_window_acrylic(hwnd, False)
         return ok_sb or ok_wca
 
-    if dwm_set_system_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW):
+    if dwm_supports_system_backdrop():
         dwm_extend_frame_into_client_area(hwnd, True)
-        return True
+        if dwm_set_system_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW):
+            return True
+    dwm_extend_frame_into_client_area(hwnd, True)
     return set_window_acrylic(
         hwnd,
         True,

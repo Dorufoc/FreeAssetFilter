@@ -11,6 +11,8 @@ from __future__ import annotations
 from typing import Any, Iterator
 
 import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 import sopeek.ui.layout.preview.file_info_panel as fip_mod
@@ -106,6 +108,55 @@ def test_move_focus_walks_rows_and_transfers_hash_button_focus(
     assert QApplication.focusWidget() is canvas._hash_button
 
 
+def test_focus_canvas_does_not_activate_first_row_before_navigation(
+    panel: FileInfoPanel, qapp: Any
+) -> None:
+    """仅切换焦点到信息面板时，不应自动高亮首行文件名；按方向键/Tab 后才从首行起算。"""
+    canvas = panel._canvas
+    assert panel.focus_canvas()
+    qapp.processEvents()
+    assert QApplication.focusWidget() is canvas
+    assert canvas.focus_item() is None
+
+    assert canvas.move_focus(1) is True
+    assert canvas.focus_item() is canvas.focusable_items()[0]
+
+    # 离开焦点再切回：光标再次回到未激活态，不会残留或立即高亮首行
+    canvas.clearFocus()
+    qapp.processEvents()
+    assert panel.focus_canvas()
+    qapp.processEvents()
+    assert QApplication.focusWidget() is canvas
+    assert canvas.focus_item() is None
+
+    assert canvas.move_focus(1) is True
+    assert canvas.focus_item() is canvas.focusable_items()[0]
+
+
+def test_mouse_click_fold_button_does_not_focus_first_row(
+    panel: FileInfoPanel, qapp: Any
+) -> None:
+    """鼠标点击「展开更多信息」按钮时，不应把键盘焦点切到首行文件名。"""
+    canvas = panel._canvas
+    canvas.clearFocus()
+    qapp.processEvents()
+
+    fold_item = next(item for item in canvas._items if item.kind == "fold_header")
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=fold_item.rect.center())
+    qapp.processEvents()
+    assert panel._expanded is True
+    assert canvas.focus_item() is None
+
+    # 即使此前已用方向键激活了首行，再用鼠标点击折叠按钮后键盘焦点框也应清除
+    assert canvas.move_focus(1) is True
+    assert canvas.focus_item() is canvas.focusable_items()[0]
+    fold_item = next(item for item in canvas._items if item.kind == "fold_header")
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=fold_item.rect.center())
+    qapp.processEvents()
+    assert panel._expanded is False
+    assert canvas.focus_item() is None
+
+
 def test_copy_focus_only_copies_property_rows(
     panel: FileInfoPanel, qapp: Any
 ) -> None:
@@ -113,6 +164,8 @@ def test_copy_focus_only_copies_property_rows(
     canvas = panel._canvas
     assert panel.focus_canvas()
     qapp.processEvents()
+    assert canvas.focus_item() is None
+    assert canvas.move_focus(1) is True
 
     first = canvas.focus_item()
     assert first is not None and first.is_field

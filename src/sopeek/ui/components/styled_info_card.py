@@ -1563,6 +1563,12 @@ class StyledInfoCard(QWidget):
             self.update()
         super().mousePressEvent(event)
 
+    def focusOutEvent(self, event):
+        """失去键盘焦点时立即清除键盘焦点描边，避免焦点框常驻。"""
+        if self._keyboard_focused:
+            self.set_keyboard_focused(False)
+        super().focusOutEvent(event)
+
     def mouseReleaseEvent(self, event: QMouseEvent):
         if event.button() == Qt.LeftButton:
             self._pressed = False

@@ -105,6 +105,43 @@ def prewarm_top_level_rhi(window: QWidget) -> QWidget | None:
     return warmup
 
 
+class _FadeInScrim(QWidget):
+    """GPU 动态背景首次就绪时的轻量渐进淡入遮罩（450ms 后自动隐藏，稳态零开销）。"""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        paint_callback: Callable[[QPainter], None],
+    ) -> None:
+        super().__init__(parent)
+        self._paint_callback = paint_callback
+        self._opacity: float = 1.0
+        self.setAutoFillBackground(False)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def set_opacity(self, opacity: float) -> None:
+        clamped = max(0.0, min(1.0, float(opacity)))
+        if abs(clamped - self._opacity) < 1e-4:
+            return
+        self._opacity = clamped
+        self.update()
+
+    def opacity(self) -> float:
+        return self._opacity
+
+    def paintEvent(self, event: QPaintEvent | None = None) -> None:
+        if self._opacity <= 0.0:
+            return
+        painter = QPainter(self)
+        try:
+            painter.setOpacity(self._opacity)
+            self._paint_callback(painter)
+        finally:
+            painter.end()
+
+
 class _FluidTimeState(NamedTuple):
     """Immutable GPU animation state advanced once per HeartbeatManager tick."""
 
@@ -158,6 +195,8 @@ class StyledFluidBackground(QWidget):
 
     #: 切歌时背景调色板平滑交叉过渡时长（秒）。
     _PALETTE_TRANSITION_DURATION_S = 0.80
+    #: GPU 背景首次就绪时的渐进淡入时长（秒）。
+    _FADE_IN_DURATION_S = 0.45
 
     # Parameters for analogous palette generation from a single seed color.
     # Tuned for Apple Music-like backgrounds: high saturation, deep-to-mid
@@ -231,6 +270,11 @@ class StyledFluidBackground(QWidget):
         self._last_baked_palette: list[QColor] | None = None
         #: 上一次因顶层窗口切换而重建 GPU 控件的时间（节流，避免 show/hide 抖动）
         self._last_gpu_rebuild_at: float = 0.0
+        # 渐进淡入状态（仅首次冷启动 GPU 动画时生效，结束后隐藏零开销）
+        self._fade_in_pending: bool = False
+        self._fade_in_active: bool = False
+        self._fade_in_elapsed: float = 0.0
+        self._fade_scrim: _FadeInScrim | None = None
         self.use_accent_theme()
 
     # ------------------------------------------------------------------
@@ -395,6 +439,7 @@ class StyledFluidBackground(QWidget):
         if normalized == "static":
             self._transition_from = None
             self._transition_elapsed = 0.0
+            self._stop_fade_in()
             self._stop_animation()
             if self._renderer == "gpu":
                 if self._time_state is None:
@@ -405,7 +450,12 @@ class StyledFluidBackground(QWidget):
         elif self._renderer == "gpu" and self.isVisible():
             self._start_animation()
 
-    def load(self, parent_layout_slot: int | None = None) -> None:
+    def load(
+        self,
+        parent_layout_slot: int | None = None,
+        *,
+        fade_in: bool = False,
+    ) -> None:
         """Prepare rendering and start the appropriate animation path.
 
         GPU path registers a normal-tick HeartbeatManager callback to drive
@@ -418,9 +468,13 @@ class StyledFluidBackground(QWidget):
             parent_layout_slot: Optional caller-provided layout index or
                 identifier. Stored for diagnostic purposes but not used by
                 the component itself.
+            fade_in: When True (and not in static mode), smoothly fade in the
+                GPU animation over the lightweight placeholder gradient once
+                the GPU pipeline becomes ready.
         """
         self._parent_layout_slot = parent_layout_slot
         self._loaded = True
+        self._fade_in_pending = bool(fade_in) and self._fps_mode != "static"
         self._connect_theme_signals()
         self._renderer = self._choose_renderer()
         if self._renderer == "gpu":
@@ -428,12 +482,17 @@ class StyledFluidBackground(QWidget):
             # Push palette/overlay uniforms immediately so the first visible
             # frame is already scrimmed instead of waiting for the first tick.
             self._sync_gpu_widget()
+            if self._fade_in_pending:
+                self._fade_in_pending = False
+                self._start_fade_in()
         elif self._renderer == "gpu_pending":
             # GPU 管线仅需 ~1 帧即可就绪：不再在主线程同步烘焙高开销 CPU 静态帧，
             # 避免初次启动加载音频时阻塞 UI 线程；过渡期间由 paintEvent 用极轻量
             # 线性渐变（或已冻结静帧）占位。
             pass
         elif self._renderer == "cpu":
+            self._fade_in_pending = False
+            self._stop_fade_in()
             self._bake_static_frame()
         self.update()
 
@@ -478,6 +537,8 @@ class StyledFluidBackground(QWidget):
         self._suspended = True
         self._transition_from = None
         self._transition_elapsed = 0.0
+        self._fade_in_pending = False
+        self._stop_fade_in()
         self._stop_animation()
         self._release_gpu_widget()
         self._static_pixmap = None
@@ -554,6 +615,8 @@ class StyledFluidBackground(QWidget):
         self._loaded = False
         self._transition_from = None
         self._transition_elapsed = 0.0
+        self._fade_in_pending = False
+        self._stop_fade_in(destroy=True)
         self._stop_animation()
         self._release_gpu_widget()
         self._static_pixmap = None
@@ -838,11 +901,16 @@ class StyledFluidBackground(QWidget):
             self._frozen_pixmap = None
             self._start_animation()
             self._sync_gpu_widget()
+            if self._fade_in_pending and self._fps_mode != "static":
+                self._fade_in_pending = False
+                self._start_fade_in()
             self.update()
             return
         deadline = getattr(self, "_gpu_deadline", 0.0)
         if time.monotonic() >= deadline:
             logger.warning("GPU fluid renderer not ready in time; falling back to CPU")
+            self._fade_in_pending = False
+            self._stop_fade_in()
             self._release_gpu_widget()
             self._renderer = "cpu"
             self._frozen_pixmap = None
@@ -1005,6 +1073,8 @@ class StyledFluidBackground(QWidget):
             if self._transition_elapsed >= self._transition_duration:
                 self._transition_from = None
                 self._transition_elapsed = 0.0
+        if self._fade_in_active:
+            self._advance_fade_in(delta)
         self._sync_gpu_widget()
         self._gpu_widget.update()
 
@@ -1151,6 +1221,71 @@ class StyledFluidBackground(QWidget):
     # Rendering
     # ------------------------------------------------------------------
 
+    def _start_fade_in(self) -> None:
+        """启动 GPU 动态背景渐进淡入（在轻量占位渐变之上平滑显露）。"""
+        if self._fps_mode == "static" or self._fade_in_duration() <= 0.0:
+            self._stop_fade_in()
+            return
+        if self._fade_scrim is None:
+            self._fade_scrim = _FadeInScrim(self, self._paint_placeholder_gradient)
+        self._fade_in_active = True
+        self._fade_in_elapsed = 0.0
+        self._fade_scrim.setGeometry(self.rect())
+        self._fade_scrim.set_opacity(1.0)
+        self._fade_scrim.show()
+        self._fade_scrim.raise_()
+
+    def _fade_in_duration(self) -> float:
+        return float(self._FADE_IN_DURATION_S)
+
+    def _advance_fade_in(self, delta: float) -> None:
+        """按墙钟增量推进渐进淡入遮罩透明度，收敛后自动隐藏。"""
+        self._fade_in_elapsed += max(0.0, min(0.25, float(delta)))
+        duration = max(0.05, self._fade_in_duration())
+        t = min(1.0, self._fade_in_elapsed / duration)
+        if t >= 1.0:
+            self._stop_fade_in()
+            return
+        # ease-out cubic：先快后柔，淡入自然顺眼
+        inv = 1.0 - t
+        eased = 1.0 - inv * inv * inv
+        if self._fade_scrim is not None:
+            self._fade_scrim.set_opacity(1.0 - eased)
+
+    def _stop_fade_in(self, *, destroy: bool = False) -> None:
+        """停止渐进淡入并隐藏（或销毁）遮罩控件。"""
+        self._fade_in_active = False
+        self._fade_in_elapsed = 0.0
+        scrim = self._fade_scrim
+        if scrim is not None:
+            try:
+                scrim.hide()
+                if destroy:
+                    scrim.setParent(None)
+                    scrim.deleteLater()
+            except RuntimeError:
+                pass
+            if destroy:
+                self._fade_scrim = None
+
+    def _paint_placeholder_gradient(self, painter: QPainter) -> None:
+        """绘制与当前封面配色协调的极轻量静态线性渐变 + 主题遮罩（0 GPU 开销）。"""
+        if not self._palette:
+            return
+        from PySide6.QtGui import QLinearGradient
+
+        grad = QLinearGradient(0, 0, self.width(), self.height())
+        c_anchor = self._palette[3] if len(self._palette) > 3 else self._palette[0]
+        c_primary = self._palette[0]
+        c_second = self._palette[1] if len(self._palette) > 1 else c_primary
+        grad.setColorAt(0.0, c_anchor)
+        grad.setColorAt(0.5, c_primary)
+        grad.setColorAt(1.0, c_second)
+        painter.fillRect(self.rect(), grad)
+        ov = self._overlay_color()
+        if ov.alpha() > 0:
+            painter.fillRect(self.rect(), ov)
+
     def resizeEvent(self, event: QResizeEvent | None = None) -> None:
         """Keep the GPU child widget sized to the host geometry.
 
@@ -1164,6 +1299,8 @@ class StyledFluidBackground(QWidget):
         super().resizeEvent(event)
         if self._gpu_widget is not None:
             self._gpu_widget.setGeometry(self._gpu_geometry())
+        if self._fade_scrim is not None and self._fade_in_active:
+            self._fade_scrim.setGeometry(self.rect())
 
     def showEvent(self, event: QShowEvent | None = None) -> None:
         """显示时校验 GPU 渲染器仍然有效（顶层窗口迁移后可能失效）。
@@ -1244,19 +1381,10 @@ class StyledFluidBackground(QWidget):
             if pixmap is not None and not pixmap.isNull():
                 painter.drawPixmap(self.rect(), pixmap, pixmap.rect())
         elif self._loaded and self._renderer == "gpu_pending" and self._palette:
-            from PySide6.QtGui import QLinearGradient
-
-            grad = QLinearGradient(0, 0, self.width(), self.height())
-            c_anchor = self._palette[3] if len(self._palette) > 3 else self._palette[0]
-            c_primary = self._palette[0]
-            c_second = self._palette[1] if len(self._palette) > 1 else c_primary
-            grad.setColorAt(0.0, c_anchor)
-            grad.setColorAt(0.5, c_primary)
-            grad.setColorAt(1.0, c_second)
-            painter.fillRect(self.rect(), grad)
-            ov = self._overlay_color()
-            if ov.alpha() > 0:
-                painter.fillRect(self.rect(), ov)
+            self._paint_placeholder_gradient(painter)
+        elif not self._loaded and self._palette:
+            # 延迟启动 GPU 动画前的轻量静态底衬（歌曲先播放 + 封面文字立显，0 卡顿）
+            self._paint_placeholder_gradient(painter)
         # GPU 模式由子 QRhiWidget 完整绘制；宿主层保持透明，不能再用
         # palette[0] 绘制兜底底色，否则尺寸边缘会露出一圈非流体颜色。
         painter.end()

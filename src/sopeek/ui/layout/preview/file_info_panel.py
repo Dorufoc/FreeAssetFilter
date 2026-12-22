@@ -447,12 +447,14 @@ class _InfoCanvas(QWidget):
         self.update()
 
     def reset_focus_index(self) -> None:
-        """清空键盘光标（切换文件时必须调用）。
+        """清空键盘光标（切换文件、重新聚焦画布或鼠标点击时调用）。
 
         不清空会让新文件的键盘浏览从**旧文件的索引**起算：旧文件有 20 行、
         新文件只有 5 行时，首次按 ``↑↓`` 会跳到越界位置或直接无反应。
         """
-        self._focus_index = -1
+        if self._focus_index != -1:
+            self._focus_index = -1
+            self.update()
 
     def set_hash_progress(self, percent: int) -> None:
         value = max(0, min(100, int(percent)))
@@ -1462,9 +1464,13 @@ class _InfoCanvas(QWidget):
         self.update()
 
     def focusInEvent(self, event) -> None:  # noqa: N802 - Qt 虚函数名
-        """获得键盘焦点时回到首行（焦点区切换 / 鼠标进入后一致）。"""
+        """获得焦点时保持键盘光标未激活，等待方向键 / Tab 再落到首行。
+
+        仅切焦点或鼠标点击画布不应自动选中首行（文件名）并绘制键盘焦点框，
+        也不应把滚动条拉回顶部；清空索引后下次按方向键 / Tab 仍从首行开始。
+        """
         super().focusInEvent(event)
-        self.reset_to_first_item()
+        self.reset_focus_index()
 
     def focusable_items(self) -> List[_CanvasItem]:
         """返回可用键盘聚焦的条目（按画布从上到下的顺序）。
@@ -1746,6 +1752,7 @@ class _InfoCanvas(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self.reset_focus_index()
         if event.button() == Qt.LeftButton:
             pos = event.position().toPoint()
             action = self._link_action_at(pos)
@@ -2117,6 +2124,7 @@ class FileInfoPanel(QWidget):
 
         空面板没有可导航条目，不是合法焦点区：直接返回 False，宿主会跳过
         该区域继续找下一个可聚焦区，而不是把焦点停在一个空面板上。
+        切入画布后仅重置键盘光标索引，不预先高亮首行，等待方向键 / Tab 触发。
 
         Returns:
             bool: 有文件且聚焦请求成功返回 True；空面板返回 False。
@@ -2124,8 +2132,8 @@ class FileInfoPanel(QWidget):
         if not self.has_file():
             return False
         try:
+            self._canvas.reset_focus_index()
             self._canvas.setFocus()
-            self._canvas.reset_to_first_item()
         except RuntimeError:
             return False
         return True

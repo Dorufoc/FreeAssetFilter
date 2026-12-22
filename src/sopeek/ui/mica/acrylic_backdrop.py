@@ -38,8 +38,9 @@ from sopeek.ui.mica.winapi import (
     WCA_ACCENT_POLICY,
     _ACCENT_POLICY,
     _WINDOWCOMPOSITIONATTRIBDATA,
+    windows_build_number,
 )
-from sopeek.utils.app_logger import debug
+from sopeek.utils.app_logger import debug, warning
 
 #: ``SetWindowCompositionAttribute`` 启用 HostBackdrop 通道的状态值。
 ACCENT_ENABLE_HOSTBACKDROP: int = 5
@@ -51,6 +52,7 @@ _BACKDROP_WND_CLASS = "SopeekRoundedAcrylicBackdrop"
 
 if IS_WINDOWS:  # pragma: no cover - 仅 Windows 加载系统 DLL
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _ole32 = ctypes.WinDLL("ole32", use_last_error=True)
     _combase = ctypes.WinDLL("combase", use_last_error=True)
     try:
@@ -58,7 +60,7 @@ if IS_WINDOWS:  # pragma: no cover - 仅 Windows 加载系统 DLL
     except OSError:
         _coremsg = None
 else:  # pragma: no cover
-    _user32 = _ole32 = _combase = _coremsg = None  # type: ignore[assignment]
+    _user32 = _kernel32 = _ole32 = _combase = _coremsg = None  # type: ignore[assignment]
 
 
 class _GUID(ctypes.Structure):
@@ -72,7 +74,10 @@ class _GUID(ctypes.Structure):
     def __init__(self, text: str = "") -> None:
         super().__init__()
         if text and _ole32 is not None:
-            _ole32.IIDFromString(text, ctypes.byref(self))
+            fn = _ole32.IIDFromString
+            fn.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(_GUID)]
+            fn.restype = ctypes.c_long
+            fn(text, ctypes.byref(self))
 
 
 class _DispatcherQueueOptions(ctypes.Structure):
@@ -425,6 +430,18 @@ def _ensure_composition_runtime() -> bool:
     if not IS_WINDOWS or _combase is None or _coremsg is None or _user32 is None:
         return False
 
+    # Windows 10 (Build < 22000) 上，非 UWP Win32 桌面窗口调用
+    # ACCENT_ENABLE_HOSTBACKDROP + CreateHostBackdropBrush() 虽返回 S_OK，
+    # 但 DWM 会将其渲染为完全无模糊透明层；仅在 Windows 11 (Build >= 22000)
+    # 启用 HostBackdrop 矢量引擎，Windows 10 交由调用方回退原生 WCA 亚克力。
+    build = windows_build_number()
+    if build < 22000:
+        debug(
+            f"[acrylic_backdrop] 检测到 Windows Build {build} (<22000)，"
+            "跳过 HostBackdrop 矢量引擎以启用 Win10 原生 WCA 亚克力回退"
+        )
+        return False
+
     try:
         _combase.RoInitialize.argtypes = [ctypes.c_int]
         _combase.RoInitialize.restype = ctypes.c_long
@@ -509,12 +526,20 @@ def _ensure_composition_runtime() -> bool:
                 wintypes.LPARAM,
             ]
             _user32.DefWindowProcW.restype = ctypes.c_ssize_t
+            _user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+            _user32.RegisterClassExW.restype = wintypes.ATOM
+            hinst = None
+            if _kernel32 is not None:
+                _kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+                _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+                hinst = _kernel32.GetModuleHandleW(None)
             _wndproc_ref = _WNDPROC_T(
                 lambda h, m, w, l: _user32.DefWindowProcW(h, m, w, l)
             )
             wc = _WNDCLASSEXW()
             wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
             wc.lpfnWndProc = _wndproc_ref
+            wc.hInstance = hinst
             wc.lpszClassName = _BACKDROP_WND_CLASS
             _user32.RegisterClassExW(ctypes.byref(wc))
             _wndclass_registered = True
@@ -537,7 +562,7 @@ def _ensure_composition_runtime() -> bool:
         _runtime_available = True
         return True
     except Exception as exc:  # noqa: BLE001 - 任意平台异常优雅降级
-        debug(f"[acrylic_backdrop] 初始化 Windows.UI.Composition 失败：{exc}")
+        warning(f"[acrylic_backdrop] 初始化 Windows.UI.Composition 失败：{exc}")
         return False
 
 
@@ -607,6 +632,11 @@ class RoundedAcrylicBackdrop:
                 wintypes.LPVOID,
             ]
             _user32.CreateWindowExW.restype = wintypes.HWND
+            hinst = None
+            if _kernel32 is not None:
+                _kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+                _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+                hinst = _kernel32.GetModuleHandleW(None)
             hwnd = _user32.CreateWindowExW(
                 ex_style,
                 _BACKDROP_WND_CLASS,
@@ -618,10 +648,13 @@ class RoundedAcrylicBackdrop:
                 1,
                 None,
                 None,
-                None,
+                hinst,
                 None,
             )
             if not hwnd:
+                warning(
+                    f"[acrylic_backdrop] CreateWindowExW 失败: last_error={ctypes.get_last_error()}"
+                )
                 return False
             self._hwnd = int(hwnd)
 
@@ -789,7 +822,7 @@ class RoundedAcrylicBackdrop:
             self._active = True
             return True
         except Exception as exc:  # noqa: BLE001 - 任意异常安全降级
-            debug(f"[acrylic_backdrop] attach 失败：{exc}")
+            warning(f"[acrylic_backdrop] attach 失败：{exc}")
             self.destroy()
             return False
 

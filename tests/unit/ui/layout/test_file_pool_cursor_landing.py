@@ -135,7 +135,7 @@ def test_grid_row_step_keeps_column(pool: FilePoolLayout, tmp_path: Any) -> None
 
 
 def test_clicked_card_becomes_cursor(pool: FilePoolLayout, tmp_path: Any) -> None:
-    """鼠标点击卡片后，方向键从被点的那张继续（点击同步键盘光标）。"""
+    """鼠标点击卡片后，方向键从被点的那张继续，但鼠标点击本身不显示焦点框。"""
     paths = _add_files(pool, tmp_path, 5)
     _clear_cursor(pool)
 
@@ -144,9 +144,76 @@ def test_clicked_card_becomes_cursor(pool: FilePoolLayout, tmp_path: Any) -> Non
     QTest.qWait(50)
 
     assert pool._cursor_path == paths[3]
+    assert card._keyboard_focused is False
+    assert all(not c._keyboard_focused for c in pool._card_widgets.values())
 
     pool.advance_cursor(+1, axis="col")
     assert pool._cursor_path == paths[4]
+    assert pool._card_widgets[paths[4]]._keyboard_focused is True
+
+
+def test_mouse_click_clears_existing_keyboard_focus_ring(
+    pool: FilePoolLayout, tmp_path: Any
+) -> None:
+    """键盘操作显示焦点框后，鼠标点击卡片或池内空白区域均取消焦点框显示。"""
+    from PySide6.QtCore import QPoint
+
+    paths = _add_files(pool, tmp_path, 3)
+    pool.advance_cursor(+1, axis="row")
+    card0 = pool._card_widgets[paths[0]]
+    assert card0._keyboard_focused is True
+
+    # 1. 鼠标点击另一张卡片：旧卡焦点框消失，新卡也不显示焦点框
+    card1 = pool._card_widgets[paths[1]]
+    QTest.mouseClick(card1, Qt.MouseButton.LeftButton, pos=card1.rect().center())
+    QTest.qWait(50)
+    assert card0._keyboard_focused is False
+    assert card1._keyboard_focused is False
+
+    # 2. 再次键盘导航恢复焦点框后，点击池内空白区域：焦点框消失
+    pool.advance_cursor(+1, axis="row")
+    card2 = pool._card_widgets[paths[2]]
+    assert card2._keyboard_focused is True
+
+    viewport = pool._scroll_area.viewport()
+    blank_pos = QPoint(viewport.width() // 2, viewport.height() - 10)
+    QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=blank_pos)
+    QTest.qWait(50)
+    assert all(not c._keyboard_focused for c in pool._card_widgets.values())
+
+
+def test_focus_leaving_pool_clears_keyboard_focus_ring(
+    pool: FilePoolLayout, tmp_path: Any
+) -> None:
+    """焦点移出卡片（切至池底栏按钮或外部控件）时取消卡片的焦点框显示。"""
+    from PySide6.QtWidgets import QApplication, QLineEdit
+
+    paths = _add_files(pool, tmp_path, 2)
+    pool.focus_first_card()
+    QApplication.processEvents()
+    card0 = pool._card_widgets[paths[0]]
+    assert card0._keyboard_focused is True
+
+    # 1. 焦点切到底栏按钮（离开卡片区）
+    pool._export_btn.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert card0._keyboard_focused is False
+
+    # 2. 重新键盘聚焦卡片后，焦点切到池外控件
+    pool.focus_first_card()
+    QApplication.processEvents()
+    assert card0._keyboard_focused is True
+
+    outside = QLineEdit()
+    outside.show()
+    try:
+        outside.setFocus(Qt.FocusReason.OtherFocusReason)
+        QApplication.processEvents()
+        assert card0._keyboard_focused is False
+    finally:
+        outside.close()
+        outside.deleteLater()
+        QApplication.processEvents()
 
 
 def test_removed_cursor_card_resets_cursor(

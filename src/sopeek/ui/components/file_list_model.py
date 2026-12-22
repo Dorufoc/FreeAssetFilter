@@ -44,6 +44,21 @@ IsDriveRole: int = Qt.ItemDataRole.UserRole + 13
 DriveUsageRole: int = Qt.ItemDataRole.UserRole + 14
 
 
+DEFAULT_ICON_SIZE: int = 48
+HIGH_RES_ICON_SIZE: int = 96
+ICON_SIZE_TIERS: tuple[int, ...] = (DEFAULT_ICON_SIZE, HIGH_RES_ICON_SIZE)
+
+
+def resolve_icon_size_tier(card_scale: float) -> int:
+    """按卡片缩放比例选择图标渲染分辨率档位（阶梯缓存，避免放大模糊）。
+
+    - ``scale <= 1.0``：``48`` px 逻辑尺寸（匹配默认 ``media_size=44 × 1.10 = 48``）；
+    - ``scale > 1.0``：``96`` px 逻辑尺寸（匹配最大 ``2.0`` 倍缩放 ``88 × 1.10 = 96``，
+      在 ``(1.0, 2.0]`` 区间内只向下缩或 1:1 渲染，保持清晰且只多占一档缓存）。
+    """
+    return HIGH_RES_ICON_SIZE if card_scale > 1.0 + 1e-9 else DEFAULT_ICON_SIZE
+
+
 class FileListModel(QAbstractListModel):
     """    轻量文件列表数据模型。
 
@@ -79,7 +94,7 @@ class FileListModel(QAbstractListModel):
         self._card_width: int = 180
         self._card_height: int = 100
         self._grid_offset_x: int = 0
-        self._icon_size: int = 48
+        self._icon_size: int = DEFAULT_ICON_SIZE
         FileIconManager().system_icon_loaded.connect(self._on_system_icon_loaded)
 
     # ── 公共方法 ────────────────────────────────────────────────────────────
@@ -289,6 +304,21 @@ class FileListModel(QAbstractListModel):
     def update_geometry(self, card_width: int, card_height: int) -> None:
         """兼容接口：委托给 set_card_width。"""
         self.set_card_width(card_width, card_height)
+
+    def set_icon_size(self, icon_size: int) -> None:
+        """切换图标渲染分辨率档位并在变化时通知视图刷新图标。
+
+        Args:
+            icon_size: 目标图标逻辑尺寸（像素，须为正整数）。
+        """
+        target = max(1, int(icon_size))
+        if self._icon_size == target:
+            return
+        self._icon_size = target
+        if self.rowCount() > 0:
+            top = self.index(0, 0)
+            bottom = self.index(self.rowCount() - 1, 0)
+            self.dataChanged.emit(top, bottom, [IconPixmapRole])
 
     def update_theme(self) -> None:
         """主题变更时刷新所有图标。

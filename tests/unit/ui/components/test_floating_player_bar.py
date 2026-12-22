@@ -226,3 +226,30 @@ def test_floating_island_trigger_logic_and_interaction_locks(
         host.close()
         host.deleteLater()
         qapp.processEvents()
+
+
+def test_embedded_player_bar_background_is_transparent(qapp: Any) -> None:
+    """非全屏内嵌模式下底部控制栏背景应保持透明，不绘制纯色背景填充。"""
+    from PySide6.QtGui import QImage, QRegion
+    from PySide6.QtWidgets import QWidget
+
+    host, _surface, bar = _make_embedded_bar(qapp)
+    try:
+        assert bar._floating_mode is False
+        assert bar.autoFillBackground() is False
+
+        img = QImage(bar.size(), QImage.Format_ARGB32_Premultiplied)
+        img.fill(Qt.transparent)
+        bar.render(img, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+
+        # 避开顶部 1px 分隔线与内部按钮/滑块，采样左右留白底角像素应完全透明
+        left_bottom = img.pixelColor(2, bar.height() - 2)
+        right_bottom = img.pixelColor(bar.width() - 3, bar.height() - 2)
+        assert left_bottom.alpha() == 0
+        assert right_bottom.alpha() == 0
+    finally:
+        bar._osd_widget.close()
+        bar._osd_widget.deleteLater()
+        host.close()
+        host.deleteLater()
+        qapp.processEvents()

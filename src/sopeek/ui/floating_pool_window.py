@@ -163,7 +163,12 @@ from sopeek.ui.components.styled_context_menu import StyledContextMenu
 from sopeek.ui.elevated_drop import ElevatedDropFallbackMixin
 from sopeek.ui.mica.acrylic_backdrop import RoundedAcrylicBackdrop
 from sopeek.ui.mica.winapi import (
+    acrylic_environment_diagnostics,
+    clear_window_region,
+    is_battery_saver_enabled,
     is_system_transparency_enabled,
+    set_window_acrylic,
+    set_window_rounded_region,
     window_rect,
 )
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
@@ -708,6 +713,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
 
         # 原生 Windows.UI.Composition 矢量圆角亚克力底层伴生层。
         self._acrylic_active = False
+        self._acrylic_backend = "none"  # "composition" | "wca" | "none"
         self._acrylic_backdrop: Optional[RoundedAcrylicBackdrop] = None
 
         # 动画句柄（每次启动前先停旧的，避免叠加）。
@@ -1266,12 +1272,34 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         """当前窗口是否已激活 Windows 原生矢量圆角亚克力模糊。"""
         return self._acrylic_active
 
-    def _apply_native_acrylic(self, *, force: bool = False) -> bool:
-        """开启 / 刷新 Windows 10 (1809+) & Windows 11 原生矢量圆角亚克力。
+    def _floating_wca_tint_rgba(self) -> tuple[int, int, int, int]:
+        """Windows 10 回退路径（WCA 亚克力）使用的主题染色 RGBA。"""
+        if tm.is_dark_theme():
+            return (16, 16, 18, 175)
+        return (248, 248, 250, 145)
 
-        通过 :class:`RoundedAcrylicBackdrop` 在前景浮窗正下方提供 GPU 矢量
-        抗锯齿裁剪的实时高斯模糊背景；非 Windows、offscreen/minimal 测试平台
-        或系统关闭「透明效果」时自动优雅降级为纯 Qt 自绘毛玻璃。
+    def _disable_native_acrylic(self, hwnd: Optional[int] = None) -> None:
+        """统一关闭并清理浮窗亚克力（兼容 Composition 与 Win10 WCA 两种后端）。"""
+        if self._acrylic_backdrop is not None:
+            self._acrylic_backdrop.destroy()
+            self._acrylic_backdrop = None
+        if self._acrylic_backend == "wca":
+            target_hwnd = hwnd if hwnd is not None else self._native_hwnd(self)
+            if target_hwnd:
+                set_window_acrylic(target_hwnd, False)
+                clear_window_region(target_hwnd)
+        self._acrylic_backend = "none"
+        self._acrylic_active = False
+
+    def _apply_native_acrylic(self, *, force: bool = False) -> bool:
+        """开启 / 刷新 Windows 10 & Windows 11 原生圆角亚克力。
+
+        * **Windows 11**：优先使用 :class:`RoundedAcrylicBackdrop`（WinRT
+          ``HostBackdropBrush`` + GPU 矢量圆角裁剪），避免 Win11 忽略
+          ``SetWindowRgn`` 导致的四角模糊溢出；
+        * **Windows 10 / 回退路径**：``RoundedAcrylicBackdrop`` 不可用时自动
+          回退 ``SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)``
+          + ``SetWindowRgn`` 硬件圆角裁剪，保证 Win10 上同样呈现真实亚克力模糊。
         """
         hwnd = self._native_hwnd(self)
         app = QApplication.instance()
@@ -1280,13 +1308,38 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             sys.platform != "win32"
             or hwnd is None
             or platform_name in ("offscreen", "minimal")
-            or not is_system_transparency_enabled()
         ):
-            if self._acrylic_backdrop is not None:
-                self._acrylic_backdrop.destroy()
-                self._acrylic_backdrop = None
-            self._acrylic_active = False
+            self._disable_native_acrylic(hwnd)
             return False
+
+        if not is_system_transparency_enabled():
+            warning(
+                "[floating_pool] Windows 系统「透明效果」已关闭（EnableTransparency=0），"
+                "浮窗亚克力将降级为半透明自绘；请在 Windows 设置 → 个性化 → 颜色中开启透明效果"
+            )
+            self._disable_native_acrylic(hwnd)
+            return False
+
+        if is_battery_saver_enabled():
+            warning(
+                "[floating_pool] 检测到 Windows 处于节能模式（Battery Saver），"
+                "系统 DWM 可能会临时关闭亚克力模糊效果"
+            )
+
+        if self._acrylic_backend == "wca" and not force:
+            ok_wca = set_window_acrylic(
+                hwnd,
+                True,
+                tint_rgba=self._floating_wca_tint_rgba(),
+                dark=tm.is_dark_theme(),
+                fallback_blur=True,
+            )
+            self._acrylic_active = bool(ok_wca)
+            if self._acrylic_active:
+                self._sync_window_region(force=True)
+            else:
+                self._disable_native_acrylic(hwnd)
+            return self._acrylic_active
 
         if self._acrylic_backdrop is None:
             self._acrylic_backdrop = RoundedAcrylicBackdrop()
@@ -1296,13 +1349,34 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         else:
             ok = True
 
-        self._acrylic_active = bool(ok)
-        if self._acrylic_active:
+        if ok:
+            self._acrylic_backend = "composition"
+            self._acrylic_active = True
             self._sync_window_region(force=True)
-        else:
-            self._acrylic_backdrop.destroy()
-            self._acrylic_backdrop = None
-        return self._acrylic_active
+            return True
+
+        # Win11 Composition 引擎不可用（含 Windows 10 Build < 22000）→ 自动回退 WCA + SetWindowRgn
+        self._acrylic_backdrop.destroy()
+        self._acrylic_backdrop = None
+        ok_wca = set_window_acrylic(
+            hwnd,
+            True,
+            tint_rgba=self._floating_wca_tint_rgba(),
+            dark=tm.is_dark_theme(),
+            fallback_blur=True,
+        )
+        if ok_wca:
+            self._acrylic_backend = "wca"
+            self._acrylic_active = True
+            self._sync_window_region(force=True)
+            return True
+
+        warning(
+            f"[floating_pool] 浮窗原生亚克力启用失败，已降级为半透明自绘: "
+            f"{acrylic_environment_diagnostics()}"
+        )
+        self._disable_native_acrylic(hwnd)
+        return False
 
     def _visual_card_rect_and_radius(self) -> tuple[QRectF, float]:
         """返回叠加缩放变换后的视觉卡片矩形与圆角半径（窗口逻辑坐标）。"""
@@ -1321,14 +1395,11 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         return card, radius
 
     def _sync_window_region(self, *, force: bool = False) -> None:
-        """同步底层矢量圆角亚克力伴生窗口的位置、尺寸、Z 序、圆角裁剪与透明度。"""
-        if self._suppress_region_sync or not self._acrylic_active or self._acrylic_backdrop is None:
+        """同步底层圆角亚克力（Win11 伴生矢量层或 Win10 WCA 圆角区域）。"""
+        if self._suppress_region_sync or not self._acrylic_active:
             return
         hwnd = self._native_hwnd(self)
         if hwnd is None:
-            return
-        sx, sy, sw, sh = window_rect(hwnd)
-        if sw <= 0 or sh <= 0:
             return
         dpr = float(self.devicePixelRatioF())
         if dpr <= 0.0:
@@ -1341,6 +1412,21 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         cw = max(1.0, (card.width() - inset * 2.0) * dpr)
         ch = max(1.0, (card.height() - inset * 2.0) * dpr)
         cr = max(0.0, (radius - inset) * dpr)
+        if self._acrylic_backend == "wca":
+            set_window_rounded_region(
+                hwnd,
+                int(round(cx)),
+                int(round(cy)),
+                int(round(cw)),
+                int(round(ch)),
+                int(round(cr)),
+            )
+            return
+        if self._acrylic_backdrop is None:
+            return
+        sx, sy, sw, sh = window_rect(hwnd)
+        if sw <= 0 or sh <= 0:
+            return
         if force:
             self._acrylic_backdrop._last_pos_key = None
             self._acrylic_backdrop._last_geom_key = None
@@ -1484,10 +1570,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self._collapse_pending = False
         self._under_fullscreen = False
         self._fullscreen_host_ref = None
-        if self._acrylic_backdrop is not None:
-            self._acrylic_backdrop.destroy()
-            self._acrylic_backdrop = None
-        self._acrylic_active = False
+        self._disable_native_acrylic()
         super().closeEvent(event)
 
     # ── 分离全屏层级协同（叠在全屏宿主下方 / 退出后恢复置顶）────

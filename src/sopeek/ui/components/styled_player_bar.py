@@ -2047,6 +2047,7 @@ class StyledPlayerBar(QWidget):
         )
 
         self.setAttribute(Qt.WA_StyledBackground, False)
+        self.setAutoFillBackground(False)
         self.setFixedHeight(52)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
@@ -2452,24 +2453,15 @@ class StyledPlayerBar(QWidget):
         # 控制栏本体保持透明，避免方角矩形或顶部横线破坏浮动岛轮廓。
         if self._floating_mode:
             return
+        # 非全屏内嵌模式下控制栏不填充纯色背景（保持透明，透出外层预览区底板），
+        # 仅绘制顶部 1px 分隔线以区分媒体画面与控制栏区域。
         painter = QPainter(self)
         if not painter.isActive():
             return
 
         try:
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(tm.alpha_of(tm.surface, 95))
-            painter.drawRoundedRect(
-                QRectF(0, 0, self.width(), self.height()),
-                self.BORDER_RADIUS,
-                self.BORDER_RADIUS,
-            )
-
-            # Top border line：浅深模式使用相同 alpha，仅按主题反转颜色亮度。
             painter.setPen(QPen(tm.divider, 1))
             painter.drawLine(0, 0, int(self.width()), 0)
-
         finally:
             if painter.isActive():
                 painter.end()

@@ -4885,9 +4885,20 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         if event.type() != QEvent.Type.MouseButtonPress:
             return False
 
-        # 鼠标点击主窗口内任意位置（含按钮/卡片）：把快捷键区域切到点击所在
-        # 区域；仅当焦点区实际发生变化时才闪一次描边。必须放在「按钮提前
-        # return」之前，否则点按钮时区域不会跟随。
+        # 鼠标点击主窗口内任意位置（含按钮/卡片/空白区域）：
+        # 1) 立即取消文件池卡片的键盘焦点框（含点击 NoFocus 空白区域时不会触发
+        #    focusChanged 的场景）；
+        # 2) 把快捷键区域切到点击所在区域；仅当焦点区实际发生变化时才闪一次描边。
+        # 必须放在「按钮提前 return」之前，否则点按钮时区域不会跟随。
+        try:
+            if self._file_pool is not None and obj.window() is self:
+                clear_focus_visual = getattr(
+                    self._file_pool, "clear_keyboard_focus_visual", None
+                )
+                if callable(clear_focus_visual):
+                    clear_focus_visual()
+        except RuntimeError:
+            pass
         self._sync_region_from_click(obj, button=event.button())
 
         # 点击路径框以外区域时释放其焦点：NoFocus 功能按钮不会接管焦点，
@@ -5985,9 +5996,15 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         anim.start()
 
     def _acrylic_tint_rgba(self) -> tuple[int, int, int, int]:
-        """返回 Win10 回退路径使用的亚克力底层染色 RGBA（主染色统一由 paintEvent 叠层绘制，避免双重叠色）。"""
+        """返回 Win10 回退路径（WCA 亚克力）使用的染色 RGBA。
+
+        Windows 11 22H2+ 走 ``DWMSBT_TRANSIENTWINDOW``（忽略 ``tint_rgba``），
+        明暗染色由 ``paintEvent`` 叠层绘制；Windows 10 / 11 21H2 走
+        ``ACCENT_ENABLE_ACRYLICBLURBEHIND``，必须传入真实可见的 Alpha 值才能
+        正确渲染亚克力模糊与主题染色。
+        """
         c = self._acrylic_overlay_color()
-        return (c.red(), c.green(), c.blue(), 1)
+        return (c.red(), c.green(), c.blue(), c.alpha())
 
     def _apply_native_acrylic_mode(
         self, enabled: bool, *, animate_overlay: bool = False
@@ -6032,6 +6049,16 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             self.update()
             return
         if enabled:
+            if not mica_winapi.is_system_transparency_enabled():
+                warning(
+                    "Windows 系统「透明效果」已关闭（EnableTransparency=0），"
+                    "主窗口亚克力模糊将无法生效；请在 Windows 设置 → 个性化 → 颜色中开启透明效果"
+                )
+            elif mica_winapi.is_battery_saver_enabled():
+                warning(
+                    "检测到 Windows 处于节能模式（Battery Saver），"
+                    "系统 DWM 可能会临时停用主窗口亚克力模糊效果"
+                )
             self._native_acrylic_active = bool(
                 mica_winapi.set_native_acrylic(
                     hwnd,
@@ -6040,6 +6067,10 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                     tint_rgba=self._acrylic_tint_rgba(),
                 )
             )
+            if not self._native_acrylic_active:
+                warning(
+                    f"主窗口原生亚克力启用失败: {mica_winapi.acrylic_environment_diagnostics()}"
+                )
         else:
             mica_winapi.set_native_acrylic(hwnd, False, dark=tm.is_dark_theme())
             self._native_acrylic_active = False
@@ -6056,10 +6087,15 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         if getattr(self, "_background_mode", "mica") == "acrylic":
             painter = QPainter(self)
             painter.setCompositionMode(QPainter.CompositionMode_Source)
-            overlay_color = (
-                getattr(self, "_acrylic_overlay_current", None)
-                or self._acrylic_overlay_color()
-            )
+            if mica_winapi.dwm_supports_system_backdrop():
+                overlay_color = (
+                    getattr(self, "_acrylic_overlay_current", None)
+                    or self._acrylic_overlay_color()
+                )
+            else:
+                # Win10 / Win11 21H2 走 WCA 亚克力自带 GradientColor 染色，
+                # 客户区仅清空为全透明以透出 WCA 模糊，避免双重叠色过暗。
+                overlay_color = QColor(0, 0, 0, 0)
             painter.fillRect(self.rect(), overlay_color)
             painter.end()
             return
@@ -8070,7 +8106,7 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
                 hwnd,
                 enabled,
                 dark=tm.is_dark_theme(),
-                tint_rgba=(c.red(), c.green(), c.blue(), 1),
+                tint_rgba=(c.red(), c.green(), c.blue(), c.alpha()),
             )
         self.update()
 
@@ -8079,10 +8115,13 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         if getattr(self, "_settings_background_mode", "") == "acrylic":
             painter = QPainter(self)
             painter.setCompositionMode(QPainter.CompositionMode_Source)
-            overlay_color = (
-                getattr(self, "_acrylic_overlay_current", None)
-                or MainWindow._acrylic_overlay_color()
-            )
+            if mica_winapi.dwm_supports_system_backdrop():
+                overlay_color = (
+                    getattr(self, "_acrylic_overlay_current", None)
+                    or MainWindow._acrylic_overlay_color()
+                )
+            else:
+                overlay_color = QColor(0, 0, 0, 0)
             painter.fillRect(self.rect(), overlay_color)
             painter.end()
             return

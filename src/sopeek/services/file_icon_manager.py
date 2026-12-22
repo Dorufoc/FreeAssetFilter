@@ -525,9 +525,9 @@ class FileIconManager(QObject):
                     self._system_icon_cache.move_to_end(file_path)
                     return real_cached
 
-        # 2. 主题化占位符（键含主题签名：换色后重回 3 重新渲染）
+        # 2. 主题化占位符（键含尺寸与主题签名：放大切换档位或换色后重渲染）
         theme_sig = self._theme_signature()
-        placeholder_key = (file_path,) + tuple(theme_sig)
+        placeholder_key = (file_path, icon_size) + tuple(theme_sig)
         with self._system_icon_placeholder_lock:
             placeholder = self._system_icon_placeholder_cache.get(placeholder_key)
             if placeholder is not None and not placeholder.isNull():
@@ -591,7 +591,9 @@ class FileIconManager(QObject):
             dpr: 设备像素比（当前仅用于信号载荷，加载器以 icon_size 为准）。
         """
         loader = AsyncIconLoader.instance()
-        loader.load_icon(file_path, self._on_system_icon_loaded, icon_size=icon_size)
+        # 至少按 128px 提取系统高分图标，避免卡片放大到 2.0× 时图标模糊
+        extract_size = max(int(icon_size), 128)
+        loader.load_icon(file_path, self._on_system_icon_loaded, icon_size=extract_size)
 
     def _on_system_icon_loaded(self, file_path: str, pixmap) -> None:
         """系统图标异步加载完成回调。

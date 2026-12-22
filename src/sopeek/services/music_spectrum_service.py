@@ -164,7 +164,12 @@ class SpectrumResult:
         }
 
 
-def compute_file_hash(file_path: str, *, chunk_size: int = _HASH_CHUNK_BYTES) -> str:
+def compute_file_hash(
+    file_path: str,
+    *,
+    chunk_size: int = _HASH_CHUNK_BYTES,
+    cancel_event: Optional[threading.Event] = None,
+) -> str:
     """计算文件内容哈希（SHA-256）。
 
     采用全量内容哈希而非 ``(路径, 大小, mtime)`` 指纹：内容相同即视为同一
@@ -174,6 +179,8 @@ def compute_file_hash(file_path: str, *, chunk_size: int = _HASH_CHUNK_BYTES) ->
     Args:
         file_path: 文件路径。
         chunk_size: 流式读取块大小（字节）。
+        cancel_event: 可选取消信号；每读取一个分块检查一次，置位则立即抛
+            :class:`SpectrumCancelled`，避免切歌时继续读完大音频文件。
 
     Returns:
         str: 64 位十六进制 SHA-256。
@@ -181,10 +188,13 @@ def compute_file_hash(file_path: str, *, chunk_size: int = _HASH_CHUNK_BYTES) ->
     Raises:
         FileNotFoundError: 文件不存在。
         OSError: 文件不可读。
+        SpectrumCancelled: 取消信号被置位。
     """
     digest = hashlib.sha256()
     with open(file_path, "rb") as handle:
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise SpectrumCancelled("频谱生成已取消")
             chunk = handle.read(chunk_size)
             if not chunk:
                 break
@@ -408,7 +418,9 @@ class MusicSpectrumService(BaseService):
             return SpectrumResult(ok=False, error="频谱生成已取消")
 
         try:
-            file_hash = compute_file_hash(file_path)
+            file_hash = compute_file_hash(file_path, cancel_event=cancel_event)
+        except SpectrumCancelled as exc:
+            return SpectrumResult(ok=False, error=str(exc))
         except OSError as exc:
             warning(f"[spectrum] 文件哈希计算失败：{file_path}（{exc}）")
             return SpectrumResult(ok=False, error=f"文件哈希计算失败：{exc}")
@@ -517,7 +529,9 @@ class MusicSpectrumService(BaseService):
                 pending = (
                     np.concatenate((pending, samples)) if pending.size else samples
                 )
-                analyzed, pending = self._analyze(pending, window, weights, power_scale)
+                analyzed, pending = self._analyze(
+                    pending, window, weights, power_scale, cancel_event=cancel_event
+                )
                 if analyzed is not None and analyzed.shape[0]:
                     chunks.append(analyzed)
         finally:
@@ -536,6 +550,8 @@ class MusicSpectrumService(BaseService):
         window: np.ndarray,
         weights: np.ndarray,
         power_scale: float,
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[Optional[np.ndarray], np.ndarray]:
         """对缓冲做 STFT 并聚合为对数频带。
 
@@ -544,6 +560,7 @@ class MusicSpectrumService(BaseService):
             window: 汉宁窗。
             weights: 频带聚合矩阵。
             power_scale: 幅度标定系数（满幅正弦 → 0 dB）。
+            cancel_event: 可选取消信号；每批次检查一次。
 
         Returns:
             Tuple[Optional[np.ndarray], np.ndarray]: ``(新帧数组, 剩余缓冲)``；
@@ -560,6 +577,8 @@ class MusicSpectrumService(BaseService):
         scale_squared = float(power_scale) ** 2
 
         for start in range(0, frame_count, _FRAME_BATCH):
+            if cancel_event is not None and cancel_event.is_set():
+                raise SpectrumCancelled("频谱生成已取消")
             batch = frames[start : start + _FRAME_BATCH]
             spectrum = np.fft.rfft(batch * window, axis=1)
             power = (spectrum.real**2 + spectrum.imag**2) * scale_squared

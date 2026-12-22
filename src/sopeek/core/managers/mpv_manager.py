@@ -266,6 +266,7 @@ class MPVManager(QObject):
         
         # 文件加载间隔防御
         self._last_file_load_time: float = 0.0
+        self._last_loaded_was_audio: bool = False
         self._file_load_lock = Lock()
 
         # GPU管线排空事件（替代time.sleep，支持中断）
@@ -727,11 +728,14 @@ class MPVManager(QObject):
             raise RuntimeError("MPV核心未初始化")
 
         # GPU驱动崩溃防御：强制文件加载间隔，排空GPU管线后再加载新文件
-        # 解决 RTX 5070 Ti + gpu-next + hwdec 在快速切换文件时的 0xe24c4a02 崩溃
-        # 使用 HeartbeatManager 驱动的事件等待替代 time.sleep，支持线程中断
+        # 解决 RTX 5070 Ti + gpu-next + hwdec 在快速切换视频文件时的 0xe24c4a02 崩溃。
+        # 纯音频首次加载或纯音频之间热切换不涉及视频 GPU 硬解管线，无需强等 0.5s。
         with self._file_load_lock:
+            needs_gpu_drain = not (
+                is_audio and (self._last_file_load_time == 0.0 or self._last_loaded_was_audio)
+            )
             elapsed = time.monotonic() - self._last_file_load_time
-            if elapsed < self.FILE_LOAD_MIN_INTERVAL:
+            if needs_gpu_drain and elapsed < self.FILE_LOAD_MIN_INTERVAL:
                 delay = self.FILE_LOAD_MIN_INTERVAL - elapsed
                 info(f"文件加载间隔过短({elapsed:.3f}s)，延迟 {delay:.3f}s 以排空GPU管线")
                 self._gpu_drain_target = time.monotonic() + delay
@@ -745,6 +749,7 @@ class MPVManager(QObject):
                     wait_time = min(remaining, 0.05)
                     self._gpu_drain_event.wait(timeout=wait_time)
             self._last_file_load_time = time.monotonic()
+            self._last_loaded_was_audio = bool(is_audio)
 
         # 如果在等待期间收到了停止信号，放弃加载
         if self._stop_event.is_set():
@@ -1970,6 +1975,29 @@ class MPVManager(QObject):
         except RuntimeError as e:
             error(f"设置循环模式失败: {e}")
             return False
+
+    def set_loop_async(
+        self,
+        loop_mode: str,
+        component_id: str = "unknown"
+    ) -> Future:
+        """异步设置循环模式（提交后立即返回 Future，不阻塞 UI 线程）。"""
+        future = Future()
+        if self._is_shutting_down:
+            future.set_result(False)
+            return future
+        try:
+            return self._submit_operation(
+                MPVOperationType.SET_LOOP,
+                loop_mode,
+                component_id=component_id,
+                priority=4
+            )
+        except RuntimeError as e:
+            if not self._is_shutting_down:
+                error(f"异步设置循环模式失败: {e}")
+            future.set_result(False)
+            return future
 
     def set_window_id(
         self,
