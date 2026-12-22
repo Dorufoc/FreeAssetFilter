@@ -441,8 +441,12 @@ class FileSelectorLayout(QWidget):
         self._file_scrollbar.valueChanged.connect(list_vbar.setValue)
         list_vbar.valueChanged.connect(self._file_scrollbar.setValue)
 
-        # 应用平滑滚动 + 触摸手势
-        StyledScrollArea.apply_to(self._file_list, enable_mouse_drag=False)
+        # 应用平滑滚动 + 触摸手势，并绑定浮动滚动条以同步边界弹性长度变化
+        StyledScrollArea.apply_to(
+            self._file_list,
+            enable_mouse_drag=False,
+            vertical_scrollbar=self._file_scrollbar,
+        )
 
         # ── 目录加载遮罩（延迟显示）──────────────────────────────────────
         # 复用 StyledLoading overlay 模式：慢目录加载时盖在内容区上（旧画面

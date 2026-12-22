@@ -512,8 +512,12 @@ class FilePoolLayout(QWidget):
         self._scroll_overlay_margin: int = 0
         area_vbar.valueChanged.connect(self._on_pool_scrolled)
 
-        # 应用平滑滚动 + 边界回弹 + 触摸手势（与 FileSelectorLayout 一致）
-        StyledScrollArea.apply_to(self._scroll_area, enable_mouse_drag=False)
+        # 应用平滑滚动 + 边界回弹 + 触摸手势，并绑定浮动滚动条同步边界弹性压缩
+        StyledScrollArea.apply_to(
+            self._scroll_area,
+            enable_mouse_drag=False,
+            vertical_scrollbar=self._pool_scrollbar,
+        )
 
         # 内容区尺寸变化时重新定位浮动滚动条
         self._content_area.installEventFilter(self)

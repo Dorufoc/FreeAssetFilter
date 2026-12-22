@@ -459,8 +459,12 @@ class _FloatingScrollArea(QScrollArea):
         super().showEvent(event)
         if not self._scroller_ready:
             self._scroller_ready = True
-            # 平滑滚轮 + 触摸手势（与文件选择器同一套 QScroller 配置）
-            StyledScrollArea.apply_to(self, enable_mouse_drag=False)
+            # 平滑滚轮 + 触摸手势，并绑定浮动滚动条同步边界弹性长度变化
+            StyledScrollArea.apply_to(
+                self,
+                enable_mouse_drag=False,
+                vertical_scrollbar=self._floating_bar,
+            )
         self._reposition_bar()
 
     def resizeEvent(self, event) -> None:

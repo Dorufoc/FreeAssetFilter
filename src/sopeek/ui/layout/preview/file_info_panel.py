@@ -1916,6 +1916,7 @@ class FileInfoPanel(QWidget):
         self._float_bar.setRange(0, 0)
         self._float_bar.hide()
         self._float_bar.raise_()
+        StyledScrollArea.bind_scrollbar(self._scroll_area, self._float_bar)
 
         self._native_vbar.rangeChanged.connect(self._on_native_range_changed)
         self._native_vbar.valueChanged.connect(self._on_native_value_changed)
