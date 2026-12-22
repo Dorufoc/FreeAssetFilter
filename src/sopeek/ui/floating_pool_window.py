@@ -89,6 +89,7 @@ Module constants:
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import os
 import sys
 from typing import Any, Callable, Optional, Sequence
@@ -96,6 +97,7 @@ from typing import Any, Callable, Optional, Sequence
 from PySide6.QtCore import (
     QAbstractAnimation,
     QEasingCurve,
+    QEvent,
     QEventLoop,
     QMimeData,
     QObject,
@@ -124,6 +126,7 @@ from PySide6.QtGui import (
     QDropEvent,
     QFont,
     QFontMetrics,
+    QImage,
     QLinearGradient,
     QMouseEvent,
     QMoveEvent,
@@ -148,12 +151,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from components.styled_badge import StyledBadge
+from components.styled_divider import StyledDivider
 from components.styled_icon_button import StyledIconButton
+from components.styled_info_card import StyledInfoCard
 from components.styled_scroll_area import StyledScrollArea
 from sopeek.services.staging_pool_service import StagingPoolService
 from sopeek.ui.components.icon_utils import render_svg_icon
+from sopeek.ui.components.styled_button import lerp_color
 from sopeek.ui.components.styled_context_menu import StyledContextMenu
 from sopeek.ui.elevated_drop import ElevatedDropFallbackMixin
+from sopeek.ui.mica.acrylic_backdrop import RoundedAcrylicBackdrop
+from sopeek.ui.mica.winapi import (
+    is_system_transparency_enabled,
+    window_rect,
+)
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
 from sopeek.utils.app_logger import debug, info, warning
 from sopeek.utils.screen_utils import screen_work_area
@@ -184,20 +196,37 @@ SETTLE_DELAY_MS = 150
 """int: 系统移动循环结束的静默判定窗口（ms，无移动事件后触发吸附）。"""
 
 STYLE_ANIM_DURATION_MS = 240
-"""int: 全部样式切换动画的统一时长（ms，不随属性 / 方向区分）。"""
+"""int: 通用样式切换动画的基础时长（ms，向后兼容常量）。"""
 
 STYLE_ANIM_EASING = QEasingCurve.OutCubic
-"""QEasingCurve.Type: 全部样式切换动画的统一非线性缓动。
+"""QEasingCurve.Type: 通用样式切换动画的基础缓动（向后兼容常量）。"""
 
-``OutCubic`` 把 ``t ∈ [0, 1]`` 单调映射到 ``[0, 1]``，不会越过起止值，
-因此从数学上排除了弹簧式回弹 / 震荡；所有样式属性共享同一条曲线。
-"""
+EXPAND_ANIM_DURATION_MS = 220
+"""int: 展开形变动画时长（ms，纯净 OutCubic 平滑展开，无弹性过冲）。"""
+
+COLLAPSE_ANIM_DURATION_MS = 200
+"""int: 收拢形变动画时长（ms，利落收束）。"""
+
+DRAG_STRETCH_DURATION_MS = 180
+"""int: 拖入胶囊横向拉伸动画时长（ms，无弹性过冲）。"""
+
+SNAP_ANIM_DURATION_MS = 220
+"""int: 边缘贴边吸附归位动画时长（ms，仅松手后触发）。"""
+
+ITEM_ENTER_DURATION_MS = 200
+"""int: 条目加入列表时的滑入淡入动画时长（ms）。"""
+
+ITEM_EXIT_DURATION_MS = 160
+"""int: 条目移出列表时的滑出淡出动画时长（ms）。"""
+
+PRESS_ANIM_DURATION_MS = 90
+"""int: 按下压缩动画时长（ms）。"""
 
 PULSE_SCALE_MIN = 0.92
 """float: 卡片缩放的预设下界（入场起始缩放同值，任何动画都不得低于它）。"""
 
 PULSE_SCALE_MAX = 1.0
-"""float: 卡片缩放的预设上界（任何动画都不得越过 1.0，杜绝放大回弹）。"""
+"""float: 卡片缩放的预设上界（禁止超过 1.0 的弹性放大过冲）。"""
 
 PRESS_SCALE = 0.955
 """float: 折叠态按下的压缩倍率（位于 :data:`PULSE_SCALE_MIN` 与上界之间）。"""
@@ -250,11 +279,11 @@ _TITLE_DOT_SPACE = 14
 _ROW_RADIUS = 8
 """int: 条目行卡片的圆角半径。"""
 
-_CARD_MARGIN = 4
-"""int: 卡片相对窗口边界的留白（px），用于绘制外发光。"""
+_CARD_MARGIN = 6
+"""int: 卡片相对窗口边界的留白（px），为柔和过冲阻尼与降级投影预留安全边距。"""
 
-_PANEL_RADIUS = 14
-"""int: 展开面板卡片的圆角半径。"""
+_PANEL_RADIUS = 12
+"""int: 展开面板卡片的圆角半径（WinUI 3 浮层标准 12px，与 8px 条目行构成同心圆角）。"""
 
 _SCROLL_BAR_WIDTH = 4
 """int: 竖向滚动条滑块常态宽度（px，命中宽度由 ``sizeHint()`` 的 8px 提供）。"""
@@ -354,6 +383,30 @@ def _save_persisted_position(payload: dict) -> None:
         manager.save()
     except Exception as exc:  # noqa: BLE001 - 退出路径不得因持久化抛错
         warning(f"[floating_pool] 保存位置失败：{exc}")
+
+
+_WM_WINDOWPOSCHANGING = 0x0046
+_WM_WINDOWPOSCHANGED = 0x0047
+_WM_MOVING = 0x0216
+_WM_ENTERSIZEMOVE = 0x0231
+_WM_EXITSIZEMOVE = 0x0232
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+
+
+class _WINDOWPOS(ctypes.Structure):
+    """Win32 ``WINDOWPOS`` 结构，用于在原生消息回调中零延迟读取窗口目标位置。"""
+
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("hwndInsertAfter", wintypes.HWND),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("cx", ctypes.c_int),
+        ("cy", ctypes.c_int),
+        ("flags", ctypes.c_uint),
+    ]
 
 
 def _ui_font(pixel_size: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
@@ -458,16 +511,17 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         return self._morph
 
     def _set_morph(self, value: float) -> None:
-        """写入形变进度（同步内容裁剪并请求重绘）。
+        """写入形变进度（同步内容裁剪、原生亚克力圆角区域并请求重绘）。
 
         Args:
-            value: 目标进度（越界自动钳制到 0–1）。
+            value: 目标进度（严格钳制到 ``0.0..1.0``，无弹性过冲）。
         """
         value = max(0.0, min(1.0, float(value)))
         if value == self._morph:
             return
         self._morph = value
         self._sync_content_mask()
+        self._sync_window_region()
         self.update()
 
     morphProgress = Property(float, _get_morph, _set_morph)
@@ -482,10 +536,10 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         return self._drag_progress
 
     def _set_drag_progress(self, value: float) -> None:
-        """写入拉伸进度（同步窗口宽度并请求重绘）。
+        """写入拉伸进度（同步窗口宽度、圆角区域并请求重绘）。
 
         Args:
-            value: 目标进度（越界自动钳制到 0–1）。
+            value: 目标进度（严格钳制到 ``0.0..1.0``，无弹性过冲）。
         """
         value = max(0.0, min(1.0, float(value)))
         if value == self._drag_progress:
@@ -493,6 +547,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self._drag_progress = value
         if not self._expanded and not self._collapse_pending:
             self._apply_collapsed_geometry()
+        self._sync_window_region()
         self.update()
 
     dragProgress = Property(float, _get_drag_progress, _set_drag_progress)
@@ -530,7 +585,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         return self._pulse
 
     def _set_pulse(self, value: float) -> None:
-        """写入绘制缩放倍率并请求重绘。
+        """写入绘制缩放倍率并同步原生圆角区域后请求重绘。
 
         Args:
             value: 缩放倍率（钳制到 ``PULSE_SCALE_MIN..PULSE_SCALE_MAX``）。
@@ -539,6 +594,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         if value == self._pulse:
             return
         self._pulse = value
+        self._sync_window_region()
         self.update()
 
     pulseScale = Property(float, _get_pulse, _set_pulse)
@@ -553,11 +609,10 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         return self._fade
 
     def _set_fade(self, value: float) -> None:
-        """写入绘制不透明度并请求重绘。
+        """写入绘制不透明度并同步底层亚克力透明度后请求重绘。
 
-        走自绘透明度而非 ``setWindowOpacity``：本窗口是 ``WS_EX_LAYERED``
-        半透明窗口，平台层不透明度在部分合成路径上不生效（实测无法验证），
-        自绘才能保证入场 / 出场真的看得到淡入淡出。
+        前景走自绘 ``_set_paint_opacity``，底层矢量圆角亚克力走 GPU 硬件
+        ``IVisual::put_Opacity``，两者逐帧同步淡入淡出，无残影穿帮。
 
         Args:
             value: 目标不透明度（越界自动钳制到 0–1）。
@@ -566,6 +621,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         if value == self._fade:
             return
         self._fade = value
+        self._sync_window_region()
         self.update()
 
     fadeProgress = Property(float, _get_fade, _set_fade)
@@ -611,8 +667,14 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         # 贴边吸附 / 惯性位移动画状态。
         self._snap_enabled = True
         self._internal_moving = False
+        self._in_system_move = False
+        self._suppress_region_sync = False
+        self._blank_paint = False
         self._geometry_anim_active = False
         self._move_anim: Optional[QPropertyAnimation] = None
+        # 条目进/出动画句柄（保持引用避免被 GC 提前回收）
+        self._row_anims: list[QAbstractAnimation] = []
+        self._exiting_rows: list[QWidget] = []
 
         # 展开 / 拉伸方向的固定边（True = 以右 / 下缘为固定边）：形态变化前
         # 由 _update_anchor 按「距工作区哪侧更近」重算，绘制与几何共用同一
@@ -643,6 +705,10 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         # 叠在全屏宿主下方，避免覆盖全屏预览画面；退出全部全屏后自动恢复置顶。
         self._under_fullscreen = False
         self._fullscreen_host_ref: Optional[QWidget] = None
+
+        # 原生 Windows.UI.Composition 矢量圆角亚克力底层伴生层。
+        self._acrylic_active = False
+        self._acrylic_backdrop: Optional[RoundedAcrylicBackdrop] = None
 
         # 动画句柄（每次启动前先停旧的，避免叠加）。
         self._morph_anim: Optional[QPropertyAnimation] = None
@@ -687,7 +753,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
     # ── 展开内容构建 ────────────────────────────────────────────
 
     def _build_content(self) -> None:
-        """构建展开态内容：标题行（强调色圆点 + 计数 + 折叠按钮）+ 滚动条目列表 + 空态提示。
+        """构建展开态内容：WinUI 3 标题行（标题 + StyledBadge 计数 + 折叠按钮）+ StyledDivider + 滚动列表 + 空态。
 
         内容容器 ``self._content`` 覆盖整个窗口，可见性跟随展开态（折叠态
         隐藏以保证圆形入口自绘干净）。标题栏条带严格位于顶部
@@ -700,25 +766,34 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         root_layout = QVBoxLayout(self._content)
         root_layout.setContentsMargins(
             _CARD_MARGIN + 12,
-            _CARD_MARGIN + 4,
+            _CARD_MARGIN + 5,
             _CARD_MARGIN + 10,
             _CARD_MARGIN + 8,
         )
         root_layout.setSpacing(0)
 
-        # 标题行：计数标签（鼠标透传）+ 折叠按钮（标题区唯一消费点击的控件）
+        # 标题行：标题标签 + StyledBadge 计数（鼠标透传）+ StyledIconButton 折叠按钮
         title_row = QWidget(self._content)
         title_row.setFixedHeight(_TITLE_ROW_HEIGHT)
         title_layout = QHBoxLayout(title_row)
         title_layout.setContentsMargins(0, 0, 0, 0)
         title_layout.setSpacing(6)
 
-        self._count_label = QLabel(
-            COUNT_LABEL_FORMAT.format(count=0), title_row
-        )
+        self._count_label = QLabel("存储池", title_row)
         self._count_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._count_label.setFont(_ui_font(12, QFont.Weight.DemiBold))
         title_layout.addWidget(self._count_label)
+
+        self._count_badge = StyledBadge(
+            text="0",
+            variant="outline",
+            color="default",
+            size="sm",
+            parent=title_row,
+        )
+        self._count_badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        title_layout.addWidget(self._count_badge)
+
         title_layout.addStretch(1)
 
         # 折叠按钮用「短横线」（最小化语义）：点击后面板收回为折叠态的小圆形
@@ -737,6 +812,16 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         title_layout.addWidget(self._collapse_button)
 
         root_layout.addWidget(title_row)
+
+        # 复用 StyledDivider 作为标题栏与条目区的 WinUI 3 水平分隔线
+        self._title_divider = StyledDivider(
+            orientation="horizontal",
+            parent=self._content,
+        )
+        self._title_divider.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        root_layout.addSpacing(3)
+        root_layout.addWidget(self._title_divider)
+        root_layout.addSpacing(4)
 
         # 滚动条目列表：竖向滚动条必须是**真正可见**的 ``StyledScrollBar``
         # （``StyledScrollArea`` 构造时已装入），支持滑块拖动与轨道点击跳转；
@@ -761,12 +846,11 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             self._rows_container, "background-color: transparent;"
         )
         self._rows_layout = QVBoxLayout(self._rows_container)
-        self._rows_layout.setContentsMargins(6, 4, 6, 4)
-        self._rows_layout.setSpacing(4)
-        # widgetResizable 的 QScrollArea 依据容器 minimumSize 计算滚动范围，
-        # 而非布局 minimumSizeHint；SetMinAndMaxSize 把容器最小/最大尺寸
-        # 绑到布局尺寸，条目溢出时滚动条范围（range）才会 > 0。
-        self._rows_layout.setSizeConstraint(QLayout.SetMinAndMaxSize)
+        self._rows_layout.setContentsMargins(4, 4, 4, 4)
+        self._rows_layout.setSpacing(6)
+        # widgetResizable 的 QScrollArea 依据容器 minimumSize 计算纵向滚动范围；
+        # 水平方向由视口宽度驱动，让卡片始终精确填满可用宽度、绝不被裁切。
+        self._rows_layout.setSizeConstraint(QLayout.SetMinimumSize)
 
         # 空态：自绘图标 + 主 / 辅助文案（布局常驻，垂直弹性伸缩以居中）
         self._empty_hint = _EmptyState(self._rows_container)
@@ -860,35 +944,42 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             target = self._anchored_rect(target_size)
             self._stop_move_animation()
             self._settle_timer.stop()
-            # 首次展开：先把展开内容的首次上屏工作（容器布局 / QSS 抛光 /
-            # 条目行首绘）在**窗口几何跳变之前**离屏做完，见 _warm_panel_render。
+            # 首次展开：先把展开内容的首次上屏工作离屏做完，见 _warm_panel_render。
             self._warm_panel_render(target_size)
-            # 展开前清掉按压 / 反馈缩放：几何跳变的首帧必须是未缩放的圆形，
-            # 否则围绕锚定角的缩放会让卡片在跳变瞬间产生可见位移感。
             self._stop_animation("_pulse_anim")
-            self.pulseScale = PULSE_SCALE_MAX
+            self._pulse = 1.0
+            self._morph = 0.0
             content = getattr(self, "_content", None)
             if content is not None:
                 content.setVisible(False)
-            # 尺寸与位置一次落定，并挂起更新直到首帧准备完毕：避免
-            # setGeometry 与随后的 setFixedSize 各触发一次中间重绘，在
-            # 分层窗口上表现为「旧位图被新几何拉伸」的位置闪烁。
-            self.setUpdatesEnabled(False)
+                content.clearMask()
+            # 纯 Qt 安全的防左上角闪现切换：
+            # 1) 在几何跳变前先同步画一帧全透明前景位图，清掉旧的 64×64 圆球缓存；
+            # 2) 单次原子 setGeometry 移至展开几何并锁回固定尺寸（此时 DWM 手里
+            #    的前景旧位图全透明，展开左上角绝不会闪现圆球）；
+            # 3) 立即恢复前景绘制并同步 repaint 画出锚定角上的 morph=0 圆球，再
+            #    对齐底层亚克力并启动展开动画。
+            if self.isVisible():
+                self._blank_paint = True
+                self.repaint()
+            self._suppress_region_sync = True
             self._internal_moving = True
-            # 一次 setGeometry 同时落定尺寸与位置（避免 resize / move 两次
-            # 原生调用各产生一次中间合成帧）。
-            self.setGeometry(target)
-            self._internal_moving = False
-            self._apply_state_geometry(target_size)
-            self.setUpdatesEnabled(True)
-            # 几何跳变后必须**同步**画出 morph=0 的首帧再启动形变：分层窗口
-            # （WA_TranslucentBackground）在合成器取到新位图之前，会继续用
-            # **旧位图**顶在新窗口原点显示——旧位图是 64×64 的折叠圆形，于是
-            # 圆形先落在面板左上角、随后才跳到锚定角，用户感知为「展开动画的
-            # 起始角不对 / 先在别处闪一下」。同步 repaint 后该窗口期不再可见。
-            self.repaint()
+            try:
+                self.setMinimumSize(0, 0)
+                self.setMaximumSize(16777215, 16777215)
+                self.setGeometry(target)
+                self.setMinimumSize(target_size)
+                self.setMaximumSize(target_size)
+                if content is not None:
+                    content.setGeometry(self.rect())
+            finally:
+                self._internal_moving = False
+                self._suppress_region_sync = False
+                self._blank_paint = False
+            if self.isVisible():
+                self.repaint()
+            self._sync_window_region(force=True)
             self._animate_morph(1.0)
-            self.update()
             return
 
         self._expanded = False
@@ -946,27 +1037,43 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
     def _finish_collapse(self) -> None:
         """收拢落定：缩回折叠尺寸、按收拢时重算的锚定边、复位形变 / 蒙版并重绘。
 
-        沿用 :meth:`set_expanded` 收拢分支刚刚重算的锚定边（与收拢形变的
-        方向同源），圆形落在形变终点，不产生位置跳变。
+        单次原子 ``setGeometry`` + ``_suppress_region_sync`` 消除双次原生
+        ``SetWindowPos`` 引发的闪现漂移；不叠加任何弹性着陆脉冲。
         """
         self._collapse_pending = False
         target_size = self._target_size()
         target = self._anchored_rect(target_size)
         self._visual_expanded = False
-        # 收拢动画已把圆形画到窗口的锚定角：此处纯几何收边，位置跳变不可见。
-        # 尺寸与位置一次 `setGeometry` 同时生效，避免中间帧错位；位移是
-        # 程序化的，抑制静默定时器，避免折叠后又被吸附规则挪动。
         self._stop_move_animation()
         self._settle_timer.stop()
-        self._internal_moving = True
-        self.setGeometry(target)
-        self._internal_moving = False
-        self._apply_state_geometry()
         self._stop_animation("_pulse_anim")
         self._pulse = 1.0
         self._morph = 0.0
+        content = getattr(self, "_content", None)
+        if content is not None:
+            content.clearMask()
+            content.setVisible(False)
+        if self.isVisible():
+            self._blank_paint = True
+            self.repaint()
+        self._suppress_region_sync = True
+        self._internal_moving = True
+        try:
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(16777215, 16777215)
+            self.setGeometry(target)
+            self.setMinimumSize(target_size)
+            self.setMaximumSize(target_size)
+            if content is not None:
+                content.setGeometry(self.rect())
+        finally:
+            self._internal_moving = False
+            self._suppress_region_sync = False
+            self._blank_paint = False
         self._sync_content_mask()
-        self.update()
+        if self.isVisible():
+            self.repaint()
+        self._sync_window_region(force=True)
         # 出场请求在收拢阶段到达：面板已缩回圆形，接上缩放 + 淡出。
         if self._exit_requested and self._exit_anim is None:
             self._play_exit_fade()
@@ -1128,7 +1235,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         return QRect(x, y, width, height)
 
     def resizeEvent(self, event: QResizeEvent) -> None:
-        """窗口尺寸变化时同步展开内容容器几何与裁剪蒙版。
+        """窗口尺寸变化时同步展开内容容器几何、裁剪蒙版与原生圆角区域。
 
         Args:
             event: 尺寸变化事件（交回基类处理）。
@@ -1138,6 +1245,168 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         if content is not None:
             content.setGeometry(self.rect())
         self._sync_content_mask()
+        self._sync_window_region()
+
+    def changeEvent(self, event: QEvent) -> None:
+        """DPI 变更时按新缩放比重建底层亚克力矢量裁剪区域。"""
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange:
+            self._sync_window_region(force=True)
+
+    def hideEvent(self, event) -> None:
+        """隐藏浮窗时同步隐藏底层亚克力伴生窗口。"""
+        if self._acrylic_backdrop is not None:
+            self._acrylic_backdrop.hide()
+        super().hideEvent(event)
+
+    # ── 原生矢量圆角亚克力背景同步 ───────────────────────────────
+
+    @property
+    def is_acrylic_active(self) -> bool:
+        """当前窗口是否已激活 Windows 原生矢量圆角亚克力模糊。"""
+        return self._acrylic_active
+
+    def _apply_native_acrylic(self, *, force: bool = False) -> bool:
+        """开启 / 刷新 Windows 10 (1809+) & Windows 11 原生矢量圆角亚克力。
+
+        通过 :class:`RoundedAcrylicBackdrop` 在前景浮窗正下方提供 GPU 矢量
+        抗锯齿裁剪的实时高斯模糊背景；非 Windows、offscreen/minimal 测试平台
+        或系统关闭「透明效果」时自动优雅降级为纯 Qt 自绘毛玻璃。
+        """
+        hwnd = self._native_hwnd(self)
+        app = QApplication.instance()
+        platform_name = app.platformName().lower() if app is not None else ""
+        if (
+            sys.platform != "win32"
+            or hwnd is None
+            or platform_name in ("offscreen", "minimal")
+            or not is_system_transparency_enabled()
+        ):
+            if self._acrylic_backdrop is not None:
+                self._acrylic_backdrop.destroy()
+                self._acrylic_backdrop = None
+            self._acrylic_active = False
+            return False
+
+        if self._acrylic_backdrop is None:
+            self._acrylic_backdrop = RoundedAcrylicBackdrop()
+
+        if not self._acrylic_backdrop.is_active:
+            ok = self._acrylic_backdrop.attach(hwnd)
+        else:
+            ok = True
+
+        self._acrylic_active = bool(ok)
+        if self._acrylic_active:
+            self._sync_window_region(force=True)
+        else:
+            self._acrylic_backdrop.destroy()
+            self._acrylic_backdrop = None
+        return self._acrylic_active
+
+    def _visual_card_rect_and_radius(self) -> tuple[QRectF, float]:
+        """返回叠加缩放变换后的视觉卡片矩形与圆角半径（窗口逻辑坐标）。"""
+        card = self._card_rect()
+        radius = self._card_radius(card)
+        scale = self._effective_pulse(card)
+        if abs(scale - 1.0) > 1e-3:
+            ax = card.right() if self._anchor_right else card.left()
+            ay = card.bottom() if self._anchor_bottom else card.top()
+            left = ax + (card.left() - ax) * scale
+            top = ay + (card.top() - ay) * scale
+            w = max(1.0, card.width() * scale)
+            h = max(1.0, card.height() * scale)
+            card = QRectF(left, top, w, h)
+            radius = max(0.0, min(radius * scale, min(w, h) / 2.0))
+        return card, radius
+
+    def _sync_window_region(self, *, force: bool = False) -> None:
+        """同步底层矢量圆角亚克力伴生窗口的位置、尺寸、Z 序、圆角裁剪与透明度。"""
+        if self._suppress_region_sync or not self._acrylic_active or self._acrylic_backdrop is None:
+            return
+        hwnd = self._native_hwnd(self)
+        if hwnd is None:
+            return
+        sx, sy, sw, sh = window_rect(hwnd)
+        if sw <= 0 or sh <= 0:
+            return
+        dpr = float(self.devicePixelRatioF())
+        if dpr <= 0.0:
+            dpr = 1.0
+        card, radius = self._visual_card_rect_and_radius()
+        # 微内缩 0.5 逻辑像素，确保底层模糊完全被前景抗锯齿描边包裹，绝不渗出边缘。
+        inset = 0.5
+        cx = max(0.0, (card.left() + inset) * dpr)
+        cy = max(0.0, (card.top() + inset) * dpr)
+        cw = max(1.0, (card.width() - inset * 2.0) * dpr)
+        ch = max(1.0, (card.height() - inset * 2.0) * dpr)
+        cr = max(0.0, (radius - inset) * dpr)
+        if force:
+            self._acrylic_backdrop._last_pos_key = None
+            self._acrylic_backdrop._last_geom_key = None
+        self._acrylic_backdrop.sync(
+            hwnd,
+            sx,
+            sy,
+            sw,
+            sh,
+            cx,
+            cy,
+            cw,
+            ch,
+            cr,
+            opacity=self._fade,
+            visible=self.isVisible(),
+        )
+
+    def nativeEvent(self, event_type, message):
+        """拦截 Win32 移动/位置变更与拖动起止消息。
+
+        * ``WM_ENTERSIZEMOVE`` / ``WM_EXITSIZEMOVE``：精确追踪用户是否正在长按
+          拖动窗口；未松手前绝不触发自动夹回 / 吸附归位，松手瞬间才归位。
+        * ``WM_WINDOWPOSCHANGING`` / ``WM_MOVING`` / ``WM_WINDOWPOSCHANGED``：
+          在同线程内零延迟同步底层亚克力伴生窗口位置、尺寸与 Z 序。
+
+        全部逻辑带异常守卫并透传给 ``super().nativeEvent``，确保
+        ``ElevatedDropFallbackMixin`` 的 ``WM_DROPFILES`` 行为不受影响。
+        """
+        if sys.platform == "win32" and message is not None:
+            try:
+                addr = int(message)
+                if addr:
+                    msg = wintypes.MSG.from_address(addr)
+                    m = msg.message
+                    if m == _WM_ENTERSIZEMOVE:
+                        self._in_system_move = True
+                        self._settle_timer.stop()
+                        self._stop_move_animation()
+                    elif m == _WM_EXITSIZEMOVE:
+                        self._in_system_move = False
+                        QTimer.singleShot(
+                            0,
+                            self,
+                            lambda: self._settle_and_snap(from_exit_move=True),
+                        )
+                    elif self._acrylic_active and self._acrylic_backdrop is not None:
+                        backdrop = self._acrylic_backdrop
+                        if m == _WM_WINDOWPOSCHANGING and msg.lParam:
+                            wp = _WINDOWPOS.from_address(msg.lParam)
+                            if not (wp.flags & _SWP_NOMOVE) and (wp.flags & _SWP_NOSIZE):
+                                backdrop.sync_pos(int(msg.hWnd or 0), wp.x, wp.y)
+                        elif m == _WM_MOVING and msg.lParam:
+                            rect = wintypes.RECT.from_address(msg.lParam)
+                            backdrop.sync_pos(int(msg.hWnd or 0), rect.left, rect.top)
+                        elif m == _WM_WINDOWPOSCHANGED and msg.lParam:
+                            if not self._suppress_region_sync:
+                                wp = _WINDOWPOS.from_address(msg.lParam)
+                                hwnd = int(msg.hWnd or 0)
+                                if not (wp.flags & _SWP_NOSIZE) or not (wp.flags & _SWP_NOZORDER):
+                                    self._sync_window_region(force=True)
+                                elif not (wp.flags & _SWP_NOMOVE):
+                                    backdrop.sync_pos(hwnd, wp.x, wp.y)
+            except (OSError, ValueError, TypeError):
+                pass
+        return super().nativeEvent(event_type, message)
 
     def showEvent(self, event: QShowEvent) -> None:
         """显示时淡入并输出一次性诊断日志（HWND / 拖放注册状态）。
@@ -1151,6 +1420,8 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             event: 显示事件（交回基类处理）。
         """
         super().showEvent(event)
+        self._apply_native_acrylic(force=not self._acrylic_active)
+        QTimer.singleShot(0, self, lambda: self._sync_window_region(force=True))
         if not self._shown_once:
             self._shown_once = True
             self._play_entrance()
@@ -1213,6 +1484,10 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self._collapse_pending = False
         self._under_fullscreen = False
         self._fullscreen_host_ref = None
+        if self._acrylic_backdrop is not None:
+            self._acrylic_backdrop.destroy()
+            self._acrylic_backdrop = None
+        self._acrylic_active = False
         super().closeEvent(event)
 
     # ── 分离全屏层级协同（叠在全屏宿主下方 / 退出后恢复置顶）────
@@ -1291,6 +1566,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
                     self._win32_set_window_zorder(self_hwnd, host_hwnd)
             else:
                 self._win32_set_window_zorder(self_hwnd, HWND_TOPMOST)
+            self._sync_window_region(force=True)
             return
 
         # 非 Windows 或无原生句柄环境（如 offscreen 测试）做 Qt 层兜底
@@ -1342,6 +1618,11 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         if not _isValid(self):
             return
         self._apply_label_styles()
+        self._apply_native_acrylic(force=True)
+        if getattr(self, "_count_badge", None) is not None:
+            self._count_badge.update()
+        if getattr(self, "_title_divider", None) is not None:
+            self._title_divider.update()
         self.update()
         # 主题 / 配色变化会重新注册子控件 QSS：下一次展开前重新预热一次。
         self._panel_warmed = False
@@ -1452,8 +1733,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         折叠态：铺满窗口留白内的整个区域，圆角半径取高度一半 → 进度为 0
         时是完美圆形，拖入拉伸后是连续过渡出的胶囊。展开态：从**锚定角**
         （:attr:`_anchor_right` / :attr:`_anchor_bottom` 所指的角）的圆形按
-        ``_morph`` 向外扩散到完整面板——固定边不动，形变方向与窗口几何的
-        生长方向严格一致。
+        ``_morph`` 严格单调向外扩散到完整面板（无弹性过冲）。
 
         Returns:
             QRectF: 卡片矩形（窗口本地坐标）。
@@ -1464,25 +1744,28 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             return QRectF(
                 float(_CARD_MARGIN), float(_CARD_MARGIN), width, height
             )
-        progress = self._morph
+        p = max(0.0, min(1.0, self._morph))
         diameter = max(1.0, float(COLLAPSED_SIZE.height() - 2 * _CARD_MARGIN))
-        card_w = diameter + (width - diameter) * progress
-        card_h = diameter + (height - diameter) * progress
-        left = float(_CARD_MARGIN) + (
-            width - card_w if self._anchor_right else 0.0
-        )
-        top = float(_CARD_MARGIN) + (
-            height - card_h if self._anchor_bottom else 0.0
-        )
+        card_w = diameter + (width - diameter) * p
+        card_h = diameter + (height - diameter) * p
+        if self._anchor_right:
+            right = float(self.width() - _CARD_MARGIN)
+            left = right - card_w
+        else:
+            left = float(_CARD_MARGIN)
+        if self._anchor_bottom:
+            bottom = float(self.height() - _CARD_MARGIN)
+            top = bottom - card_h
+        else:
+            top = float(_CARD_MARGIN)
         return QRectF(left, top, card_w, card_h)
 
     def _card_radius(self, card: QRectF) -> float:
-        """返回卡片圆角半径（折叠态恒为高度一半，展开态插值到面板圆角）。
+        """返回卡片圆角半径（折叠态恒为高度一半，展开/收拢走独立非线性圆角曲线）。
 
-        展开 / 收拢时起点必须取**折叠圆形自身的半径**（常量），不能用不断
-        变大的 ``card.height() / 2``：后者会让圆角在形变前期几乎不收敛、
-        末期再突然收到面板圆角，与卡片 / 内容按同一 ``_morph`` 缓出展开的
-        速度明显不一致。改为常量起点后，圆角与卡片面积同步缓出变化。
+        展开时使用 ``t^0.65`` 提前收紧圆角，让圆形迅速舒展为 WinUI 3 的 12px
+        圆角玻璃面板；收拢时使用 ``t^1.45`` 先收束面积再平滑收圆，形成水滴般
+        的自然回落感。
 
         Args:
             card: 当前卡片矩形。
@@ -1492,10 +1775,14 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         """
         if not self._visual_expanded:
             return card.height() / 2.0
-        progress = self._morph
+        clamped = max(0.0, min(1.0, self._morph))
+        if self._expanded:
+            r_progress = clamped ** 0.65
+        else:
+            r_progress = clamped ** 1.45
         collapsed_radius = (COLLAPSED_SIZE.height() - 2.0 * _CARD_MARGIN) / 2.0
-        radius = collapsed_radius * (1.0 - progress) + _PANEL_RADIUS * progress
-        return max(_PANEL_RADIUS * 0.6, min(radius, card.height() / 2.0))
+        radius = collapsed_radius * (1.0 - r_progress) + _PANEL_RADIUS * r_progress
+        return max(float(_PANEL_RADIUS), min(radius, min(card.width(), card.height()) / 2.0))
 
     def _effective_pulse(self, card: QRectF) -> float:
         """把绘制缩放钳制在预设缩放界内（恒不超过 1.0，不会越出窗口）。
@@ -1519,6 +1806,13 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         Args:
             event: 绘制事件（未直接使用）。
         """
+        if self._blank_paint:
+            # 几何跳变前清空旧位图缓存，避免 DWM 把旧 64×64 圆球顶在新窗口左上角。
+            painter = QPainter(self)
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), Qt.transparent)
+            painter.end()
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.TextAntialiasing, True)
@@ -1551,16 +1845,38 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
 
         if self._visual_expanded:
             self._paint_panel_furniture(painter, card)
+            # 展开 / 收拢过渡前段：把圆形按钮图标钉在**锚定角固定圆区域**内
+            # 平滑淡出/淡入，避免点击瞬间图标突然消失、回缩时突然闪烁跳出。
+            circle_fade = max(0.0, 1.0 - self._morph / 0.35)
+            if circle_fade > 0.01:
+                self._set_paint_opacity(painter, circle_fade)
+                self._paint_circle_content(painter, self._anchored_circle_rect())
+                self._set_paint_opacity(painter, 1.0)
         else:
             self._paint_circle_content(painter, card)
 
         self._paint_border(painter, card, radius, glow)
         painter.end()
 
+    def _anchored_circle_rect(self) -> QRectF:
+        """返回锚定角对应的折叠态圆形逻辑矩形（展开/收拢动画中图标恒定锚点）。"""
+        diameter = max(1.0, float(COLLAPSED_SIZE.height() - 2 * _CARD_MARGIN))
+        left = (
+            float(self.width() - _CARD_MARGIN) - diameter
+            if self._anchor_right
+            else float(_CARD_MARGIN)
+        )
+        top = (
+            float(self.height() - _CARD_MARGIN) - diameter
+            if self._anchor_bottom
+            else float(_CARD_MARGIN)
+        )
+        return QRectF(left, top, diameter, diameter)
+
     def _paint_glow(
         self, painter: QPainter, card: QRectF, radius: float, glow: float
     ) -> None:
-        """绘制卡片外圈的主题色光晕（悬停微光 / 拖入高亮）。
+        """绘制卡片外圈的主题色柔和微光（悬停微光 / 拖入高亮）。
 
         Args:
             painter: 绘制器。
@@ -1571,9 +1887,9 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         if glow <= 0.01:
             return
         painter.setBrush(Qt.NoBrush)
-        for step, alpha in ((1.5, 30.0), (3.0, 18.0), (4.5, 9.0)):
+        for step, alpha in ((1.5, 22.0), (3.0, 12.0), (4.5, 6.0)):
             painter.setPen(
-                QPen(tm.alpha_of(tm.accent, alpha * glow), 1.0 + step * 0.7)
+                QPen(tm.alpha_of(tm.accent, alpha * glow), 1.0 + step * 0.6)
             )
             painter.drawRoundedRect(
                 card.adjusted(-step, -step, step, step),
@@ -1584,7 +1900,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
     def _paint_surface(
         self, painter: QPainter, card: QRectF, radius: float
     ) -> None:
-        """绘制卡片底：下沉阴影 + 主题渐变填充 + 拖入强调色叠加。
+        """绘制卡片底：柔和外投影 + WinUI 3 亚克力 Tint 渐变（有底层实时模糊时更通透）。
 
         Args:
             painter: 绘制器。
@@ -1594,24 +1910,43 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         dark = tm.is_dark_theme()
         painter.setPen(Qt.NoPen)
 
-        # 1) 底部柔和投影（留白内，模拟轻量抬升）
+        # 1) 卡片底部柔和投影（前景窗口不再被 SetWindowRgn 裁切，投影自然柔和）
         painter.setBrush(
-            tm.alpha_of(tm.black if dark else tm.text, 30 if dark else 16)
+            tm.alpha_of(tm.black if dark else tm.text, 28 if dark else 14)
         )
-        painter.drawRoundedRect(card.translated(0, 1.5), radius, radius)
+        painter.drawRoundedRect(card.translated(0, 2.0), radius, radius)
 
-        # 2) 垂直渐变底：上亮下稍实，接近亚克力板材的透光层次
-        gradient = QLinearGradient(card.topLeft(), card.bottomLeft())
-        if dark:
-            gradient.setColorAt(0.0, tm.alpha_of(tm.surface, 90))
-            gradient.setColorAt(1.0, tm.alpha_of(tm.surface, 78))
+        if self._acrylic_active:
+            # 底层 RoundedAcrylicBackdrop 已按精确矢量圆角提供实时 DWM 高斯模糊；
+            # 前景叠加 WinUI 3 Acrylic Luminosity/Tint 渐变，通透且高对比。
+            gradient = QLinearGradient(card.topLeft(), card.bottomLeft())
+            if dark:
+                gradient.setColorAt(0.0, tm.alpha_of(tm.surface, 60))
+                gradient.setColorAt(1.0, tm.alpha_of(tm.surface, 70))
+            else:
+                gradient.setColorAt(0.0, tm.alpha_of(tm.white, 74))
+                gradient.setColorAt(1.0, tm.alpha_of(tm.white, 64))
+            painter.setBrush(QBrush(gradient))
+            painter.drawRoundedRect(card, radius, radius)
         else:
-            gradient.setColorAt(0.0, tm.alpha_of(tm.white, 95))
-            gradient.setColorAt(1.0, tm.alpha_of(tm.white, 86))
-        painter.setBrush(QBrush(gradient))
-        painter.drawRoundedRect(card, radius, radius)
+            # 降级路径（非 Windows / offscreen / 系统关闭透明效果）：高不透明渐变毛玻璃底
+            gradient = QLinearGradient(card.topLeft(), card.bottomLeft())
+            if dark:
+                gradient.setColorAt(0.0, tm.alpha_of(tm.surface, 92))
+                gradient.setColorAt(1.0, tm.alpha_of(tm.surface, 82))
+            else:
+                gradient.setColorAt(0.0, tm.alpha_of(tm.white, 95))
+                gradient.setColorAt(1.0, tm.alpha_of(tm.white, 88))
+            painter.setBrush(QBrush(gradient))
+            painter.drawRoundedRect(card, radius, radius)
 
-        # 3) 拖入态强调色薄层（与光晕一起构成明确的接收反馈）
+        # 圆形入口悬停态柔和内提亮（WinUI 3 Subtle Hover Fill）
+        if not self._visual_expanded and self._hover_progress > 0.01 and not self.property("dragActive"):
+            hover_tint = tm.alpha_of(tm.accent, 10.0 * self._hover_progress)
+            painter.setBrush(hover_tint)
+            painter.drawRoundedRect(card, radius, radius)
+
+        # 拖入态强调色薄层（与强调色边框一起构成明确的接收反馈）
         if self.property("dragActive"):
             painter.setBrush(tm.alpha_of(tm.accent, 14))
             painter.drawRoundedRect(card, radius, radius)
@@ -1619,7 +1954,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
     def _paint_border(
         self, painter: QPainter, card: QRectF, radius: float, glow: float
     ) -> None:
-        """绘制卡片描边、顶部玻璃高光与拖入强调色边框。
+        """绘制 WinUI 3 Control Elevation 双层玻璃描边与交互高亮边框。
 
         Args:
             painter: 绘制器。
@@ -1627,24 +1962,40 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             radius: 卡片圆角半径。
             glow: 光晕强度（0–1，决定描边向强调色过渡的程度）。
         """
+        dark = tm.is_dark_theme()
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(tm.card_border, 1))
+
+        # 1) WinUI 3 标志性 Elevation 渐变描边：顶亮底暗，模拟环境顶光反射
+        border_grad = QLinearGradient(card.topLeft(), card.bottomLeft())
+        if dark:
+            border_grad.setColorAt(0.0, tm.alpha_of(tm.white, 20))
+            border_grad.setColorAt(0.5, tm.alpha_of(tm.white, 10))
+            border_grad.setColorAt(1.0, tm.alpha_of(tm.black, 36))
+        else:
+            border_grad.setColorAt(0.0, tm.alpha_of(tm.text, 10))
+            border_grad.setColorAt(0.6, tm.alpha_of(tm.text, 14))
+            border_grad.setColorAt(1.0, tm.alpha_of(tm.text, 22))
+        painter.setPen(QPen(QBrush(border_grad), 1.0))
         painter.drawRoundedRect(
             card.adjusted(0.5, 0.5, -0.5, -0.5),
             max(0.0, radius - 0.5),
             max(0.0, radius - 0.5),
         )
 
-        # 顶部玻璃高光：只在内侧直边段绘制，避免压进圆角
-        if card.width() > 2.0 * radius and card.height() > 4.0:
-            painter.setPen(
-                QPen(tm.alpha_of(tm.white, 26 if tm.is_dark_theme() else 78), 1)
-            )
-            painter.drawLine(
-                QPointF(card.left() + radius, card.top() + 1.0),
-                QPointF(card.right() - radius, card.top() + 1.0),
-            )
+        # 2) 内侧微光高光环：让亚克力圆角边缘与 WinUI 3 Flyout 质感一致
+        inner_top = tm.alpha_of(tm.white, 14 if dark else 68)
+        inner_bottom = tm.alpha_of(tm.white, 0)
+        inner_grad = QLinearGradient(card.topLeft(), card.bottomLeft())
+        inner_grad.setColorAt(0.0, inner_top)
+        inner_grad.setColorAt(0.35, inner_bottom)
+        painter.setPen(QPen(QBrush(inner_grad), 1.0))
+        painter.drawRoundedRect(
+            card.adjusted(1.5, 1.5, -1.5, -1.5),
+            max(0.0, radius - 1.5),
+            max(0.0, radius - 1.5),
+        )
 
+        # 3) 交互态强调色描边（拖入 / 悬停）
         if self.property("dragActive"):
             painter.setPen(QPen(tm.accent, 1.6))
             painter.drawRoundedRect(
@@ -1654,7 +2005,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             )
         elif glow > 0.02:
             painter.setPen(
-                QPen(tm.alpha_of(tm.accent, 65 * min(1.0, glow * 1.7)), 1.2)
+                QPen(tm.alpha_of(tm.accent, 60 * min(1.0, glow * 1.65)), 1.25)
             )
             painter.drawRoundedRect(
                 card.adjusted(0.7, 0.7, -0.7, -0.7),
@@ -1663,7 +2014,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             )
 
     def _paint_panel_furniture(self, painter: QPainter, card: QRectF) -> None:
-        """绘制展开面板的装饰：标题区强调色圆点 + 分隔线（随形变淡入）。
+        """绘制展开面板标题区强调色圆点（随形变淡入；分隔线已改用 StyledDivider）。
 
         装饰统一裁剪到卡片圆角路径内，形变过程中不会溢到卡片之外。
 
@@ -1671,7 +2022,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             painter: 绘制器。
             card: 卡片矩形。
         """
-        fade = min(1.0, max(0.0, (self._morph - 0.45) / 0.4))
+        fade = min(1.0, max(0.0, (self._morph - 0.35) / 0.4))
         if fade <= 0.01:
             return
         radius = self._card_radius(card)
@@ -1684,25 +2035,17 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
 
         # 标题行左侧的强调色圆点（与标题文字基线居中对齐）
         dot = 6.0
-        center_y = card.top() + _CARD_MARGIN + _TITLE_ROW_HEIGHT / 2.0
+        center_y = card.top() + 5.0 + _TITLE_ROW_HEIGHT / 2.0
         painter.setPen(Qt.NoPen)
         painter.setBrush(tm.accent)
         painter.drawEllipse(
             QRectF(
-                card.left() + _CARD_MARGIN + 8.0,
+                card.left() + 12.0,
                 center_y - dot / 2.0,
                 dot,
                 dot,
             )
         )
-
-        # 标题区下沿分隔线
-        if card.height() > TITLE_BAR_HEIGHT + 6:
-            painter.setPen(QPen(tm.divider, 1))
-            y = card.top() + TITLE_BAR_HEIGHT - _CARD_MARGIN
-            painter.drawLine(
-                QPointF(card.left() + 14, y), QPointF(card.right() - 14, y)
-            )
 
         self._set_paint_opacity(painter, 1.0)
         painter.restore()
@@ -1747,30 +2090,34 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             self._paint_drag_hint(painter, card, progress)
 
     def _paint_count_badge(self, painter: QPainter, card: QRectF) -> None:
-        """绘制折叠态条目数徽标（主题色实底 + 自动可读前景）。
+        """绘制折叠态条目数胶囊徽标（与 StyledBadge 同色阶 + 隔离描边）。
 
         Args:
             painter: 绘制器。
             card: 卡片矩形。
         """
-        diameter = 17.0
-        center = QPointF(
-            card.right() - 14.0 if self._anchor_right else card.left() + 14.0,
-            card.top() + 14.0,
-        )
-        badge = QRectF(
-            center.x() - diameter / 2.0,
-            center.y() - diameter / 2.0,
-            diameter,
-            diameter,
-        )
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(tm.accent)
-        painter.drawEllipse(badge)
-
         text = "99+" if self._count > 99 else str(self._count)
+        font = _ui_font(9, QFont.Weight.DemiBold)
+        fm = QFontMetrics(font)
+        height = 17.0
+        width = max(height, float(fm.horizontalAdvance(text) + 9))
+        radius = height / 2.0
+        if self._anchor_right:
+            right = card.right() - 3.0
+            left = right - width
+        else:
+            left = card.left() + 3.0
+        top = card.top() + 3.0
+        badge = QRectF(left, top, width, height)
+
+        # 细隔离环让徽标在亚克力表面上层次分明
+        ring_color = tm.alpha_of(tm.surface if tm.is_dark_theme() else tm.white, 85)
+        painter.setPen(QPen(ring_color, 1.5))
+        painter.setBrush(tm.accent)
+        painter.drawRoundedRect(badge, radius, radius)
+
         painter.setPen(tm.readable_on(tm.accent))
-        painter.setFont(_ui_font(9, QFont.Weight.DemiBold))
+        painter.setFont(font)
         painter.drawText(badge, Qt.AlignCenter, text)
 
     def _paint_drag_hint(
@@ -1833,18 +2180,31 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
     def _sync_content_mask(self) -> None:
         """把展开内容裁剪到当前卡片区域（形变期间的「逐步揭示」）。
 
-        完整展开（``_morph`` ≈ 1）或未展开时清空蒙版：蒙版只为动画服务，
-        常驻会让子控件在圆角边缘出现锯齿裁切。
+        形变前段（展开 ``_morph < 0.22`` / 收拢 ``_morph < 0.32``）隐藏内容，
+        避免文字在小圆球内被硬切；完整展开（``_morph >= 0.995``）清空蒙版，
+        避免常驻蒙版在圆角边缘产生锯齿裁切。
         """
         content = getattr(self, "_content", None)
         if content is None:
             return
-        if not self._visual_expanded or self._morph >= 0.999:
+        if not self._visual_expanded:
+            content.clearMask()
+            content.setVisible(False)
+            return
+        reveal_threshold = 0.22 if self._expanded else 0.32
+        if self._morph < reveal_threshold:
+            content.setVisible(False)
+            content.clearMask()
+            return
+        if not content.isVisible():
+            content.setVisible(True)
+        if self._morph >= 0.995 and self._expanded:
             content.clearMask()
             return
         card = self._card_rect()
+        r = self._card_radius(card)
         path = QPainterPath()
-        path.addRoundedRect(card, self._card_radius(card), self._card_radius(card))
+        path.addRoundedRect(card, r, r)
         content.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
     # ── 动效编排 ────────────────────────────────────────────────
@@ -1869,24 +2229,30 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self,
         prop: bytes,
         parent: Optional[QObject] = None,
+        *,
+        duration_ms: Optional[int] = None,
+        easing: Optional[Any] = None,
     ) -> QPropertyAnimation:
-        """创建已套用统一样式动画规格的 ``QPropertyAnimation``。
+        """创建已套用动画规格的 ``QPropertyAnimation``。
 
-        这是全部样式切换动画的**唯一**配置入口：时长与缓动曲线都在此统一
-        写入（播放速率保持 Qt 默认 1.0），调用方只负责起止值与关键帧，
-        避免各属性各配一套。
+        默认使用 :data:`STYLE_ANIM_DURATION_MS` / :data:`STYLE_ANIM_EASING`，
+        支持按交互场景覆写时长与物理惯性缓动曲线（展开阻尼、收拢收束、磁吸
+        吸附、按压微交互等）。
 
         Args:
             prop: 目标 Qt Property 名（如 ``b"morphProgress"``）。
             parent: 父对象；None 时归本窗口。
+            duration_ms: 可选自定义时长（ms）。
+            easing: 可选自定义缓动曲线（``QEasingCurve`` 或 ``QEasingCurve.Type``）。
 
         Returns:
-            QPropertyAnimation: 已统一配置、尚未启动的动画。
+            QPropertyAnimation: 已配置、尚未启动的动画。
         """
         anim = QPropertyAnimation(self, prop, self if parent is None else parent)
-        anim.setDuration(STYLE_ANIM_DURATION_MS)
-        anim.setEasingCurve(STYLE_ANIM_EASING)
-        # 播放速率保持 Qt 默认 1.0：所有动画同速，避免出现快慢差异。
+        anim.setDuration(
+            STYLE_ANIM_DURATION_MS if duration_ms is None else int(duration_ms)
+        )
+        anim.setEasingCurve(STYLE_ANIM_EASING if easing is None else easing)
         return anim
 
     def _animate_morph(
@@ -1894,12 +2260,12 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         target: float,
         finished: Optional[Callable[[], None]] = None,
     ) -> None:
-        """播放圆形 ↔ 面板形变动画（展开 / 收拢共用同一规格）。
+        """播放圆形 ↔ 面板形变动画（展开柔和阻尼过冲，收拢利落收束）。
 
-        窗口不可见时不播放（无人观看，也让测试的同步语义保持确定），直接
-        落定数值并调用 ``finished``。缓动收敛到终值后直接结束，**不**串联
-        任何缩放脉冲：历史上曾在形变结束后叠加越过终态尺寸的「落定回弹」，
-        用户实测表现为面板展开到末期又轻微鼓一下（弹性溢出）。
+        * **展开（target > 0.5）**：300ms + ``OutBack(overshoot=0.55)``，起手迅速、
+          末段以 ~1.8% 轻柔物理惯性阻尼落定；圆角同步沿 ``t^0.65`` 提前收紧。
+        * **收拢（target <= 0.5）**：220ms + ``InOutCubic``，前段利落收回面板、
+          后段沿 ``t^1.45`` 平滑收圆，并在落地瞬间触发轻压回弹。
 
         Args:
             target: 目标进度（0 = 圆形，1 = 面板）。
@@ -1912,7 +2278,13 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
                 finished()
             return
 
-        anim = self._new_style_animation(b"morphProgress")
+        expanding = target > 0.5
+        duration = EXPAND_ANIM_DURATION_MS if expanding else COLLAPSE_ANIM_DURATION_MS
+        anim = self._new_style_animation(
+            b"morphProgress",
+            duration_ms=duration,
+            easing=QEasingCurve.OutCubic if expanding else QEasingCurve.InOutCubic,
+        )
         anim.setStartValue(self._morph)
         anim.setEndValue(target)
         if finished is not None:
@@ -1922,7 +2294,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         anim.start()
 
     def _animate_drag_stretch(self, active: bool) -> None:
-        """播放 / 收回拖入胶囊的横向拉伸。
+        """播放 / 收回拖入胶囊的横向拉伸（拉伸带轻柔阻尼，收回干脆利落）。
 
         已展开或窗口不可见时不拉伸（展开面板本身就是完整接收区），直接落定
         进度。拉伸期间 ``_geometry_anim_active`` 为 True，``moveEvent`` 不再
@@ -1952,7 +2324,11 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
 
         self._settle_timer.stop()
         self._geometry_anim_active = True
-        anim = self._new_style_animation(b"dragProgress")
+        anim = self._new_style_animation(
+            b"dragProgress",
+            duration_ms=DRAG_STRETCH_DURATION_MS if active else 160,
+            easing=QEasingCurve.OutCubic,
+        )
         anim.setStartValue(self._drag_progress)
         anim.setEndValue(target)
         anim.finished.connect(self._on_geometry_anim_finished)
@@ -1974,28 +2350,43 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         if not self.isVisible():
             self.hoverProgress = target
             return
-        anim = self._new_style_animation(b"hoverProgress")
+        anim = self._new_style_animation(
+            b"hoverProgress",
+            duration_ms=160 if target > 0.5 else 180,
+            easing=QEasingCurve.OutCubic,
+        )
         anim.setStartValue(self._hover_progress)
         anim.setEndValue(target)
         anim.finished.connect(lambda: setattr(self, "_hover_anim", None))
         self._hover_anim = anim
         anim.start()
 
-    def _animate_pulse(self, keys: Sequence[tuple]) -> None:
-        """播放卡片缩放关键帧动画（统一时长 / 缓动 / 速率）。
+    def _animate_pulse(
+        self,
+        keys: Sequence[tuple],
+        *,
+        duration_ms: Optional[int] = None,
+        easing: Optional[Any] = None,
+    ) -> None:
+        """播放卡片缩放关键帧动画。
 
         ``keys`` 的缩放值会经 ``pulseScale`` setter 钳制在
-        ``PULSE_SCALE_MIN..PULSE_SCALE_MAX``，且 ``STYLE_ANIM_EASING`` 在
-        ``[0, 1]`` 上单调，因此关键帧之间的插值同样不会越过预设边界。
+        ``PULSE_SCALE_MIN..PULSE_SCALE_MAX``。
 
         Args:
             keys: ``(时间占比, 缩放倍率)`` 序列，首尾应分别覆盖 0 与 1。
+            duration_ms: 可选自定义时长（ms）。
+            easing: 可选自定义缓动曲线。
         """
         self._stop_animation("_pulse_anim")
         if not self.isVisible():
             self.pulseScale = keys[-1][1]
             return
-        anim = self._new_style_animation(b"pulseScale")
+        anim = self._new_style_animation(
+            b"pulseScale",
+            duration_ms=duration_ms,
+            easing=easing,
+        )
         for position, value in keys:
             anim.setKeyValueAt(float(position), float(value))
         anim.finished.connect(lambda: setattr(self, "_pulse_anim", None))
@@ -2003,18 +2394,27 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         anim.start()
 
     def _play_press_feedback(self) -> None:
-        """播放一次「下压 → 回到终值」的接收确认（单调，无越界回弹）。
-
-        折叠态与展开态共用同一条关键帧：全程落在
-        ``PULSE_SCALE_MIN..PULSE_SCALE_MAX`` 内且先降后升，由统一动画规格
-        驱动；折叠态紧随其后的展开形变使用同一时长 / 缓动，两者同步起止。
-        """
+        """播放一次「下压 → 回到终值」的接收确认。"""
         self._animate_pulse(
             (
-                (0.0, PULSE_SCALE_MAX),
-                (0.5, PRESS_SCALE),
-                (1.0, PULSE_SCALE_MAX),
-            )
+                (0.0, 1.0),
+                (0.45, PRESS_SCALE),
+                (1.0, 1.0),
+            ),
+            duration_ms=220,
+            easing=QEasingCurve.OutCubic,
+        )
+
+    def _play_collapse_settle_pulse(self) -> None:
+        """收拢落回圆形瞬间的轻量着陆物理微压弹（1.0 → 0.965 → 1.0）。"""
+        self._animate_pulse(
+            (
+                (0.0, 1.0),
+                (0.38, 0.965),
+                (1.0, 1.0),
+            ),
+            duration_ms=170,
+            easing=QEasingCurve.OutCubic,
         )
 
     # ── 入场 / 出场（整体缩放 + 透明度）──────────────────────────
@@ -2504,7 +2904,8 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         if not emitted:
             return
         if self.is_expanded():
-            self._play_press_feedback()
+            # 展开态拖入文件不再给中转站自身播放缩放弹性反馈；
+            # 入池反馈改由新加入条目自身的滑入淡入动画承担。
             return
         self.set_expanded(True)
 
@@ -2555,47 +2956,154 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self._debounce_timer.start(0)
 
     def _rebuild_list(self) -> None:
-        """防抖超时回调：从 ``self._pending_items`` 全量重建条目行。
+        """防抖超时回调：按路径增量同步条目列表，并为新增/移除条目播放进出动画。
 
-        拖出手势进行中（``self._drag_active``）时直接返回，**不**重新武装
-        定时器（重启由拖出手势处理器 finally 负责）。重建为「清空 + 重加」
-        而非追加；完成后把 ``self._pending_items`` 复位为 ``None``，并同步
-        折叠态计数徽标。
+        * 复用已有路径对应的 ``StyledInfoCard``，避免无谓重建与闪烁；
+        * 新加入（拖入）条目播放滑入 + 淡入动画（``x_offset: 18→0`` / ``card_opacity: 0→1``）；
+        * 移出（拖出/删除）条目播放滑出 + 淡出动画（``x_offset: 0→-20`` / ``card_opacity: 1→0``），
+          完成后从布局摘除并销毁。
         """
-        if self._drag_active:
+        if self._drag_active or self._pending_items is None:
             return
-        items = self._pending_items or []
-        self._clear_rows()
+        items = self._pending_items
 
-        index = self._rows_layout.count() - 1  # 尾部弹簧之前
-        valid = 0
+        # 过滤有效条目
+        valid_items: list[tuple[str, dict]] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
             path = str(item.get("path") or "")
             if not path:
                 continue
-            row = _PoolItemRow(item, self._rows_container)
-            self._rows_layout.insertWidget(index, row)
-            index += 1
-            self._rows.append(row)
-            valid += 1
+            valid_items.append((path, item))
 
-        self._count_label.setText(COUNT_LABEL_FORMAT.format(count=valid))
+        new_paths = {p for p, _ in valid_items}
+        old_by_path: dict[str, _PoolItemRow] = {r.path: r for r in self._rows}
+        animate = self.isVisible() and self._expanded
+
+        # 1) 移出消失的条目（播滑出淡出动画，或不可见时立即移除）
+        removed_rows = [r for r in self._rows if r.path not in new_paths]
+        for row in removed_rows:
+            if animate:
+                self._play_row_exit_animation(row)
+            else:
+                self._rows_layout.removeWidget(row)
+                row.setParent(None)
+                row.deleteLater()
+
+        # 2) 按新顺序重排已有条目并创建新增条目
+        new_rows: list[_PoolItemRow] = []
+        insert_pos = 0
+        for path, item in valid_items:
+            existing = old_by_path.get(path)
+            if existing is not None:
+                row = existing
+                row.update_item_data(item)
+                self._rows_layout.removeWidget(row)
+                self._rows_layout.insertWidget(insert_pos, row)
+            else:
+                row = _PoolItemRow(item, self._rows_container)
+                self._rows_layout.insertWidget(insert_pos, row)
+                if animate:
+                    self._play_row_enter_animation(row)
+            new_rows.append(row)
+            insert_pos += 1
+
+        self._rows = new_rows
+        valid = len(new_rows)
+        self._count_label.setText("存储池")
+        if getattr(self, "_count_badge", None) is not None:
+            badge_text = "99+" if valid > 99 else str(valid)
+            self._count_badge.text = badge_text
+            self._count_badge.variant = "solid" if valid > 0 else "outline"
+            self._count_badge.color_variant = "primary" if valid > 0 else "default"
         self._empty_hint.setVisible(valid == 0)
         self._count = valid
         self._pending_items = None
-        # 条目行是新建 widget：下一次展开前需重新做一次离屏预热渲染。
+        # 条目列表变更后，下次展开前重新预热一次。
         self._panel_warmed = False
         self.update()
 
+    def _play_row_enter_animation(self, row: _PoolItemRow) -> None:
+        """播放新加入条目的滑入 + 淡入动画（使用 StyledInfoCard 原生属性）。"""
+        row.card_opacity = 0.0
+        row.x_offset = 18
+        group = QParallelAnimationGroup(self)
+        fade = QPropertyAnimation(row, b"card_opacity", group)
+        fade.setDuration(ITEM_ENTER_DURATION_MS)
+        fade.setEasingCurve(QEasingCurve.OutCubic)
+        fade.setStartValue(0.0)
+        fade.setEndValue(1.0)
+        slide = QPropertyAnimation(row, b"x_offset", group)
+        slide.setDuration(ITEM_ENTER_DURATION_MS)
+        slide.setEasingCurve(QEasingCurve.OutCubic)
+        slide.setStartValue(18)
+        slide.setEndValue(0)
+        group.addAnimation(fade)
+        group.addAnimation(slide)
+
+        def _cleanup() -> None:
+            if group in self._row_anims:
+                self._row_anims.remove(group)
+            group.deleteLater()
+
+        group.finished.connect(_cleanup)
+        self._row_anims.append(group)
+        group.start()
+
+    def _play_row_exit_animation(self, row: _PoolItemRow) -> None:
+        """播放移出条目的滑出 + 淡出动画，完成后摘除并销毁。"""
+        row.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._exiting_rows.append(row)
+        group = QParallelAnimationGroup(self)
+        fade = QPropertyAnimation(row, b"card_opacity", group)
+        fade.setDuration(ITEM_EXIT_DURATION_MS)
+        fade.setEasingCurve(QEasingCurve.OutCubic)
+        fade.setStartValue(float(row.card_opacity))
+        fade.setEndValue(0.0)
+        slide = QPropertyAnimation(row, b"x_offset", group)
+        slide.setDuration(ITEM_EXIT_DURATION_MS)
+        slide.setEasingCurve(QEasingCurve.OutCubic)
+        slide.setStartValue(int(row.x_offset))
+        slide.setEndValue(-20)
+        group.addAnimation(fade)
+        group.addAnimation(slide)
+
+        def _finish() -> None:
+            if group in self._row_anims:
+                self._row_anims.remove(group)
+            if row in self._exiting_rows:
+                self._exiting_rows.remove(row)
+            try:
+                self._rows_layout.removeWidget(row)
+                row.setParent(None)
+                row.deleteLater()
+            except RuntimeError:
+                pass
+            group.deleteLater()
+
+        group.finished.connect(_finish)
+        self._row_anims.append(group)
+        group.start()
+
     def _clear_rows(self) -> None:
-        """移除并延迟销毁当前全部条目行（重建前清场，绝不追加）。"""
-        for row in self._rows:
-            self._rows_layout.removeWidget(row)
-            row.setParent(None)
-            row.deleteLater()
+        """移除并延迟销毁当前全部条目行与在途退场条目。"""
+        for anim in list(self._row_anims):
+            try:
+                anim.stop()
+            except RuntimeError:
+                pass
+            anim.deleteLater()
+        self._row_anims.clear()
+        for row in list(self._rows) + list(self._exiting_rows):
+            try:
+                self._rows_layout.removeWidget(row)
+                row.setParent(None)
+                row.deleteLater()
+            except RuntimeError:
+                pass
         self._rows.clear()
+        self._exiting_rows.clear()
 
     # ── 拖出复制 ────────────────────────────────────────────────
 
@@ -2610,23 +3118,85 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         """
         return drag.exec(Qt.CopyAction | Qt.MoveAction)
 
-    def _start_item_drag(self, path: str) -> None:
-        """条目行拖出：装配 MIME、跑模态拖拽、结束后判定落点。
+    def _build_drag_pixmap(self, row: _PoolItemRow) -> Optional[QPixmap]:
+        """抓取清晰的卡片渲染快照并做轻度半透明处理，用于跟随指针移动。"""
+        try:
+            saved_opacity = float(row.card_opacity)
+            row.card_opacity = 1.0
+            raw = row.grab()
+            row.card_opacity = saved_opacity
+            if raw.isNull():
+                return None
+            dpr = raw.devicePixelRatio() or 1.0
+            out = QPixmap(raw.size())
+            out.setDevicePixelRatio(dpr)
+            out.fill(Qt.transparent)
+            p = QPainter(out)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            p.setOpacity(_DRAG_PREVIEW_OPACITY)
+            p.drawPixmap(0, 0, raw)
+            p.end()
+            return out
+        except Exception as exc:  # noqa: BLE001 - 快照失败不阻断拖拽
+            debug(f"[floating_pool] 构造拖拽预览图失败：{exc}")
+            return None
 
-        MIME 同时携带 ``QUrl.fromLocalFile(path)`` 与自定义判别格式
-        ``FLOATING_DRAG_MIME``（与主池 dropEvent 同串）。
-        ``_drag_active`` 在整个 ``_run_drag`` 期间为 True（防抖回调据此互斥），
-        在 ``finally`` 中复位；若拖拽期间收到 ``set_items`` 更新
-        （``_pending_items`` 非 None）则在结束一拍后重启防抖定时器。
+    def _animate_row_opacity(self, row: _PoolItemRow, target: float, duration_ms: int = 120) -> None:
+        """平滑过渡卡片不透明度（如拖动取消后恢复原位高亮）。"""
+        if not self.isVisible():
+            row.card_opacity = target
+            return
+        anim = QPropertyAnimation(row, b"card_opacity", self)
+        anim.setDuration(duration_ms)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        anim.setStartValue(float(row.card_opacity))
+        anim.setEndValue(float(target))
 
-        Args:
-            path: 被拖出的源文件路径。
+        def _cleanup() -> None:
+            if anim in self._row_anims:
+                self._row_anims.remove(anim)
+            anim.deleteLater()
+
+        anim.finished.connect(_cleanup)
+        self._row_anims.append(anim)
+        anim.start()
+
+    def _start_item_drag(
+        self, path: str, hotspot: Optional[QPoint] = None
+    ) -> None:
+        """条目行拖出：卡片快照跟随指针，原列表卡片压暗占位，结束后判定落点。
+
+        * 拖出期间**不移除**列表条目，而是把原位卡片压暗至
+          :data:`_DRAG_SOURCE_DIM_OPACITY`；
+        * 若取消拖放或拖回本窗，平滑恢复原位卡片至 ``1.0``；
+        * 若成功拖出到外部，发射 ``remove_file_requested``，由随后的增量
+          同步动画平滑滑出移出。
         """
         mime = QMimeData()
         mime.setUrls([QUrl.fromLocalFile(path)])
         mime.setData(FLOATING_DRAG_MIME, b"1")
         drag = QDrag(self)
         drag.setMimeData(mime)
+
+        # 查找源卡片：先抓清晰快照，再将列表原位卡片压暗占位
+        source_row: Optional[_PoolItemRow] = next(
+            (r for r in self._rows if r.path == path), None
+        )
+        if source_row is not None:
+            pixmap = self._build_drag_pixmap(source_row)
+            if pixmap is not None and not pixmap.isNull():
+                drag.setPixmap(pixmap)
+                if hotspot is not None:
+                    hx = max(0, min(hotspot.x(), source_row.width() - 1))
+                    hy = max(0, min(hotspot.y(), source_row.height() - 1))
+                    drag.setHotSpot(QPoint(hx, hy))
+                else:
+                    drag.setHotSpot(
+                        QPoint(source_row.width() // 2, source_row.height() // 2)
+                    )
+            source_row.card_opacity = _DRAG_SOURCE_DIM_OPACITY
+            source_row.repaint()
 
         self._drag_source_path = path
         self._drag_active = True
@@ -2636,7 +3206,10 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             self._drag_active = False
             if self._pending_items is not None:
                 self._debounce_timer.start(0)
-        self._on_drag_finished(action)
+
+        removed = self._on_drag_finished(action)
+        if source_row is not None and source_row in self._rows and not removed:
+            self._animate_row_opacity(source_row, 1.0)
 
     def _on_drag_finished(
         self,
@@ -2644,35 +3217,30 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         *,
         window_at: Callable[[QPoint], Optional[QWidget]] = QApplication.widgetAt,
         cursor_pos: Callable[[], QPoint] = QCursor.pos,
-    ) -> None:
+    ) -> bool:
         """拖拽结束后判定落点，外部落点发射 ``remove_file_requested``。
 
-        ``action == Qt.IgnoreAction``（目标拒绝）直接返回；否则取光标下控件，
-        ``None``（非 Qt 窗口，如资源管理器 / 桌面）→ 发射；命中本浮窗自身或
-        宿主主窗口及其 owned 对话框（经 ``parentWidget()`` 祖先链归并）
-        → 视为取消，不发射；其余无关控件 → 发射。
-
-        Args:
-            action: ``QDrag.exec`` 返回的落点动作。
-            window_at: 全局坐标 → 落点控件（默认 ``QApplication.widgetAt``，
-                可注入 stub）。
-            cursor_pos: 当前光标全局坐标（默认 ``QCursor.pos``，可注入 stub）。
+        Returns:
+            bool: 本次是否已认定为外部落点并发射移除请求。
         """
         if action == Qt.IgnoreAction:
-            return
+            return False
         path = self._drag_source_path
         target = window_at(cursor_pos())
         if target is None:
             if path is not None:
                 self.remove_file_requested.emit(path)
-            return
+                return True
+            return False
         top: Optional[QWidget] = target.window()
         while top is not None:
             if top is self or top is self._host_window:
-                return
+                return False
             top = top.parentWidget()
         if path is not None:
             self.remove_file_requested.emit(path)
+            return True
+        return False
 
     # ── 拖动定位 ────────────────────────────────────────────────
 
@@ -2694,7 +3262,9 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             else:
                 self._press_pos = event.position().toPoint()
                 self._animate_pulse(
-                    ((0.0, PULSE_SCALE_MAX), (1.0, PRESS_SCALE))
+                    ((0.0, self._pulse), (1.0, PRESS_SCALE)),
+                    duration_ms=PRESS_ANIM_DURATION_MS,
+                    easing=QEasingCurve.OutCubic,
                 )
             event.accept()
             return
@@ -2715,7 +3285,9 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             if delta > QApplication.startDragDistance():
                 self._press_pos = None
                 self._animate_pulse(
-                    ((0.0, PRESS_SCALE), (1.0, PULSE_SCALE_MAX))
+                    ((0.0, self._pulse), (1.0, 1.0)),
+                    duration_ms=120,
+                    easing=QEasingCurve.OutCubic,
                 )
                 self._start_system_move()
                 event.accept()
@@ -2795,38 +3367,38 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         )
 
     def moveEvent(self, event: QMoveEvent) -> None:
-        """窗口移动后重启静默定时器（程序化移动期间抑制）。
-
-        系统移动循环（``startSystemMove``）不投递 ``mouseReleaseEvent``，故以
-        「距上次移动静默 ``SETTLE_DELAY_MS``」作为松手启发式：超时回调
-        :meth:`_settle_and_snap` 完成夹回 / 吸附。``_internal_moving`` 为 True
-        （动画 / 初始化等程序化移动）或 ``_geometry_anim_active`` 为 True
-        （拖入胶囊拉伸的右缘锚定位移）时不重启，避免自触发循环。
-
-        Args:
-            event: 移动事件（交回基类处理）。
-        """
+        """窗口移动后同步底层亚克力位置并重启静默定时器（拖动中与程序化移动期间抑制）。"""
         super().moveEvent(event)
-        if self._internal_moving or self._geometry_anim_active:
+        self._sync_window_region()
+        if self._internal_moving or self._geometry_anim_active or self._in_system_move:
             return
         self._settle_timer.start(SETTLE_DELAY_MS)
 
-    def _settle_and_snap(self) -> None:
-        """移动静默结束后：先完整夹回屏内，再按阈值四边吸附，最后动画位移。
+    @staticmethod
+    def _is_left_mouse_button_down() -> bool:
+        """实时查询鼠标左键是否处于按下状态。
 
-        取窗口几何中心所在屏幕（``screenAt`` → ``primaryScreen`` 回退）的
-        真实工作区（:func:`screen_work_area`）；无可用屏幕时静默返回。夹回
-        保证窗口四边都落在工作区内；吸附仅在 :meth:`is_snap_enabled` 为 True
-        时对左 / 右 / 上 / 下四条边分别判定（外边缘距对应边 ≤ ``SNAP_THRESHOLD``
-        时吸到 ``INITIAL_INSET`` 留白处）。目标位置经 :meth:`_animate_move`
-        缓动移动；目标与当前位置相同时不产生动画。``_internal_moving`` 为
-        True 时早退。
+        Windows 上使用 ``GetAsyncKeyState(VK_LBUTTON)`` 读取真实硬件按键
+        状态，避免 ``startSystemMove()`` 吞掉 ``WM_LBUTTONUP`` 后导致
+        ``QApplication.mouseButtons()`` 缓存滞留、误拦住松手后的归位动画。
         """
-        if self._internal_moving:
+        if sys.platform == "win32":
+            try:
+                return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+            except (AttributeError, OSError):
+                pass
+        return bool(QApplication.mouseButtons() & Qt.LeftButton)
+
+    def _settle_and_snap(self, *, from_exit_move: bool = False) -> None:
+        """完全松手后：先完整夹回屏内，再按阈值四边吸附，最后平滑位移。"""
+        if self._internal_moving or self._in_system_move:
+            return
+        # 非系统退出拖动路径下，实时检查物理鼠标左键（绝不依赖 Qt 滞留缓存）。
+        if not from_exit_move and self._is_left_mouse_button_down():
             return
         screen = QApplication.screenAt(self.frameGeometry().center())
         if screen is None:
-            screen = QApplication.primaryScreen()
+            screen = self.screen() or QApplication.primaryScreen()
         avail = screen_work_area(screen)
         if not avail.isValid():
             return
@@ -2852,22 +3424,16 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self._animate_move(QPoint(x, y))
 
     def _animate_move(self, target: QPoint) -> None:
-        """以统一缓出规格把窗口移动到 ``target``（尺寸不变）。
-
-        ``QPropertyAnimation(self, b"pos")``，与全部样式切换共用
-        :data:`STYLE_ANIM_DURATION_MS` / :data:`STYLE_ANIM_EASING`。启动前
-        清静默定时器并停掉在途动画；动画期间 ``_internal_moving`` 为 True
-        （``moveEvent`` 不再重启静默定时器），结束后复位。目标与当前位置
-        相同时直接返回（不产生动画）。
-
-        Args:
-            target: 目标左上角全局坐标。
-        """
+        """以平滑缓出（无弹性过冲）把窗口移动到 ``target``（尺寸不变）。"""
         if target == self.pos():
             return
         self._settle_timer.stop()
         self._stop_move_animation()
-        anim = self._new_style_animation(b"pos")
+        anim = self._new_style_animation(
+            b"pos",
+            duration_ms=SNAP_ANIM_DURATION_MS,
+            easing=QEasingCurve.OutCubic,
+        )
         anim.setStartValue(self.pos())
         anim.setEndValue(target)
         anim.finished.connect(self._on_move_animation_finished)
@@ -2894,150 +3460,86 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             anim.deleteLater()
         self._internal_moving = False
 
-class _PoolItemRow(QWidget):
-    """浮窗展开列表中的单个条目行（图标 + 显示名 + 大小副标题）。
+_DRAG_SOURCE_DIM_OPACITY = 0.35
+"""float: 卡片拖出进行中，列表原位保留占位卡片的压暗透明度。"""
 
-    视觉上对齐主界面卡片语言：8px 圆角、悬停时铺 ``tm.hover_veil`` 并浮出
-    强调色描边；文字层级用 ``tm.text`` / ``tm.text_hint``，与
-    ``file_card_delegate`` 的标题 / 副标题口径一致。仅承载展示信息，**无**
-    点击 / 右键语义；实现「拖出复制」手势——左键按下记录起点，位移超过
-    ``QApplication.startDragDistance()`` 后委托给窗口（``self.window()``，
-    ``isinstance`` 守卫）启动 ``QDrag``。共享拖拽状态（``_drag_active`` /
-    ``_pending_items`` / ``_debounce_timer``）留在窗口，故本行只做阈值检测
-    与委托。
+_DRAG_PREVIEW_OPACITY = 0.88
+"""float: 跟随鼠标指针移动的卡片拖拽快照透明度。"""
 
-    Attributes:
-        file_info: 原始文件信息字典（引用，拖出手势复用）。
-        path: 文件路径字符串（空路径条目不会构造本行）。
-        _press_pos: 左键按下的行本地起点；``None`` 表示无待决拖出手势。
-        _hovered: 鼠标是否悬停在本行（决定悬停覆盖层绘制）。
+_POOL_CARD_SIZE_OVERRIDES = {
+    "padding": 8,
+    "gap": 10,
+    "radius": _ROW_RADIUS,
+    "media_size": 40,
+    "icon_size": 22,
+    "title_size": 10,
+    "title_weight": 500,
+    "subtitle_size": 9,
+    "subtitle_weight": 400,
+    "text_width": 80,
+}
+
+
+class _PoolItemRow(StyledInfoCard):
+    """浮窗展开列表中的单个文件卡片（直接复用 ``StyledInfoCard``）。
+
+    复用 ``StyledInfoCard`` 的全部自绘、主题配色、悬停动画、圆角、tooltip
+    以及 ``card_opacity`` / ``x_offset`` 进出动画属性；本子类仅补充：
+
+    * 从 ``file_info`` 适配标题 / 文件大小副标题与 ``FileIconManager`` 图标；
+    * 按住左键移动超阈值时委托给 :class:`FloatingPoolWindow` 启动拖出复制。
     """
 
     def __init__(
         self, file_info: dict, parent: Optional[QWidget] = None
     ) -> None:
-        """构造条目行。
-
-        Args:
-            file_info: 文件信息字典（须含非空 ``path``）。
-            parent: 父控件（通常为 ``_rows_container``）。
-        """
-        super().__init__(parent)
         self.file_info = file_info
         self.path = str(file_info.get("path") or "")
         self._press_pos: Optional[QPoint] = None
-        self._hovered = False
+        super().__init__(
+            layout_mode="horizontal",
+            title=self._display_name(),
+            subtitle=StagingPoolService.format_file_size(file_info.get("size")),
+            desc="",
+            overlay_enabled=False,
+            size_overrides=_POOL_CARD_SIZE_OVERRIDES,
+            parent=parent,
+        )
+        self.set_file_path(self.path)
         self.setFixedHeight(_ROW_HEIGHT)
-        self.setAttribute(Qt.WA_Hover, True)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setCursor(Qt.OpenHandCursor)
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 4, 10, 4)
-        layout.setSpacing(10)
-
-        self._icon_label = QLabel(self)
-        self._icon_label.setFixedSize(48, 48)
-        self._icon_label.setAlignment(Qt.AlignCenter)
-        pixmap = self._load_icon()
-        if pixmap is not None and not pixmap.isNull():
-            self._icon_label.setPixmap(pixmap)
-        layout.addWidget(self._icon_label)
-
-        text_layout = QVBoxLayout()
-        text_layout.setContentsMargins(0, 0, 0, 0)
-        text_layout.setSpacing(2)
-
-        self._name_label = QLabel(self._display_name(), self)
-        self._name_label.setFont(_ui_font(12, QFont.Weight.Medium))
-        self._name_label.setTextFormat(Qt.PlainText)
-        # 长文件名不得反向撑宽行（滚动区已关横向滚动）
-        self._name_label.setSizePolicy(
-            QSizePolicy.Ignored, QSizePolicy.Preferred
-        )
-        text_layout.addWidget(self._name_label)
-
-        self._size_label = QLabel(
-            StagingPoolService.format_file_size(file_info.get("size")), self
-        )
-        self._size_label.setFont(_ui_font(10))
-        from sopeek.ui.components.file_card_core import format_card_tooltip
-
-        self.setToolTip(
-            format_card_tooltip(
-                self._display_name(),
-                self._size_label.text(),
-                self.path,
-            )
-        )
-        if not self._size_label.text():
-            self._size_label.hide()
-        text_layout.addWidget(self._size_label)
-
-        layout.addLayout(text_layout, 1)
-
-        self._apply_label_styles()
-        self._apply_elide()
+        self.refresh_icon()
 
     def _display_name(self) -> str:
-        """返回条目显示名：``display_name`` → ``name`` → 路径 basename。
-
-        Returns:
-            str: 非空显示名。
-        """
-        name = (
+        """返回条目显示名：``display_name`` → ``name`` → 路径 basename。"""
+        return str(
             self.file_info.get("display_name")
             or self.file_info.get("name")
             or os.path.basename(self.path)
         )
-        return str(name)
 
-    def _apply_label_styles(self) -> None:
-        """按当前主题重注册名称 / 大小标签颜色（文字层级与主卡片一致）。"""
-        register_widget_qss(
-            self._name_label,
-            "background: transparent; border: none;"
-            f" color: {tm.text.name()};",
-        )
-        register_widget_qss(
-            self._size_label,
-            "background: transparent; border: none;"
-            f" color: {tm.text_hint.name()};",
-        )
-
-    def _apply_elide(self) -> None:
-        """按当前行宽对显示名做中段省略（避免长文件名撑破面板）。"""
-        available = self._name_label.width()
-        if available <= 8:
-            available = max(24, self.width() - (8 + 48 + 10 + 10))
-        metrics = QFontMetrics(self._name_label.font())
-        elided = metrics.elidedText(
-            self._display_name(), Qt.ElideMiddle, available
-        )
-        if elided != self._name_label.text():
-            self._name_label.setText(elided)
+    def update_item_data(self, file_info: dict) -> None:
+        """增量更新条目元信息（复用现有卡片实例，避免闪烁重建）。"""
+        self.file_info = file_info
+        new_title = self._display_name()
+        new_sub = StagingPoolService.format_file_size(file_info.get("size"))
+        if new_title != self._title:
+            self.set_title(new_title)
+        if new_sub != self._subtitle:
+            self.set_subtitle(new_sub)
 
     def _load_icon(self) -> Optional[QPixmap]:
-        """加载条目图标（与主池卡片同管线的 ``FileIconManager``）。
-
-        图标生成失败（异常 / 空 pixmap）时回退为无图标，绝不抛出以保护
-        条目重建流程。
-
-        Returns:
-            Optional[QPixmap]: 图标；路径为空或生成失败时返回 ``None``。
-        """
+        """加载条目图标（与主池卡片同管线的 ``FileIconManager``）。"""
         try:
             if not self.path:
                 return None
-            from sopeek.services.file_icon_manager import (
-                FileIconManager,
-            )
+            from sopeek.services.file_icon_manager import FileIconManager
 
             dpr = float(self.devicePixelRatioF())
             if dpr <= 0:
                 dpr = 1.0
-            pixmap = FileIconManager().get_icon_pixmap(
-                self.file_info, 48, dpr
-            )
+            pixmap = FileIconManager().get_icon_pixmap(self.file_info, 40, dpr)
             if pixmap is not None and not pixmap.isNull():
                 return pixmap
         except Exception as exc:
@@ -3045,80 +3547,18 @@ class _PoolItemRow(QWidget):
         return None
 
     def refresh_icon(self) -> None:
-        """按当前主题重取并回填图标、刷新文字配色与省略状态。
-
-        重取失败（异常 / 空 pixmap）时清空图标回退，绝不抛出以保护主题
-        刷新链路。
-        """
-        self._apply_label_styles()
-        self._apply_elide()
+        """按当前主题重取并回填图标到 ``StyledInfoCard`` 的媒体区。"""
         pixmap = self._load_icon()
         if pixmap is not None and not pixmap.isNull():
-            self._icon_label.setPixmap(pixmap)
+            self.set_media_pixmap(pixmap)
         else:
-            self._icon_label.clear()
+            self.set_media_pixmap(None)
         self.update()
-
-    # ── 绘制 ────────────────────────────────────────────────────
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        """绘制行卡片底：静息为极淡填充，悬停铺覆盖层并浮出强调色描边。
-
-        Args:
-            event: 绘制事件（未直接使用）。
-        """
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
-        if self._hovered:
-            painter.setPen(QPen(tm.alpha_of(tm.accent, 45), 1))
-            painter.setBrush(tm.hover_veil)
-        else:
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(
-                tm.alpha_of(tm.text, 5 if tm.is_dark_theme() else 4)
-            )
-        painter.drawRoundedRect(rect, _ROW_RADIUS, _ROW_RADIUS)
-        painter.end()
-
-    def enterEvent(self, event) -> None:
-        """鼠标进入：点亮行悬停态。
-
-        Args:
-            event: 进入事件（交回基类处理）。
-        """
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        """鼠标离开：熄灭行悬停态。
-
-        Args:
-            event: 离开事件（交回基类处理）。
-        """
-        self._hovered = False
-        self._press_pos = None
-        self.update()
-        super().leaveEvent(event)
-
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        """行宽变化时重算文件名省略。
-
-        Args:
-            event: 尺寸变化事件（交回基类处理）。
-        """
-        super().resizeEvent(event)
-        self._apply_elide()
 
     # ── 拖出手势 ────────────────────────────────────────────────
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        """左键按下记录拖出起点；其余按钮交回基类。
-
-        Args:
-            event: 鼠标事件。
-        """
+        """左键按下记录拖出起点；其余按钮交回 ``StyledInfoCard``。"""
         if event.button() == Qt.LeftButton:
             self._press_pos = event.position().toPoint()
             self.setCursor(Qt.ClosedHandCursor)
@@ -3127,32 +3567,24 @@ class _PoolItemRow(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        """按住左键移动超阈值 → 委托窗口启动拖出。
-
-        先清 ``_press_pos`` 再委托，确保同一次手势只启动一次拖拽。
-
-        Args:
-            event: 鼠标事件。
-        """
+        """按住左键移动超阈值 → 委托窗口启动拖出复制。"""
         if self._press_pos is not None and (event.buttons() & Qt.LeftButton):
             moved = (
                 event.position().toPoint() - self._press_pos
             ).manhattanLength()
             if moved > QApplication.startDragDistance():
+                hotspot = QPoint(self._press_pos)
                 self._press_pos = None
+                self.setCursor(Qt.OpenHandCursor)
                 window = self.window()
                 if isinstance(window, FloatingPoolWindow):
-                    window._start_item_drag(self.path)
+                    window._start_item_drag(self.path, hotspot=hotspot)
                 event.accept()
                 return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        """释放清空拖出起点并恢复手型光标，交回基类。
-
-        Args:
-            event: 鼠标事件。
-        """
+        """释放清空拖出起点并恢复手型光标。"""
         self._press_pos = None
         self.setCursor(Qt.OpenHandCursor)
         super().mouseReleaseEvent(event)
@@ -3183,7 +3615,7 @@ class _EmptyState(QWidget):
         return QSize(200, 260)
 
     def paintEvent(self, event: QPaintEvent) -> None:
-        """绘制居中的拖放图标与引导文案。
+        """绘制居中的柔和圆形图标底盘与两级引导文案（无外框与底色填充）。
 
         Args:
             event: 绘制事件（未直接使用）。
@@ -3192,28 +3624,46 @@ class _EmptyState(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.TextAntialiasing, True)
         width = float(self.width())
-        center_y = self.height() / 2.0
+        height = float(self.height())
+        center_y = height / 2.0
 
-        side = 34.0
+        # 居中圆形图标底盘
+        circle_d = 46.0
+        circle_rect = QRectF(
+            (width - circle_d) / 2.0,
+            center_y - 60.0,
+            circle_d,
+            circle_d,
+        )
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(tm.alpha_of(tm.accent, 14))
+        painter.drawEllipse(circle_rect)
+
+        side = 24.0
         render_svg_icon(
             painter,
             "land",
-            QRectF((width - side) / 2.0, center_y - 62.0, side, side),
-            tm.alpha_of(tm.text_hint, 62),
+            QRectF(
+                circle_rect.center().x() - side / 2.0,
+                circle_rect.center().y() - side / 2.0,
+                side,
+                side,
+            ),
+            tm.accent_text,
         )
 
         painter.setFont(_ui_font(12, QFont.Weight.Medium))
-        painter.setPen(tm.text_hint)
+        painter.setPen(tm.text)
         painter.drawText(
-            QRectF(0.0, center_y - 18.0, width, 20.0),
+            QRectF(12.0, center_y - 2.0, max(10.0, width - 24.0), 20.0),
             Qt.AlignCenter,
             EMPTY_HINT_TEXT,
         )
 
         painter.setFont(_ui_font(10))
-        painter.setPen(tm.alpha_of(tm.text_hint, 62))
+        painter.setPen(tm.text_hint)
         painter.drawText(
-            QRectF(0.0, center_y + 6.0, width, 18.0),
+            QRectF(12.0, center_y + 20.0, max(10.0, width - 24.0), 18.0),
             Qt.AlignCenter,
             EMPTY_HINT_SUB_TEXT,
         )

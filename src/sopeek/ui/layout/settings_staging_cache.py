@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 
 STAGING_NAMESPACE: str = "settings_staging"
 
-_ALLOWED_BG_MODES: tuple[str, ...] = ("mica", "image", "minimalist")
+_ALLOWED_BG_MODES: tuple[str, ...] = ("mica", "acrylic", "image", "minimalist")
 
 _DEBUG_ENABLED: bool = False
 

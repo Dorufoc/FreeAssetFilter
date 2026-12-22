@@ -35,6 +35,7 @@ from PySide6.QtCore import (
     Signal,
     QAbstractNativeEventFilter,
     QPropertyAnimation,
+    QVariantAnimation,
     QEasingCurve,
 )
 from PySide6.QtGui import QPainter, QPaintEvent, QPixmap, QRegion, QResizeEvent, QMoveEvent, QMouseEvent, QColor, QCursor, QPalette
@@ -1071,7 +1072,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             saved = v2.get("appearance.background", {})
             if isinstance(saved, dict):
                 mode = saved.get("mode", "mica")
-                if mode not in ("mica", "image", "minimalist"):
+                if mode not in ("mica", "acrylic", "image", "minimalist"):
                     mode = "mica"
                 try:
                     blur = int(round(float(saved.get("blur", 0))))
@@ -1264,6 +1265,13 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         """设置窗口基本属性"""
         self.setWindowTitle("Sopeek")
         self.resize(1200, 800)
+        # 在建窗前声明 WA_TranslucentBackground：主窗口因 prewarm_top_level_rhi()
+        # 启用了 Qt RHI (D3D11) 合成后端，默认 CreateSwapChainForHwnd 不带
+        # Alpha 通道，会导致原生亚克力模式下客户区透明清空被呈现为纯黑并遮挡
+        # DWM 亚克力。开启后 Qt 自动改用 DirectComposition 预乘 Alpha 交换链，
+        # 既保证亚克力正常透出，又保留 QRhiWidget GPU 渲染、非亚克力模式不透明
+        # 绘制与完整鼠标命中测试（WS_EX_LAYERED 仍为 False，无点击穿透）。
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         # 顶层窗口自身也要有主题底色：延迟构建/替换 central widget 的间隙，
         # 否则会露出 QMainWindow 的系统默认底色（深色系统 + 浅色主题 = 整窗闪黑）。
         # 轻量壳/完整内容各自的 root palette 只覆盖 central widget，盖不住这里。
@@ -1510,17 +1518,17 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         except Exception as exc:
             debug(f"启动恢复背景透明度失败：{exc}")
 
-        # 初始可见性：三模式互斥，仅当前模式层可见
+        # 初始可见性：四模式互斥，仅当前模式层可见（acrylic 直接交由 DWM 底层渲染）
         self._custom_background.setVisible(self._background_mode == "image")
-        if self._background_mode == "image":
+        if self._background_mode in ("image", "minimalist", "acrylic"):
             self._mica_background.setVisible(False)
-        elif self._background_mode == "minimalist":
-            self._mica_background.setVisible(False)
+        if self._background_mode in ("minimalist", "acrylic"):
             self._custom_background.setVisible(False)
         minimalist = getattr(self, "_minimalist_background", None)
         if minimalist is not None:
             minimalist.setVisible(self._background_mode == "minimalist")
             minimalist.set_ambient_enabled(self._background_ambient)
+        self._apply_native_acrylic_mode(self._background_mode == "acrylic")
 
         # 创建主布局（内容层作为根容器）
         main_layout = QVBoxLayout(self._content)
@@ -2946,6 +2954,10 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         mode_name = str(mode or "").strip().lower()
         if mode_name not in ("reveal", "fade", "dissolve"):
             mode_name = "fade"
+        # 亚克力模式下窗口背景由 DWM 实时合成，无法采集背景缓存供圆形遮罩裁切，
+        # 强制退化为渐入渐出过渡（fade），避免圆形揭示边缘出现黑洞或割裂感。
+        if mode_name == "reveal" and getattr(self, "_background_mode", "mica") == "acrylic":
+            mode_name = "fade"
         content = self._content
         if content is None or not content.isVisible():
             return None
@@ -3225,8 +3237,15 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         遮罩未创建、观察器也不布设，切换照常进行。
         """
         overlay: ContentTransitionOverlay | None = None
+        transition_mode = (
+            "fade"
+            if getattr(self, "_background_mode", "mica") == "acrylic"
+            else "reveal"
+        )
         try:
-            overlay = self._start_content_theme_transition(defer_until_ready=True)
+            overlay = self._start_content_theme_transition(
+                mode=transition_mode, defer_until_ready=True
+            )
         except Exception:  # noqa: BLE001 - 快照失败不阻塞主题切换本身
             pass
         if overlay is not None:
@@ -3649,12 +3668,17 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             # 绘制期兜底同源；必须先于背景层 sync，否则重绘间隙漏出旧色。
             # （见 _setup_content）。
             if root is not None:
-                root_palette = root.palette()
-                root_palette.setColor(
-                    root.backgroundRole(),
-                    QColor(tm.surface),
-                )
-                root.setPalette(root_palette)
+                if getattr(self, "_background_mode", "mica") == "acrylic":
+                    root.setAutoFillBackground(False)
+                else:
+                    root_palette = root.palette()
+                    root_palette.setColor(
+                        root.backgroundRole(),
+                        QColor(tm.surface),
+                    )
+                    root.setPalette(root_palette)
+            if getattr(self, "_background_mode", "mica") == "acrylic":
+                self._sync_native_acrylic_dark_mode()
             # 顶层窗口底色同步主题：延迟替换 central widget 时盖住系统默认底色。
             top_palette = self.palette()
             top_palette.setColor(QPalette.Window, QColor(tm.surface))
@@ -4198,8 +4222,8 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         （见 :meth:`_finalize_panels`），改由文件池就绪后触发。
         """
         super().showEvent(event)
-
-        # 首帧提速：云母壁纸加载/高斯模糊/烘焙在 __init__ 阶段被延迟
+        if getattr(self, "_background_mode", "mica") == "acrylic":
+            self._apply_native_acrylic_mode(True)
         # （MicaMaterial lazy=True），这里在窗口显示后的第一轮事件循环里
         # 再执行。窗口先以纯色主题背景出现，模糊完成后无缝替换为云母。
         # image/minimalist 模式启动时云母层被隐藏，跳过壁纸后台刷新以节省资源
@@ -5896,53 +5920,198 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         if minimalist is not None:
             minimalist.refresh_background()
 
+    #: 亚克力模式深浅色切换时的亮度/染色补间时长（ms），与渐隐过渡对齐。
+    _ACRYLIC_THEME_TRANSITION_MS = 320
+
+    @staticmethod
+    def _acrylic_overlay_color() -> QColor:
+        """返回亚克力背景的主题染色叠层（深色压暗、浅色提亮、兼顾通透度）。
+
+        Windows 11 的 ``DWMSBT_TRANSIENTWINDOW`` 原生底色在深色模式下偏亮，
+        这里通过 ``CompositionMode_Source`` 直接输出带预乘 Alpha 的主题染色层：
+        - 深色模式：更深的炭黑底色 ``(8, 8, 10)`` + ``alpha=180``（约 70.6%），
+          压暗到位且通透感更好；
+        - 浅色模式：纯白提亮底色 ``(255, 255, 255)`` + ``alpha=138``（约 54.1%），
+          更明亮清透。
+        """
+        if tm.is_dark_theme():
+            return QColor(8, 8, 10, 180)
+        return QColor(255, 255, 255, 138)
+
+    def _animate_acrylic_overlay_to(self, target: QColor, *, animate: bool) -> None:
+        """更新主窗口亚克力染色层；``animate=True`` 时平滑补间亮度与透明度。"""
+        anim = getattr(self, "_acrylic_overlay_anim", None)
+        if anim is not None:
+            try:
+                anim.stop()
+            except RuntimeError:
+                pass
+        current = getattr(self, "_acrylic_overlay_current", None)
+        should_animate = (
+            animate
+            and current is not None
+            and self.isVisible()
+            and is_animation_enabled("theme_switch", default=True)
+            and current != target
+        )
+        if not should_animate:
+            self._acrylic_overlay_current = QColor(target)
+            self.update()
+            return
+        start = QColor(current)
+        end = QColor(target)
+        anim = QVariantAnimation(self)
+        anim.setDuration(self._ACRYLIC_THEME_TRANSITION_MS)
+        anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+
+        def _on_step(val) -> None:
+            t = max(0.0, min(1.0, float(val)))
+            r = round(start.red() + (end.red() - start.red()) * t)
+            g = round(start.green() + (end.green() - start.green()) * t)
+            b = round(start.blue() + (end.blue() - start.blue()) * t)
+            a = round(start.alpha() + (end.alpha() - start.alpha()) * t)
+            self._acrylic_overlay_current = QColor(r, g, b, a)
+            self.update()
+
+        def _on_done() -> None:
+            self._acrylic_overlay_current = QColor(end)
+            self.update()
+
+        anim.valueChanged.connect(_on_step)
+        anim.finished.connect(_on_done)
+        self._acrylic_overlay_anim = anim
+        anim.start()
+
+    def _acrylic_tint_rgba(self) -> tuple[int, int, int, int]:
+        """返回 Win10 回退路径使用的亚克力底层染色 RGBA（主染色统一由 paintEvent 叠层绘制，避免双重叠色）。"""
+        c = self._acrylic_overlay_color()
+        return (c.red(), c.green(), c.blue(), 1)
+
+    def _apply_native_acrylic_mode(
+        self, enabled: bool, *, animate_overlay: bool = False
+    ) -> None:
+        """在主窗口开启 / 关闭原生 DWM 亚克力（Win11 系统亚克力，Win10 自动回退）。"""
+        enabled = bool(enabled)
+        self.setAutoFillBackground(not enabled)
+        root = getattr(self, "_root", None)
+        if root is not None:
+            root.setAutoFillBackground(not enabled)
+            if enabled:
+                register_widget_qss(root, "background-color: transparent;")
+            else:
+                register_widget_qss(root, "")
+                root_palette = root.palette()
+                root_palette.setColor(root.backgroundRole(), QColor(tm.surface))
+                root.setPalette(root_palette)
+        content = getattr(self, "_content", None)
+        if content is not None and enabled:
+            content.setAutoFillBackground(False)
+            register_widget_qss(content, "background-color: transparent;")
+        if enabled:
+            self._animate_acrylic_overlay_to(
+                self._acrylic_overlay_color(), animate=animate_overlay
+            )
+        else:
+            anim = getattr(self, "_acrylic_overlay_anim", None)
+            if anim is not None:
+                try:
+                    anim.stop()
+                except RuntimeError:
+                    pass
+            self._acrylic_overlay_current = None
+        hwnd = 0
+        try:
+            wid = self.internalWinId()
+            hwnd = int(wid) if wid else 0
+        except (TypeError, RuntimeError, ValueError):
+            hwnd = 0
+        if not hwnd:
+            self._native_acrylic_active = False
+            self.update()
+            return
+        if enabled:
+            self._native_acrylic_active = bool(
+                mica_winapi.set_native_acrylic(
+                    hwnd,
+                    True,
+                    dark=tm.is_dark_theme(),
+                    tint_rgba=self._acrylic_tint_rgba(),
+                )
+            )
+        else:
+            mica_winapi.set_native_acrylic(hwnd, False, dark=tm.is_dark_theme())
+            self._native_acrylic_active = False
+        self.update()
+
+    def _sync_native_acrylic_dark_mode(self) -> None:
+        """主题变化时同步主窗口原生亚克力的深浅色属性，并补间过渡亮度/染色层。"""
+        if getattr(self, "_background_mode", "mica") != "acrylic":
+            return
+        self._apply_native_acrylic_mode(True, animate_overlay=True)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """亚克力模式下用 ``CompositionMode_Source`` 输出主题染色半透明层以透出 DWM 原生亚克力。"""
+        if getattr(self, "_background_mode", "mica") == "acrylic":
+            painter = QPainter(self)
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            overlay_color = (
+                getattr(self, "_acrylic_overlay_current", None)
+                or self._acrylic_overlay_color()
+            )
+            painter.fillRect(self.rect(), overlay_color)
+            painter.end()
+            return
+        super().paintEvent(event)
+
     def set_background_mode(self, mode: str) -> None:
-        """切换背景模式（mica / image / minimalist）。
-
-        只切换背景层可见性、不销毁重建控件（三个背景层常驻，切换零构建成本）；
-        模式真正变化且窗口在屏时，额外做 450ms 背景交叉淡入（切前抓当前
-        可见层帧、切后旧帧淡出露出新层，见 ``_capture_background_frame`` /
-        ``_start_background_transition``）——内容层保持实时，仅背景区域
-        平滑过渡；抓拍/遮罩失败静默跳过，切换本身不受影响。
-
-        - "image"：显示自定义图像层、隐藏云母层与简约层；
-        - "minimalist"：显示简约层、隐藏云母层与自定义图像层，并把当前
-          氛围开关同步给简约层；
-        - "mica"：隐藏自定义图像层与简约层、显示云母层；若本次会话尚未执行过
-          云母壁纸后台刷新（image/minimalist 模式启动时 showEvent 跳过了调度），
-          这里补一次，避免云母层停留在未烘焙的纯色状态。
+        """切换背景模式（mica / acrylic / image / minimalist）。
 
         Args:
-            mode: 目标模式："mica"、"image" 或 "minimalist"；非法值记 warning 后忽略。
+            mode: 目标模式："mica"、"acrylic"、"image" 或 "minimalist"；
+                非法值记 warning 后忽略。
         """
-        if mode not in ("mica", "image", "minimalist"):
-            warning(f"忽略非法背景模式: {mode!r}（仅支持 'mica' / 'image' / 'minimalist'）")
+        if mode not in ("mica", "acrylic", "image", "minimalist"):
+            warning(
+                f"忽略非法背景模式: {mode!r}"
+                "（仅支持 'mica' / 'acrylic' / 'image' / 'minimalist'）"
+            )
             return
         # 过渡预抓拍：模式真正变化且在屏时才抓旧帧（新层切换后全量在底，
         # 旧帧淡出即交叉淡入；连切合成屏幕现状，见 _prepare_background_frame）。
         backdrop = None
         mode_changed = mode != getattr(self, "_background_mode", "mica")
-        if mode_changed and self._can_transition_background():
+        if mode_changed and self._can_transition_background() and mode != "acrylic":
             backdrop = self._prepare_background_frame()
         self._background_mode = mode
         minimalist = getattr(self, "_minimalist_background", None)
         if mode == "image":
+            self._apply_native_acrylic_mode(False)
             self._custom_background.setVisible(True)
             self._mica_background.setVisible(False)
             if minimalist is not None:
                 minimalist.setVisible(False)
         elif mode == "minimalist":
+            self._apply_native_acrylic_mode(False)
             self._custom_background.setVisible(False)
             self._mica_background.setVisible(False)
             if minimalist is not None:
                 minimalist.setVisible(True)
                 minimalist.set_ambient_enabled(self._background_ambient)
+        elif mode == "acrylic":
+            self._custom_background.setVisible(False)
+            self._mica_background.setVisible(False)
+            if minimalist is not None:
+                minimalist.setVisible(False)
+            self._apply_native_acrylic_mode(True)
         else:
+            self._apply_native_acrylic_mode(False)
             self._custom_background.setVisible(False)
             if minimalist is not None:
                 minimalist.setVisible(False)
             self._mica_background.setVisible(True)
-            # image/minimalist 模式启动时 showEvent 跳过了云母后台刷新，这里补一次
+            # image/minimalist/acrylic 模式启动时 showEvent 跳过了云母后台刷新，这里补一次
             if not getattr(self, "_mica_refresh_started", False):
                 self._mica_refresh_started = True
                 self._start_mica_refresh()
@@ -7813,9 +7982,125 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
                 debug(f"设置窗口订阅背景模式失败：{exc}")
         self._on_host_background_mode_changed(self._host_background_mode())
 
+    def _animate_settings_acrylic_overlay(
+        self, target: QColor, *, animate: bool
+    ) -> None:
+        """更新设置窗口亚克力染色层；深浅色切换时平滑补间亮度与透明度。"""
+        anim = getattr(self, "_acrylic_overlay_anim", None)
+        if anim is not None:
+            try:
+                anim.stop()
+            except RuntimeError:
+                pass
+        current = getattr(self, "_acrylic_overlay_current", None)
+        should_animate = (
+            animate
+            and current is not None
+            and self.isVisible()
+            and is_animation_enabled("theme_switch", default=True)
+            and current != target
+        )
+        if not should_animate:
+            self._acrylic_overlay_current = QColor(target)
+            self.update()
+            return
+        start = QColor(current)
+        end = QColor(target)
+        anim = QVariantAnimation(self)
+        anim.setDuration(MainWindow._ACRYLIC_THEME_TRANSITION_MS)
+        anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+
+        def _on_step(val) -> None:
+            t = max(0.0, min(1.0, float(val)))
+            r = round(start.red() + (end.red() - start.red()) * t)
+            g = round(start.green() + (end.green() - start.green()) * t)
+            b = round(start.blue() + (end.blue() - start.blue()) * t)
+            a = round(start.alpha() + (end.alpha() - start.alpha()) * t)
+            self._acrylic_overlay_current = QColor(r, g, b, a)
+            self.update()
+
+        def _on_done() -> None:
+            self._acrylic_overlay_current = QColor(end)
+            self.update()
+
+        anim.valueChanged.connect(_on_step)
+        anim.finished.connect(_on_done)
+        self._acrylic_overlay_anim = anim
+        anim.start()
+
+    def _apply_settings_acrylic(
+        self, enabled: bool, *, animate_overlay: bool = False
+    ) -> None:
+        """在设置窗口开启 / 关闭原生 DWM 亚克力。"""
+        enabled = bool(enabled)
+        self.setAutoFillBackground(not enabled)
+        if enabled:
+            register_widget_qss(self, "background-color: transparent;")
+        else:
+            _apply_theme_palette(self)
+        if self._root is not None:
+            self._root.setAutoFillBackground(not enabled)
+            if enabled:
+                register_widget_qss(self._root, "background-color: transparent;")
+            else:
+                _apply_theme_palette(self._root)
+        if enabled:
+            self._animate_settings_acrylic_overlay(
+                MainWindow._acrylic_overlay_color(), animate=animate_overlay
+            )
+        else:
+            anim = getattr(self, "_acrylic_overlay_anim", None)
+            if anim is not None:
+                try:
+                    anim.stop()
+                except RuntimeError:
+                    pass
+            self._acrylic_overlay_current = None
+        hwnd = 0
+        try:
+            wid = self.internalWinId()
+            hwnd = int(wid) if wid else 0
+        except (TypeError, RuntimeError, ValueError):
+            hwnd = 0
+        if hwnd:
+            c = MainWindow._acrylic_overlay_color()
+            mica_winapi.set_native_acrylic(
+                hwnd,
+                enabled,
+                dark=tm.is_dark_theme(),
+                tint_rgba=(c.red(), c.green(), c.blue(), 1),
+            )
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """亚克力模式下用 ``CompositionMode_Source`` 输出主题染色半透明层以透出 DWM 原生亚克力。"""
+        if getattr(self, "_settings_background_mode", "") == "acrylic":
+            painter = QPainter(self)
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            overlay_color = (
+                getattr(self, "_acrylic_overlay_current", None)
+                or MainWindow._acrylic_overlay_color()
+            )
+            painter.fillRect(self.rect(), overlay_color)
+            painter.end()
+            return
+        super().paintEvent(event)
+
     def _on_host_background_mode_changed(self, mode: str) -> None:
-        """宿主背景模式变化：仅 mica 显示共享层，image/minimalist 恢复纯色。"""
+        """宿主背景模式变化：mica 显示共享层，acrylic 启用原生亚克力，其余恢复纯色。"""
         self._settings_background_mode = str(mode or "")
+        if self._settings_background_mode == "acrylic":
+            view = self._mica_view
+            if view is not None:
+                try:
+                    view.hide()
+                except RuntimeError:
+                    self._mica_view = None
+            self._apply_settings_acrylic(True)
+            return
+        self._apply_settings_acrylic(False)
         if self._settings_background_mode == "mica":
             if not self._ensure_settings_mica_view():
                 return
@@ -7835,7 +8120,7 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
             except (RuntimeError, AttributeError) as exc:
                 debug(f"设置窗口 Mica 背景同步失败：{exc}")
             return
-        # 非 mica：隐藏共享层，由根容器的 tm.surface 纯色兜底。
+        # 非 mica/acrylic：隐藏共享层，由根容器的 tm.surface 纯色兜底。
         view = self._mica_view
         if view is not None:
             try:
@@ -7973,7 +8258,8 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         之前完成；这里只补发显示后才就绪的轻量项。
         """
         super().showEvent(event)
-        # 直接 show()（非 present 路径，如测试/调试）：在窗口可见后补启动
+        if getattr(self, "_settings_background_mode", "") == "acrylic":
+            self._apply_settings_acrylic(True)
         # 延迟内容加载；present() 会在首帧揭开后再安排，避免两处重复。
         if (
             not self._prewarm_only
@@ -8006,12 +8292,16 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
 
     def _sync_theme(self) -> None:
         """强制刷新当前主题下的所有样式"""
-        # 顶层窗口兜底背景（首帧/QSS 未覆盖区域的底色）
-        _apply_theme_palette(self)
-        self.setAutoFillBackground(True)
-        # 纯色背景（tm.surface 随主题变化）
-        if self._root is not None:
-            _apply_theme_palette(self._root)
+        # 顶层窗口兜底背景（首帧/QSS 未覆盖区域的底色；亚克力模式保持透明）
+        is_acrylic = getattr(self, "_settings_background_mode", "") == "acrylic"
+        if is_acrylic:
+            self._apply_settings_acrylic(True, animate_overlay=True)
+        else:
+            _apply_theme_palette(self)
+            self.setAutoFillBackground(True)
+            if self._root is not None:
+                _apply_theme_palette(self._root)
+                self._root.setAutoFillBackground(True)
         # 共享 Mica 背景：仅更新本地兜底底色；新层由源材质 layer_changed 交付。
         view = getattr(self, "_mica_view", None)
         if view is not None:

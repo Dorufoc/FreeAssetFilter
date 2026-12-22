@@ -1356,8 +1356,9 @@ class StyledInfoCard(QWidget):
 
         if self._layout_mode == "horizontal":
             media_size = config["media_size"]
+            text_width = int(config.get("text_width", 200))
             total_height = padding * 2 + max(media_size, text_height)
-            total_width = padding * 2 + media_size + config["gap"] + 200
+            total_width = padding * 2 + media_size + config["gap"] + text_width
         else:
             media_size = config["media_size"]
             text_width = int(config.get("text_width", 200))

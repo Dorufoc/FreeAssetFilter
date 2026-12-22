@@ -996,7 +996,11 @@ class AppearanceSettingsPage(QWidget):
         # 初值来自暂存缓存（隔离层唯一数据源）。
         saved_bg = self._staging_cache.get("appearance.background", {}) or {}
         saved_bg_mode = saved_bg.get("mode", "mica")
-        self._bg_mode = saved_bg_mode if saved_bg_mode in ("mica", "image", "minimalist") else "mica"
+        self._bg_mode = (
+            saved_bg_mode
+            if saved_bg_mode in ("minimalist", "mica", "acrylic", "image")
+            else "mica"
+        )
         self._bg_image_name = str(saved_bg.get("image", "") or "")
         _raw_ambient = saved_bg.get("ambient", True)
         self._bg_ambient = _raw_ambient if isinstance(_raw_ambient, bool) else bool(_raw_ambient)
@@ -1017,7 +1021,7 @@ class AppearanceSettingsPage(QWidget):
             else "auto"
         )
 
-        # ── 分组 2：窗口背景（简约 / 云母 / 图像） ──
+        # ── 分组 2：窗口背景（简约 / 云母 / 亚克力 / 图像） ──
         bg_group = QVBoxLayout()
         bg_group.setContentsMargins(0, 0, 0, 0)
         bg_group.setSpacing(SETTINGS_ROW_GAP)
@@ -1025,23 +1029,29 @@ class AppearanceSettingsPage(QWidget):
         self._bg_row = SettingsRow(title="窗口背景")
         self._bg_label = self._bg_row.title_label
 
-        self._bg_segmented = StyledSegmented(variant="pill", size="sm")
-        self._bg_segmented.add_segment("简约")
-        self._bg_segmented.add_segment("云母")
-        self._bg_segmented.add_segment("图像")
-        self._bg_segmented.current_changed.connect(self._on_bg_segment_changed)
-        # 初始选中项来自 V2：简约 → 索引 0（默认选中，无需切换），
-        # 云母 → 索引 1，图像 → 索引 2。守卫内编程式切换，避免初始化期间
-        # 触发 _on_bg_segment_changed 的应用/持久化逻辑。
+        self._bg_combo = StyledComboBox(
+            items=["简约", "云母", "亚克力", "图像"],
+            size="sm",
+            align_right=True,
+        )
+        self._bg_combo.setMinimumWidth(148)
+        self._bg_mode_order = ("minimalist", "mica", "acrylic", "image")
+        self._bg_mode_index = {
+            "minimalist": 0,
+            "mica": 1,
+            "acrylic": 2,
+            "image": 3,
+        }
+        # 守卫内编程式切换，避免初始化期间触发暂存/信号逻辑。
         self._bg_updating = True
         try:
-            if self._bg_mode == "mica":
-                self._bg_segmented.set_current_index(1, animate=False)
-            elif self._bg_mode == "image":
-                self._bg_segmented.set_current_index(2, animate=False)
+            self._bg_combo.setCurrentIndex(
+                self._bg_mode_index.get(self._bg_mode, 1)
+            )
         finally:
             self._bg_updating = False
-        self._bg_row.set_control(self._bg_segmented)
+        self._bg_combo.current_index_changed.connect(self._on_bg_segment_changed)
+        self._bg_row.set_control(self._bg_combo)
         bg_group.addWidget(self._bg_row)
 
         # 图片行（仅 image 模式可见）：当前文件名（描述位）+「选择图片…」按钮
@@ -1248,14 +1258,14 @@ class AppearanceSettingsPage(QWidget):
     # ── 窗口背景：模式切换与图片导入 ─────────────────────────────────
 
     def _on_bg_segment_changed(self, index: int) -> None:
-        """窗口背景分段控件切换处理（暂存优先，未提交不影响主窗口）。
+        """窗口背景下拉菜单切换处理（暂存优先，未提交不影响主窗口）。
 
         Args:
-            index: 新选中的分段索引（0 = 简约，1 = 云母，2 = 图像）。
+            index: 新选中的菜单索引（0=简约，1=云母，2=亚克力，3=图像）。
         """
         if self._bg_updating:
             return
-        if index == 2:
+        if index == 3:
             # 已有持久化图片且文件存在 → 直接暂存；否则强制走选择流程
             if self._bg_image_name and os.path.exists(self._bg_image_path()):
                 self._stage_background_settings("image")
@@ -1264,6 +1274,9 @@ class AppearanceSettingsPage(QWidget):
                 self._choose_bg_image(force=True)
         elif index == 0:
             self._stage_background_settings("minimalist")
+            self.appearance_changed.emit()
+        elif index == 2:
+            self._stage_background_settings("acrylic")
             self.appearance_changed.emit()
         else:
             self._stage_background_settings("mica")
@@ -1421,10 +1434,10 @@ class AppearanceSettingsPage(QWidget):
         return True
 
     def _revert_bg_segment(self) -> None:
-        """把分段控件编程式回退到「云母」（索引 1，守卫内切换不触发处理器）。"""
+        """把窗口背景下拉菜单编程式回退到「云母」（索引 1，守卫内不触发处理器）。"""
         self._bg_updating = True
         try:
-            self._bg_segmented.set_current_index(1)
+            self._bg_combo.setCurrentIndex(1)
         finally:
             self._bg_updating = False
 
@@ -1958,7 +1971,7 @@ class AppearanceSettingsPage(QWidget):
 
         saved_bg = self._staging_cache.get("appearance.background", {}) or {}
         saved_bg_mode = saved_bg.get("mode", "mica")
-        if saved_bg_mode in ("mica", "image", "minimalist"):
+        if saved_bg_mode in ("minimalist", "mica", "acrylic", "image"):
             self._bg_mode = saved_bg_mode
         self._bg_image_name = str(saved_bg.get("image", "") or "")
         _raw_ambient = saved_bg.get("ambient", True)
@@ -2012,11 +2025,13 @@ class AppearanceSettingsPage(QWidget):
             self._hw_toggle.toggled.connect(self._on_hw_accel_toggled)
 
     def _sync_bg_segment(self) -> None:
-        """按暂存背景模式同步分段控件选中项（守卫内切换，不触发处理器）。"""
-        target = {"minimalist": 0, "mica": 1, "image": 2}.get(self._bg_mode, 1)
+        """按暂存背景模式同步下拉菜单选中项（守卫内切换，不触发处理器）。"""
+        target = {"minimalist": 0, "mica": 1, "acrylic": 2, "image": 3}.get(
+            self._bg_mode, 1
+        )
         self._bg_updating = True
         try:
-            self._bg_segmented.set_current_index(target, animate=False)
+            self._bg_combo.setCurrentIndex(target)
         finally:
             self._bg_updating = False
 
@@ -5526,7 +5541,7 @@ class SettingsLayout(QWidget):
         except Exception:
             theme = "dark" if tm.is_dark_theme() else "light"
         bg_mode = bg.get("mode", "mica")
-        if bg_mode not in ("mica", "image", "minimalist"):
+        if bg_mode not in ("mica", "acrylic", "image", "minimalist"):
             bg_mode = "mica"
         bg_blur = _normalize_bg_blur(bg.get("blur", IMAGE_BG_BLUR_DEFAULT))
         bg_transparency = _normalize_bg_transparency(
@@ -5607,7 +5622,7 @@ class SettingsLayout(QWidget):
         accent = appearance.get("accent_color", "#007AFF")
         staged_bg = appearance.get("background", {}) or {}
         bg_mode = staged_bg.get("mode", "mica")
-        if bg_mode not in ("mica", "image", "minimalist"):
+        if bg_mode not in ("mica", "acrylic", "image", "minimalist"):
             bg_mode = "mica"
         bg_blur = _normalize_bg_blur(
             staged_bg.get("blur", IMAGE_BG_BLUR_DEFAULT)
@@ -5960,7 +5975,7 @@ class SettingsLayout(QWidget):
             staged_bg: 暂存的 ``appearance.background`` 字典。
         """
         mode = staged_bg.get("mode", "mica")
-        if mode not in ("mica", "image", "minimalist"):
+        if mode not in ("mica", "acrylic", "image", "minimalist"):
             mode = "mica"
         image_name = str(staged_bg.get("image", "") or "")
         ambient = staged_bg.get("ambient", True)
@@ -6031,6 +6046,11 @@ class SettingsLayout(QWidget):
                     mw.set_ambient_enabled(ambient)
                 if hasattr(mw, "set_background_mode"):
                     mw.set_background_mode("minimalist")
+            elif mode == "acrylic":
+                self._last_applied_bg_image = ""
+                self._last_applied_bg_rev = -1
+                if hasattr(mw, "set_background_mode"):
+                    mw.set_background_mode("acrylic")
             else:
                 self._last_applied_bg_image = ""
                 self._last_applied_bg_rev = -1

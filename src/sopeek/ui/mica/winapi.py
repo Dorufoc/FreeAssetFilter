@@ -1409,3 +1409,286 @@ def set_native_mica(hwnd: int, enabled: bool) -> bool:
     ok_backdrop = dwm_set_system_backdrop(hwnd, backdrop)
     ok_extend = dwm_extend_frame_into_client_area(hwnd, enabled)
     return ok_backdrop and ok_extend
+
+
+# ---------------------------------------------------------------------------
+# DWM 原生亚克力模糊与窗口圆角区域（Windows 10 1803+ / Windows 11 通用）
+# ---------------------------------------------------------------------------
+#
+# ``user32.SetWindowCompositionAttribute(WCA_ACCENT_POLICY=19)`` 下的
+# ``ACCENT_ENABLE_ACRYLICBLURBEHIND=4`` 在 Windows 10 (1803+) 与 Windows 11
+# 上均可直接由 DWM 合成器对窗口背后任意内容进行硬件加速实时模糊，无需截屏。
+# 对于圆形 / 胶囊 / 动态圆角形变浮窗，配合 ``SetWindowRgn`` 把 DWM 模糊区域
+# 精确裁切到当前圆角轮廓内，再用上层 Qt 抗锯齿描边封边，即可兼顾零截屏开销
+# 与任意形状的平滑亚克力观感。
+
+WCA_ACCENT_POLICY: int = 19
+
+ACCENT_DISABLED: int = 0
+ACCENT_ENABLE_BLURBEHIND: int = 3
+ACCENT_ENABLE_ACRYLICBLURBEHIND: int = 4
+
+
+class _ACCENT_POLICY(ctypes.Structure):
+    """``SetWindowCompositionAttribute`` 的 ``ACCENT_POLICY`` 结构。"""
+
+    _fields_ = [
+        ("AccentState", ctypes.c_int),
+        ("AccentFlags", ctypes.c_uint),
+        ("GradientColor", ctypes.c_uint),
+        ("AnimationId", ctypes.c_int),
+    ]
+
+
+class _WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
+    """``SetWindowCompositionAttribute`` 的属性数据包结构。"""
+
+    _fields_ = [
+        ("Attribute", ctypes.c_int),
+        ("Data", ctypes.c_void_p),
+        ("SizeOfData", ctypes.c_size_t),
+    ]
+
+
+def is_system_transparency_enabled() -> bool:
+    """查询 Windows 系统设置中的「透明效果」总开关。
+
+    读取 ``HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize``
+    下的 ``EnableTransparency``。非 Windows 返回 ``False``；注册表项缺失或
+    读取失败时默认返回 ``True``（Windows 默认开启透明效果）。
+
+    Returns:
+        系统是否允许透明 / 亚克力效果。
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        import winreg
+    except ImportError:  # pragma: no cover
+        return True
+    try:
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        )
+        try:
+            value, _ = winreg.QueryValueEx(key, "EnableTransparency")
+            return bool(int(value))
+        finally:
+            winreg.CloseKey(key)
+    except (OSError, ValueError, TypeError):
+        return True
+
+
+def rgba_to_abgr(r: int, g: int, b: int, a: int) -> int:
+    """将 ``(r, g, b, a)`` 通道编码为 Win32 ``GradientColor`` 的 ``0xAABBGGRR``。"""
+    rc = max(0, min(255, int(r)))
+    gc = max(0, min(255, int(g)))
+    bc = max(0, min(255, int(b)))
+    ac = max(0, min(255, int(a)))
+    return (ac << 24) | (bc << 16) | (gc << 8) | rc
+
+
+def set_window_acrylic(
+    hwnd: int,
+    enabled: bool,
+    *,
+    tint_rgba: Tuple[int, int, int, int] = (32, 32, 32, 160),
+    dark: Optional[bool] = None,
+    fallback_blur: bool = True,
+) -> bool:
+    """为指定窗口开启 / 关闭 Windows 10 & 11 通用 DWM 原生亚克力模糊。
+
+    优先使用 ``ACCENT_ENABLE_ACRYLICBLURBEHIND``（Win10 1803+ / Win11），
+    调用失败且 ``fallback_blur=True`` 时自动降级为 ``ACCENT_ENABLE_BLURBEHIND``
+    （兼容早期 Win10）。所有错误一律安全返回 ``False``，不抛异常。
+
+    Args:
+        hwnd: 顶层窗口句柄。
+        enabled: True 开启亚克力模糊，False 关闭。
+        tint_rgba: 亚克力染色与不透明度 ``(r, g, b, a)``（0–255）；开启时
+            alpha 自动下限钳制到 1（Win11 下 alpha=0 会导致亚克力失效）。
+        dark: 可选，同步设置 ``DWMWA_USE_IMMERSIVE_DARK_MODE``。
+        fallback_blur: 亚克力调用失败时是否降级尝试基础毛玻璃模糊。
+
+    Returns:
+        调用成功返回 True；否则 False。
+    """
+    if not IS_WINDOWS or not hwnd or _user32 is None:
+        return False
+    fn = getattr(_user32, "SetWindowCompositionAttribute", None)
+    if fn is None:
+        return False
+    try:
+        fn.argtypes = [wintypes.HWND, ctypes.POINTER(_WINDOWCOMPOSITIONATTRIBDATA)]
+        fn.restype = wintypes.BOOL
+    except (AttributeError, TypeError):
+        return False
+
+    if dark is not None:
+        dwm_use_dark_mode(hwnd, bool(dark))
+
+    if not enabled:
+        policy = _ACCENT_POLICY(ACCENT_DISABLED, 0, 0, 0)
+        data = _WINDOWCOMPOSITIONATTRIBDATA(
+            WCA_ACCENT_POLICY,
+            ctypes.addressof(policy),
+            ctypes.sizeof(policy),
+        )
+        try:
+            return bool(fn(int(hwnd), ctypes.byref(data)))
+        except OSError:
+            return False
+
+    r, g, b, a = tint_rgba
+    # Win11 下 GradientColor 的 alpha=0 会使 ACCENT_ENABLE_ACRYLICBLURBEHIND
+    # 失效变为全透明，因此开启时至少保留 1。
+    gradient_color = rgba_to_abgr(r, g, b, max(1, int(a)))
+    policy = _ACCENT_POLICY(ACCENT_ENABLE_ACRYLICBLURBEHIND, 0, gradient_color, 0)
+    data = _WINDOWCOMPOSITIONATTRIBDATA(
+        WCA_ACCENT_POLICY,
+        ctypes.addressof(policy),
+        ctypes.sizeof(policy),
+    )
+    try:
+        if bool(fn(int(hwnd), ctypes.byref(data))):
+            return True
+    except OSError:
+        pass
+
+    if not fallback_blur:
+        return False
+
+    blur_policy = _ACCENT_POLICY(ACCENT_ENABLE_BLURBEHIND, 0, gradient_color, 0)
+    blur_data = _WINDOWCOMPOSITIONATTRIBDATA(
+        WCA_ACCENT_POLICY,
+        ctypes.addressof(blur_policy),
+        ctypes.sizeof(blur_policy),
+    )
+    try:
+        return bool(fn(int(hwnd), ctypes.byref(blur_data)))
+    except OSError:
+        return False
+
+
+def set_window_rounded_region(
+    hwnd: int,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    radius: int,
+) -> bool:
+    """用 Win32 ``SetWindowRgn`` 把窗口裁切为圆角矩形或正圆（物理像素坐标）。
+
+    配合 :func:`set_window_acrylic` 使用，使 DWM 模糊层精确贴合圆形、胶囊
+    或展开/收拢动画中的圆角卡片轮廓，避免四角溢出直角模糊块。
+
+    Args:
+        hwnd: 窗口句柄。
+        x: 区域左上角 X（物理像素）。
+        y: 区域左上角 Y（物理像素）。
+        width: 区域宽度（物理像素）。
+        height: 区域高度（物理像素）。
+        radius: 圆角半径（物理像素）。
+
+    Returns:
+        设置成功返回 True；否则 False。
+    """
+    if not IS_WINDOWS or not hwnd or _user32 is None or _gdi32 is None:
+        return False
+    w = max(1, int(width))
+    h = max(1, int(height))
+    r = max(0, int(radius))
+    x1 = int(x)
+    y1 = int(y)
+    # GDI CreateRoundRectRgn / CreateEllipticRgn 的右/下边界为 exclusive，
+    # 加 1 使区域完整覆盖目标像素尺寸。
+    x2 = x1 + w + 1
+    y2 = y1 + h + 1
+
+    try:
+        _user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+        _user32.SetWindowRgn.restype = ctypes.c_int
+
+        if w == h and r * 2 >= w:
+            _gdi32.CreateEllipticRgn.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            _gdi32.CreateEllipticRgn.restype = wintypes.HRGN
+            hrgn = _gdi32.CreateEllipticRgn(x1, y1, x2, y2)
+        else:
+            _gdi32.CreateRoundRectRgn.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            _gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
+            diameter = min(r * 2, w, h)
+            hrgn = _gdi32.CreateRoundRectRgn(x1, y1, x2, y2, diameter, diameter)
+
+        if not hrgn:
+            return False
+
+        # SetWindowRgn 成功后系统接管 hrgn 所有权，绝不能再 DeleteObject；
+        # 仅失败时手动释放，防止 GDI 句柄泄漏。
+        ok = bool(_user32.SetWindowRgn(int(hwnd), hrgn, True))
+        if not ok:
+            _gdi32.DeleteObject(hrgn)
+        return ok
+    except OSError:
+        return False
+
+
+def clear_window_region(hwnd: int) -> bool:
+    """清除窗口自定义区域（恢复默认矩形区域）。"""
+    if not IS_WINDOWS or not hwnd or _user32 is None:
+        return False
+    try:
+        _user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+        _user32.SetWindowRgn.restype = ctypes.c_int
+        return bool(_user32.SetWindowRgn(int(hwnd), None, True))
+    except OSError:
+        return False
+
+
+def set_native_acrylic(
+    hwnd: int,
+    enabled: bool,
+    *,
+    dark: Optional[bool] = None,
+    tint_rgba: Tuple[int, int, int, int] = (32, 32, 32, 160),
+) -> bool:
+    """为标准无边框圆角窗口（主窗口 / 设置窗口）开启或关闭原生 DWM 亚克力。
+
+    * **Windows 11**：优先使用官方 ``DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW (3)``
+      与 ``DwmExtendFrameIntoClientArea(-1)``，零双窗口开销、完美跟随圆角与阴影；
+    * **Windows 10 (1803+)**：自动回退到 ``SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)``；
+    * 关闭时置回 ``DWMSBT_DISABLED`` 与 ``ACCENT_DISABLED``，同时保留
+      ``ExpandedClientAreaHint`` 所需的帧扩展以维护原生圆角与阴影。
+    """
+    if not IS_WINDOWS or not hwnd:
+        return False
+    if dark is not None:
+        dwm_use_dark_mode(hwnd, bool(dark))
+    if not enabled:
+        ok_sb = dwm_set_system_backdrop(hwnd, DWMSBT_DISABLED)
+        ok_wca = set_window_acrylic(hwnd, False)
+        return ok_sb or ok_wca
+
+    if dwm_set_system_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW):
+        dwm_extend_frame_into_client_area(hwnd, True)
+        return True
+    return set_window_acrylic(
+        hwnd,
+        True,
+        tint_rgba=tint_rgba,
+        dark=dark,
+        fallback_blur=True,
+    )
