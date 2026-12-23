@@ -14,9 +14,10 @@
 //   4. 微妙丝绸流纹折光高光（由势场有限差分近似流面法线，赋予液态玻璃/绸缎质感）；
 //   5. 中心聚焦暗角 + 主题遮罩 + 细腻防色带颗粒。
 //
-// 编译命令：
-//   pyside6-qsb --glsl "330" --hlsl "50" -o fluid.vert.qsb fluid.vert
-//   pyside6-qsb --glsl "330" --hlsl "50" -o fluid.frag.qsb fluid.frag
+// 编译命令（务必加 -c 且确保 fxc.exe 在 PATH 中，内嵌预编译 DXBC 字节码，
+// 避免 Windows D3D11 运行期调用 D3DCompile 在主线程/GIL 下同步编译阻塞）：
+//   pyside6-qsb --glsl "330" --hlsl "50" -c -o fluid.vert.qsb fluid.vert
+//   pyside6-qsb --glsl "330" --hlsl "50" -c -o fluid.frag.qsb fluid.frag
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 fragColor;

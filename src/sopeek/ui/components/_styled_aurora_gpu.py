@@ -214,8 +214,12 @@ class _AuroraGPUShaderWidget(QRhiWidget):
         pipeline.setSampleCount(1)
         pipeline.setTargetBlends([QRhiGraphicsPipeline.TargetBlend()])
         pipeline.setRenderPassDescriptor(render_pass)
+        import time as _time
+
+        _t0 = _time.perf_counter()
         if not pipeline.create():
             raise RuntimeError("极光渲染管线创建失败")
+        logger.debug("极光 QRhi 管线创建耗时: %.1fms", (_time.perf_counter() - _t0) * 1000.0)
 
         self._vbuf = vbuf
         self._ubuf = ubuf

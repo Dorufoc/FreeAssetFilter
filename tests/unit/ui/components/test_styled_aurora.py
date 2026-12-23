@@ -22,12 +22,23 @@ from sopeek.ui.components.styled_aurora_background import (
 
 
 def test_aurora_qsb_shaders_exist_and_deserialize() -> None:
-    """编译后的 aurora.vert.qsb / aurora.frag.qsb 存在且可被 QShader 反序列化。"""
-    for name in (_QSB_VERT_NAME, _QSB_FRAG_NAME):
+    """编译后的 .qsb 着色器存在、可反序列化，且内嵌预编译 DXBC（避免运行期 D3DCompile 卡死）。"""
+    from PySide6.QtGui import QShaderKey
+
+    from sopeek.ui.components._styled_fluid_gpu import (
+        _QSB_FRAG_NAME as _FLUID_FRAG_NAME,
+        _QSB_VERT_NAME as _FLUID_VERT_NAME,
+    )
+
+    for name in (_QSB_VERT_NAME, _QSB_FRAG_NAME, _FLUID_VERT_NAME, _FLUID_FRAG_NAME):
         path = shaders_dir() / name
         assert path.is_file(), f"缺少着色器产物: {path}"
         shader = QShader.fromSerialized(path.read_bytes())
         assert shader.isValid(), f"着色器反序列化失败: {path}"
+        sources = {k.source() for k in shader.availableShaders()}
+        assert QShader.Source.DxbcShader in sources, (
+            f"{name} 缺少预编译 DXBC 字节码，请使用 pyside6-qsb --hlsl 50 -c 重新编译"
+        )
 
 
 def test_aurora_uniform_packing_matches_std140_size(qapp) -> None:
@@ -440,3 +451,110 @@ def test_static_mode_switches_palette_immediately_and_gpu_pending_does_not_block
         assert bg2.renderer() == "gpu_pending"
         assert bake_calls["n"] == 0
         bg2.unload()
+
+
+def test_fluid_blob_orbits_have_no_periodic_jumps(qapp) -> None:
+    """回归：流体色团相位不得在回绕边界处因非整数 freq_y 产生单帧瞬移。"""
+    import math
+
+    from sopeek.ui.components.styled_fluid_background import StyledFluidBackground
+
+    class _CaptureCentersGPU:
+        def __init__(self) -> None:
+            self.centers: list[tuple[float, float]] = []
+
+        def update_uniforms(self, **kwargs) -> None:
+            self.centers = list(kwargs.get("blob_centers", []))
+
+    bg = StyledFluidBackground()
+    gpu = _CaptureCentersGPU()
+    bg._gpu_widget = gpu  # type: ignore[assignment]
+    bg._palette = [QColor("#336699")] * 5
+    state = bg._create_time_state()
+    dt = 1.0 / 60.0
+    prev: list[tuple[float, float]] | None = None
+    max_step = 0.0
+
+    # 覆盖全部 4 个旧回绕周期（19.2s / 20.8s / 22.7s / 25.6s）及二次回绕
+    for _ in range(int(60 * 60)):
+        state = bg._advance_time_state(state, dt)
+        bg._time_state = state
+        bg._sync_gpu_widget()
+        if prev is not None:
+            for (px, py), (cx, cy) in zip(prev, gpu.centers):
+                step = math.hypot(cx - px, cy - py)
+                if step > max_step:
+                    max_step = step
+        prev = gpu.centers
+
+    # 修复前在 19.23s~25.65s 处会出现 0.17~0.31 的单帧瞬移；修复后 60fps 步长应 < 0.005
+    assert max_step < 0.005, f"检测到色团轨道瞬移: max_step={max_step:.4f}"
+    bg._gpu_widget = None
+    bg.unload()
+
+
+def test_dynamic_backgrounds_decelerate_on_pause_and_resume_smoothly(qapp) -> None:
+    """播放→暂停时背景流速平滑减速到极慢漂移，恢复播放时平滑回到正常速度，相位绝不回跳。"""
+    from sopeek.ui.components.styled_fluid_background import StyledFluidBackground
+
+    for cls in (StyledAuroraBackground, StyledFluidBackground):
+        bg = cls()
+        assert bg.playback_speed_scale() == pytest.approx(1.0)
+
+        # 暂停：单步平滑下降（不瞬跳）
+        bg.set_playback_active(False)
+        first_step = bg._step_speed_scale(0.05)
+        scale_after_one = bg.playback_speed_scale()
+        assert bg._PAUSED_SPEED_SCALE < scale_after_one < 1.0
+        assert 0.0 < first_step < 0.05
+
+        # 持续约 3 秒后收敛到 _PAUSED_SPEED_SCALE（极慢漂移）
+        for _ in range(60):
+            bg._step_speed_scale(0.05)
+        assert bg.playback_speed_scale() == pytest.approx(bg._PAUSED_SPEED_SCALE, abs=1e-3)
+
+        # 恢复播放：单步平滑回升，约 2 秒后回到 1.0
+        bg.set_playback_active(True)
+        bg._step_speed_scale(0.05)
+        assert bg._PAUSED_SPEED_SCALE < bg.playback_speed_scale() < 1.0
+        for _ in range(50):
+            bg._step_speed_scale(0.05)
+        assert bg.playback_speed_scale() == pytest.approx(1.0, abs=1e-3)
+
+        bg.unload()
+
+
+def test_dynamic_backgrounds_defer_gpu_rebuild_during_reparent(qapp) -> None:
+    """全屏切换 reparent 期间：prepare_for_reparent 卸载 GPU 且 showEvent 不提前同步重建。"""
+    from sopeek.ui.components.styled_fluid_background import StyledFluidBackground
+
+    for cls in (StyledAuroraBackground, StyledFluidBackground):
+        bg = cls()
+        bg.resize(240, 160)
+        bg._loaded = True
+        bg._renderer = "gpu"
+        bg._palette = [QColor("#204080")] * 5
+
+        bg.prepare_for_reparent()
+        assert bg._reparent_defer_resume is True
+        assert bg._suspended is True
+        assert bg._gpu_widget is None
+        assert bg.renderer() is None
+
+        # 模拟 showFullScreen() 期间触发 showEvent：不得同步恢复/重建 GPU
+        bg.show()
+        assert bg._reparent_defer_resume is True
+        assert bg._suspended is True
+        assert bg._gpu_widget is None
+
+        # 模拟 MainWindow ActivationChange 触发 resume_all()：同样不得抢跑绕过过渡态
+        cls.resume_all()
+        assert bg._reparent_defer_resume is True
+        assert bg._suspended is True
+        assert bg._gpu_widget is None
+
+        # 迁移完成后显式恢复：标志清除并触发重建流程
+        bg.resume_after_reparent(fade_in=True)
+        assert bg._reparent_defer_resume is False
+        assert bg._suspended is False
+        bg.unload()

@@ -270,14 +270,20 @@ def test_audio_file_loaded_defers_gpu_background_and_uses_fade_in(
 
 
 def test_dynamic_backgrounds_fade_in_scrim_smoothly_reveals_and_hides(qapp) -> None:
-    """流体与极光背景在 fade_in=True 就绪后从 alpha=1.0 平滑淡出至 0.0 并自动隐藏。"""
+    """流体与极光背景在 fade_in=True 就绪后通过纯 GPU overlay uniform 平滑淡入（零额外透明控件）。"""
 
     class _SpyGPU(QWidget):
+        def __init__(self, parent=None) -> None:
+            super().__init__(parent)
+            self.last_overlay: QColor | None = None
+
         def is_ready(self) -> bool:
             return True
 
         def update_uniforms(self, **kwargs) -> None:
-            pass
+            ov = kwargs.get("overlay_color")
+            if isinstance(ov, QColor):
+                self.last_overlay = QColor(ov)
 
     for cls in (StyledFluidBackground, StyledAuroraBackground):
         bg = cls()
@@ -285,24 +291,28 @@ def test_dynamic_backgrounds_fade_in_scrim_smoothly_reveals_and_hides(qapp) -> N
         bg.show()
         bg._loaded = True
         bg._renderer = "gpu"
-        bg._gpu_widget = _SpyGPU(bg)
+        spy = _SpyGPU(bg)
+        bg._gpu_widget = spy
         bg._palette = [QColor("#2040a0")] * 5
 
         bg._start_fade_in()
         assert bg._fade_in_active is True
-        assert bg._fade_scrim is not None
-        assert bg._fade_scrim.isVisible() is True
-        assert bg._fade_scrim.opacity() == pytest.approx(1.0)
+        # 绝不创建/显示覆盖在 QRhiWidget 之上的全屏透明 QWidget（避免 CPU 软合成卡顿）
+        assert bg._fade_scrim is None
+        assert spy.last_overlay is not None
+        assert spy.last_overlay.alpha() == 255
 
-        # 推进到一半：透明度严格介于 (0, 1)
+        # 推进到一半：overlay alpha 严格介于目标值与 255 之间
         bg._advance_fade_in(0.20)
+        mid_ov = bg._gpu_overlay_color()
+        target_ov = bg._overlay_color()
         assert bg._fade_in_active is True
-        assert 0.0 < bg._fade_scrim.opacity() < 1.0
+        assert target_ov.alpha() < mid_ov.alpha() < 255
 
-        # 推进超过总时长：淡入结束并自动隐藏遮罩（零额外开销）
+        # 推进超过总时长：淡入结束并精确回到目标压暗遮罩 alpha
         bg._advance_fade_in(0.40)
         assert bg._fade_in_active is False
-        assert bg._fade_scrim.isVisible() is False
+        assert bg._gpu_overlay_color().alpha() == target_ov.alpha()
 
         bg.unload()
 

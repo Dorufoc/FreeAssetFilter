@@ -12,9 +12,10 @@
 //   3. 双层视差微细星尘粒子：随极光流场缓慢漂移，受高频与节拍轻柔点亮；
 //   4. 光学暗角 + 电影感柔对比 + 深/浅主题半透明遮罩 + 防色带微粒。
 //
-// 编译命令：
-//   pyside6-qsb --glsl "330" --hlsl "50" -o aurora.vert.qsb aurora.vert
-//   pyside6-qsb --glsl "330" --hlsl "50" -o aurora.frag.qsb aurora.frag
+// 编译命令（务必加 -c 且确保 fxc.exe 在 PATH 中，内嵌预编译 DXBC 字节码，
+// 避免 Windows D3D11 运行期调用 D3DCompile 在主线程/GIL 下同步编译阻塞数秒）：
+//   pyside6-qsb --glsl "330" --hlsl "50" -c -o aurora.vert.qsb aurora.vert
+//   pyside6-qsb --glsl "330" --hlsl "50" -c -o aurora.frag.qsb aurora.frag
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 fragColor;

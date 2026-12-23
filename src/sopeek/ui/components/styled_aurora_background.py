@@ -194,6 +194,9 @@ class StyledAuroraBackground(QWidget):
     _PALETTE_DRIFT_VAL = 4.0
     _PALETTE_TRANSITION_DURATION_S = 0.80
     _FADE_IN_DURATION_S = 0.45
+    _PAUSED_SPEED_SCALE = 0.08
+    _SPEED_DECEL_RATE = 2.6
+    _SPEED_ACCEL_RATE = 4.5
 
     _HUE_SHIFTS = (-24, 0, 22, 46, -48)
     _SAT_MULS = (1.30, 1.38, 1.22, 1.15, 1.45)
@@ -243,6 +246,10 @@ class StyledAuroraBackground(QWidget):
         self._fade_in_active: bool = False
         self._fade_in_elapsed: float = 0.0
         self._fade_scrim: _FadeInScrim | None = None
+        self._playback_active: bool = True
+        self._speed_scale: float = 1.0
+        # 全屏/退出全屏 reparent 期间延迟恢复 GPU 管线，避免在 showFullScreen() 内同步编译着色器阻塞 UI
+        self._reparent_defer_resume: bool = False
 
         self.use_accent_theme()
 
@@ -293,6 +300,25 @@ class StyledAuroraBackground(QWidget):
     def target_fps_mode(self) -> str:
         """返回当前动态背景帧率模式（``"auto"`` / ``"120"`` / ``"60"`` / ``"45"`` / ``"30"`` / ``"15"`` / ``"static"``）。"""
         return self._fps_mode
+
+    def set_playback_active(self, active: bool) -> None:
+        """同步音频播放/暂停状态（极光流速平滑减速至极慢漂移或恢复正常速度）。"""
+        self._playback_active = bool(active)
+
+    def playback_speed_scale(self) -> float:
+        """返回当前平滑后的背景动画速度倍率（``_PAUSED_SPEED_SCALE`` ~ ``1.0``）。"""
+        return self._speed_scale
+
+    def _step_speed_scale(self, delta: float) -> float:
+        """按墙钟增量平滑推进速度倍率，返回当前帧应使用的动画时间增量。"""
+        dt = max(0.0, min(0.25, float(delta)))
+        target = 1.0 if self._playback_active else self._PAUSED_SPEED_SCALE
+        rate = self._SPEED_ACCEL_RATE if target > self._speed_scale else self._SPEED_DECEL_RATE
+        alpha = 1.0 - math.exp(-rate * dt)
+        self._speed_scale += (target - self._speed_scale) * alpha
+        if abs(target - self._speed_scale) < 1e-4:
+            self._speed_scale = target
+        return dt * self._speed_scale
 
     def set_target_fps(self, mode: str) -> None:
         """设置动态背景目标帧率（幂等）。
@@ -398,22 +424,52 @@ class StyledAuroraBackground(QWidget):
         self._static_pixmap = None
         self.update()
 
-    def resume(self, force: bool = False) -> None:
+    def prepare_for_reparent(self) -> None:
+        """在顶层窗口迁移（进入/退出分离全屏）前预先卸下 GPU 控件。"""
+        if not self._loaded:
+            return
+        self._reparent_defer_resume = True
+        self._stop_fade_in()
+        self._stop_animation()
+        self._release_gpu_widget()
+        self._suspended = True
+        self._renderer = None
+        self.update()
+
+    def resume_after_reparent(self, *, fade_in: bool = True) -> None:
+        """迁移完成后按需重建 GPU 控件并从原相位续播。"""
+        if not self._reparent_defer_resume:
+            return
+        self._reparent_defer_resume = False
+        if not self._loaded or not self.isVisible():
+            return
+        self.resume(force=True, fade_in=fade_in)
+
+    def resume(self, force: bool = False, *, fade_in: bool = False) -> None:
         """从 :meth:`suspend` 恢复，并延续冻结前的动画相位无缝续播。"""
         if not self._loaded or not self._suspended:
+            return
+        # 全屏/退出全屏 reparent 期间禁止被 MainWindow ActivationChange 的
+        # resume_all() 提前抢跑同步重建 GPU 管线（须由 resume_after_reparent 触发）。
+        if self._reparent_defer_resume:
             return
         if not force and not self.isVisible():
             return
         self._suspended = False
+        self._fade_in_pending = bool(fade_in) and self._fps_mode != "static"
         self._renderer = self._choose_renderer()
         if self._renderer == "gpu":
             self._frozen_pixmap = None
             self._start_animation()
             self._sync_gpu_widget()
+            if self._fade_in_pending:
+                self._fade_in_pending = False
+                self._start_fade_in()
         elif self._renderer == "gpu_pending":
             # 若已有冻结的 GPU 静帧，直接占位；否则由 paintEvent 用极轻量渐变占位，绝不阻塞主线程
             pass
         elif self._renderer == "cpu":
+            self._fade_in_pending = False
             self._frozen_pixmap = None
             self._bake_static_frame()
         self.update()
@@ -625,10 +681,8 @@ class StyledAuroraBackground(QWidget):
         self._refresh_for_theme()
 
     def _overlay_color(self) -> QColor:
-        """返回适配深/浅主题的半透明遮罩色（与流体背景视觉一致）。"""
-        pct = 24.0 if tm.is_dark_theme() else 22.0
-        base = tm.black if tm.is_dark_theme() else tm.white
-        return tm.alpha_of(base, pct)
+        """统一使用深色压暗遮罩（24% 黑），确保浅/深主题下白色前景文字都清晰可读。"""
+        return tm.alpha_of(tm.black, 24.0)
 
     def _refresh_for_theme(self) -> None:
         if self._mode == "accent":
@@ -777,6 +831,10 @@ class StyledAuroraBackground(QWidget):
 
     def _release_gpu_widget(self) -> None:
         if self._gpu_widget is not None:
+            try:
+                self._gpu_widget.hide()
+            except RuntimeError:
+                pass
             self._gpu_widget.setParent(None)
             self._gpu_widget.deleteLater()
             self._gpu_widget = None
@@ -841,12 +899,13 @@ class StyledAuroraBackground(QWidget):
         self._latest_metrics = metrics
         self._latest_activity = activity
 
-        self._time += delta
+        anim_delta = self._step_speed_scale(delta)
+        self._time += anim_delta
         bass, mid, _treble, _pulse = metrics
-        # 累计流相：随中低频能量顺滑加速，绝不因速率变化导致相位回跳
-        self._flow_phase += delta * (0.42 + 0.55 * mid + 0.25 * bass)
+        # 累计流相：随中低频能量顺滑加速，受播放/暂停速度倍率调制，绝不回跳
+        self._flow_phase += anim_delta * (0.42 + 0.55 * mid + 0.25 * bass)
         self._palette_phase = wrap_phase(
-            self._palette_phase + self._PALETTE_BREATH_PER_SEC * delta
+            self._palette_phase + self._PALETTE_BREATH_PER_SEC * anim_delta
         )
         noise_angle = self._time * self._NOISE_ORBIT_RAD_PER_SEC
         self._noise_offset = (
@@ -865,6 +924,24 @@ class StyledAuroraBackground(QWidget):
 
         self._sync_gpu_widget()
         self._gpu_widget.update()
+
+    def _gpu_overlay_color(self) -> QColor:
+        """GPU 淡入期间在着色器内平滑过渡遮罩 alpha（零额外 QWidget 合成开销）。"""
+        target = self._overlay_color()
+        if not self._fade_in_active:
+            return target
+        duration = max(0.05, float(self._FADE_IN_DURATION_S))
+        t = max(0.0, min(1.0, self._fade_in_elapsed / duration))
+        inv = 1.0 - t
+        eased = 1.0 - inv * inv * inv
+        base = self._palette[3] if len(self._palette) > 3 else target
+        start = QColor(
+            max(0, min(255, int(round(base.red() * 0.42)))),
+            max(0, min(255, int(round(base.green() * 0.42)))),
+            max(0, min(255, int(round(base.blue() * 0.42)))),
+            255,
+        )
+        return mix_rgb(start, target, eased)
 
     def _sync_gpu_widget(self) -> None:
         if self._gpu_widget is None or not self._palette:
@@ -888,7 +965,7 @@ class StyledAuroraBackground(QWidget):
             noise_offset=self._noise_offset,
             flow_phase=self._flow_phase,
             activity=self._latest_activity,
-            overlay_color=self._overlay_color(),
+            overlay_color=self._gpu_overlay_color(),
             audio_metrics=self._latest_metrics,
             palette=drifted_palette,
             spectrum=self._latest_bins,
@@ -919,34 +996,23 @@ class StyledAuroraBackground(QWidget):
     # ------------------------------------------------------------------
 
     def _start_fade_in(self) -> None:
-        """启动 GPU 极光背景渐进淡入（在轻量占位渐变之上平滑显露）。"""
+        """启动纯 GPU uniform 渐进淡入（绝不叠加全屏透明 QWidget，零 CPU 合成开销）。"""
         if self._fps_mode == "static" or self._FADE_IN_DURATION_S <= 0.0:
             self._stop_fade_in()
             return
-        if self._fade_scrim is None:
-            self._fade_scrim = _FadeInScrim(self, self._paint_placeholder_gradient)
         self._fade_in_active = True
         self._fade_in_elapsed = 0.0
-        self._fade_scrim.setGeometry(self.rect())
-        self._fade_scrim.set_opacity(1.0)
-        self._fade_scrim.show()
-        self._fade_scrim.raise_()
+        self._sync_gpu_widget()
 
     def _advance_fade_in(self, delta: float) -> None:
-        """推进渐进淡入遮罩透明度，收敛后自动隐藏。"""
+        """按墙钟增量推进淡入进度（由 _gpu_overlay_color 在着色器内完成混合）。"""
         self._fade_in_elapsed += max(0.0, min(0.25, float(delta)))
         duration = max(0.05, float(self._FADE_IN_DURATION_S))
-        t = min(1.0, self._fade_in_elapsed / duration)
-        if t >= 1.0:
+        if self._fade_in_elapsed >= duration:
             self._stop_fade_in()
-            return
-        inv = 1.0 - t
-        eased = 1.0 - inv * inv * inv
-        if self._fade_scrim is not None:
-            self._fade_scrim.set_opacity(1.0 - eased)
 
     def _stop_fade_in(self, *, destroy: bool = False) -> None:
-        """停止渐进淡入并隐藏（或销毁）遮罩控件。"""
+        """结束淡入状态。"""
         self._fade_in_active = False
         self._fade_in_elapsed = 0.0
         scrim = self._fade_scrim
@@ -962,21 +1028,109 @@ class StyledAuroraBackground(QWidget):
                 self._fade_scrim = None
 
     def _paint_placeholder_gradient(self, painter: QPainter) -> None:
-        """绘制与封面配色协调的极轻量静态线性渐变 + 主题遮罩（0 GPU 开销）。"""
+        """绘制与极光实际渲染层次和倾角一致的极轻量静态占位（0 GPU 开销）。
+
+        实机 GPU 渲染（``aurora.frag``）的视觉结构：
+        - 整体为深邃夜空基底（``c_anchor`` 压暗），顶部 0%~40% 最暗沉；
+        - 极光光带位于中下部（约 50%~80% 高度），略带水平微倾；
+        - 底部 80%~100% 迅速收束回暗谷 ``c_anchor``；
+        - 上层叠加 ``c_mid`` / ``c_primary`` / ``c_second`` 柔和薄纱与极淡
+          ``c_accent`` 中心光晕，最后套用主题半透明遮罩。
+        """
         if not self._palette:
             return
-        from PySide6.QtGui import QLinearGradient
+        from PySide6.QtGui import QLinearGradient, QRadialGradient
 
-        grad = QLinearGradient(0, 0, self.width(), self.height())
-        c_anchor = self._palette[3] if len(self._palette) > 3 else self._palette[0]
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 0.0 or h <= 0.0:
+            return
+
         c_primary = self._palette[0]
-        grad.setColorAt(0.0, c_anchor)
-        grad.setColorAt(0.65, c_primary)
-        grad.setColorAt(1.0, c_anchor)
-        painter.fillRect(self.rect(), grad)
+        c_second = self._palette[1] if len(self._palette) > 1 else c_primary
+        c_accent = self._palette[2] if len(self._palette) > 2 else c_primary
+        c_anchor = self._palette[3] if len(self._palette) > 3 else c_primary
+        c_mid = self._palette[4] if len(self._palette) > 4 else c_primary
+
+        def _scale(color: QColor, factor: float, alpha: float = 1.0) -> QColor:
+            return QColor(
+                max(0, min(255, int(round(color.red() * factor)))),
+                max(0, min(255, int(round(color.green() * factor)))),
+                max(0, min(255, int(round(color.blue() * factor)))),
+                max(0, min(255, int(round(alpha * 255.0)))),
+            )
+
+        rect = self.rect()
+
+        # 1) 深邃夜空垂直基底（垂直梯度带 ≈6.3° 极轻倾角，严格对齐着色器 rot2(-0.11)）
+        #    线性渐变等值线垂直于起止向量，故按 dy * tan(6.3°) ≈ dy * 0.11 计算水平偏移。
+        slope_tan = math.tan(0.11)
+        sky_dx = h * slope_tan
+        sky = QLinearGradient(w * 0.5 + sky_dx * 0.5, 0.0, w * 0.5 - sky_dx * 0.5, h)
+        sky.setColorAt(0.0, _scale(c_anchor, 0.42))
+        sky.setColorAt(0.38, _scale(c_anchor, 0.50))
+        sky.setColorAt(0.54, _scale(mix_rgb(c_anchor, c_mid, 0.42), 0.56))
+        sky.setColorAt(0.68, _scale(mix_rgb(c_anchor, c_primary, 0.36), 0.54))
+        sky.setColorAt(0.84, _scale(c_anchor, 0.44))
+        sky.setColorAt(1.0, _scale(c_anchor, 0.36))
+        painter.fillRect(rect, sky)
+
+        # 2) 中下部极光薄纱光带（上缘柔雾渐淡至 32%，下缘于 84% 柔收至暗谷）
+        band_y0 = h * 0.32
+        band_y1 = h * 0.90
+        band_dx = (band_y1 - band_y0) * slope_tan
+        band = QLinearGradient(
+            w * 0.5 + band_dx * 0.5,
+            band_y0,
+            w * 0.5 - band_dx * 0.5,
+            band_y1,
+        )
+        band.setColorAt(0.0, _scale(c_mid, 0.72, 0.0))
+        band.setColorAt(0.34, _scale(mix_rgb(c_mid, c_primary, 0.45), 0.80, 0.16))
+        band.setColorAt(0.58, _scale(mix_rgb(c_primary, c_second, 0.48), 0.92, 0.38))
+        band.setColorAt(0.70, _scale(mix_rgb(c_second, c_accent, 0.38), 1.00, 0.36))
+        band.setColorAt(0.86, _scale(c_anchor, 0.55, 0.05))
+        band.setColorAt(1.0, _scale(c_anchor, 0.45, 0.0))
+        painter.fillRect(rect, band)
+
+        # 3) 左右宽椭圆柔光晕，模拟极光帷幕的横向起伏与微亮核心
+        painter.save()
+        painter.translate(w * 0.24, h * 0.66)
+        painter.rotate(6.0)
+        painter.scale(2.1, 0.55)
+        halo_l = QRadialGradient(0.0, 0.0, max(w, h) * 0.28)
+        halo_l.setColorAt(0.0, _scale(mix_rgb(c_primary, c_accent, 0.42), 1.00, 0.34))
+        halo_l.setColorAt(0.45, _scale(c_primary, 0.86, 0.14))
+        halo_l.setColorAt(1.0, _scale(c_primary, 0.60, 0.0))
+        painter.fillRect(
+            int(-w * 0.5), int(-h * 1.2), int(w * 1.2), int(h * 2.4), halo_l
+        )
+        painter.restore()
+
+        painter.save()
+        painter.translate(w * 0.74, h * 0.71)
+        painter.rotate(4.0)
+        painter.scale(1.9, 0.50)
+        halo_r = QRadialGradient(0.0, 0.0, max(w, h) * 0.26)
+        halo_r.setColorAt(0.0, _scale(mix_rgb(c_second, c_accent, 0.38), 0.98, 0.30))
+        halo_r.setColorAt(0.48, _scale(c_second, 0.84, 0.12))
+        halo_r.setColorAt(1.0, _scale(c_second, 0.58, 0.0))
+        painter.fillRect(
+            int(-w * 0.5), int(-h * 1.2), int(w * 1.2), int(h * 2.4), halo_r
+        )
+        painter.restore()
+
+        # 4) 轻柔四周暗角（与着色器 vig 一致，突出主体信息区）
+        vig = QRadialGradient(w * 0.5, h * 0.52, max(w, h) * 0.68)
+        vig.setColorAt(0.0, QColor(0, 0, 0, 0))
+        vig.setColorAt(0.68, QColor(0, 0, 0, 0))
+        vig.setColorAt(1.0, QColor(0, 0, 0, 72))
+        painter.fillRect(rect, vig)
+
+        # 5) 深/浅主题半透明遮罩
         ov = self._overlay_color()
         if ov.alpha() > 0:
-            painter.fillRect(self.rect(), ov)
+            painter.fillRect(rect, ov)
 
     def resizeEvent(self, event: QResizeEvent | None = None) -> None:
         super().resizeEvent(event)
@@ -987,6 +1141,8 @@ class StyledAuroraBackground(QWidget):
 
     def showEvent(self, event: QShowEvent | None = None) -> None:
         super().showEvent(event)
+        if self._reparent_defer_resume:
+            return
         if self._suspended and self._loaded:
             self.resume(force=True)
         elif self._loaded and self._renderer == "gpu":
@@ -1037,6 +1193,8 @@ class StyledAuroraBackground(QWidget):
             if pixmap is not None and not pixmap.isNull():
                 painter.drawPixmap(self.rect(), pixmap, pixmap.rect())
         elif self._loaded and self._renderer == "gpu_pending" and self._palette:
+            self._paint_placeholder_gradient(painter)
+        elif self._loaded and self._suspended and self._palette:
             self._paint_placeholder_gradient(painter)
         elif not self._loaded and self._palette:
             # 延迟启动 GPU 动画前的轻量静态底衬（歌曲先播放 + 封面文字立显，0 卡顿）

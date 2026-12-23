@@ -236,8 +236,8 @@ def _bake_cover_shadow(
         img = Image.new("RGBA", (total_phys, total_phys), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
 
-        ambient_alpha = 118 if is_dark else 76
-        dy1 = max(2, int(round(cover_phys * 0.055)))
+        ambient_alpha = 78 if is_dark else 58
+        dy1 = max(2, int(round(cover_phys * 0.035)))
         r_box1 = [
             pad_phys,
             pad_phys + dy1,
@@ -245,13 +245,15 @@ def _bake_cover_shadow(
             pad_phys + cover_phys + dy1,
         ]
         draw.rounded_rectangle(r_box1, radius=radius_phys, fill=(0, 0, 0, ambient_alpha))
-        sigma1 = max(4.0, pad_phys * 0.42)
+        # 控制 sigma1 ≈ 0.23 * pad_phys，使 3σ（约 0.69 * pad_phys）与偏移 dy1 之和
+        # 仍小于 pad_phys（底部余量约 0.78 * pad_phys），四边柔羽化至 0 且绝不裁切。
+        sigma1 = max(3.0, pad_phys * 0.23)
         layer1 = img.filter(ImageFilter.GaussianBlur(radius=sigma1))
 
         img2 = Image.new("RGBA", (total_phys, total_phys), (0, 0, 0, 0))
         draw2 = ImageDraw.Draw(img2)
-        contact_alpha = 88 if is_dark else 50
-        dy2 = max(1, int(round(cover_phys * 0.018)))
+        contact_alpha = 52 if is_dark else 38
+        dy2 = max(1, int(round(cover_phys * 0.012)))
         r_box2 = [
             pad_phys + max(1, int(round(dpr))),
             pad_phys + dy2,
@@ -259,7 +261,7 @@ def _bake_cover_shadow(
             pad_phys + cover_phys + dy2,
         ]
         draw2.rounded_rectangle(r_box2, radius=radius_phys, fill=(0, 0, 0, contact_alpha))
-        sigma2 = max(2.0, pad_phys * 0.16)
+        sigma2 = max(1.5, pad_phys * 0.11)
         layer2 = img2.filter(ImageFilter.GaussianBlur(radius=sigma2))
 
         merged = Image.alpha_composite(layer1, layer2)
@@ -277,10 +279,10 @@ def _bake_cover_shadow(
     try:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
-        base_alpha = 20 if is_dark else 12
+        base_alpha = 14 if is_dark else 10
         for step in range(5, 0, -1):
-            spread = step * (pad_phys * 0.14)
-            dy = step * (pad_phys * 0.06)
+            spread = step * (pad_phys * 0.10)
+            dy = step * (pad_phys * 0.04)
             alpha = int(base_alpha * (6 - step) / 5)
             painter.setBrush(QColor(0, 0, 0, alpha))
             rect = QRectF(
@@ -803,13 +805,13 @@ class StyledMusicInfoPanel(QWidget):
             self._cover_px,
             dpr,
             self._cover_radius(),
-            tm.is_dark_theme(),
+            True,
         )
         self._baked_dpr = dpr
 
     def _ensure_shadow(self) -> None:
         dpr = max(1.0, float(self.devicePixelRatioF()))
-        is_dark = tm.is_dark_theme()
+        is_dark = True
         key = (self._cover_px, self._shadow_pad, round(dpr * 100), is_dark)
         if key == self._shadow_key and self._shadow_pixmap is not None:
             return
@@ -955,19 +957,12 @@ class StyledMusicInfoPanel(QWidget):
     ) -> None:
         if opacity <= 0.004:
             return
-        is_dark = tm.is_dark_theme()
-        if is_dark:
-            title_color = QColor(255, 255, 255, 246)
-            artist_color = QColor(255, 255, 255, 200)
-            album_color = QColor(255, 255, 255, 142)
-            shadow_color = QColor(0, 0, 0, 78)
-            shadow_dy = 1.5
-        else:
-            title_color = QColor(17, 20, 27, 242)
-            artist_color = QColor(17, 20, 27, 184)
-            album_color = QColor(17, 20, 27, 132)
-            shadow_color = QColor(255, 255, 255, 96)
-            shadow_dy = 1.0
+        # 音频动态背景统一采用深色压暗方案：无论深/浅主题均使用高对比白色字体与轻柔暗影。
+        title_color = QColor(255, 255, 255, 246)
+        artist_color = QColor(255, 255, 255, 200)
+        album_color = QColor(255, 255, 255, 142)
+        shadow_color = QColor(0, 0, 0, 78)
+        shadow_dy = 1.5
 
         t_fm = QFontMetrics(self._title_font)
         a_fm = QFontMetrics(self._artist_font)

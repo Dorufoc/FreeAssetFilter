@@ -475,10 +475,12 @@ class VideoPlayerLayout(QWidget):
 
     close_requested = Signal()
 
-    #: 音频起播后错峰拉起 GPU 动态背景的延迟（毫秒），让歌曲先出声、封面与文字先就位
-    _AUDIO_BG_DEFER_MS: int = 180
+    #: 音频起播后错峰拉起 GPU 动态背景的延迟（毫秒），确保音频先流畅出声、封面与文字先就位
+    _AUDIO_BG_DEFER_MS: int = 400
+    #: 全屏/退出全屏迁移完成后错峰恢复 GPU 动态背景的延迟（毫秒），避免与窗口动画抢主线程
+    _REPARENT_BG_DEFER_MS: int = 400
     #: 极光模式下音频起播后错峰启动频谱预生成的延迟（毫秒），避开起播与 GPU 管线初始化峰值
-    _SPECTRUM_DEFER_MS: int = 350
+    _SPECTRUM_DEFER_MS: int = 500
 
     def __init__(
         self,
@@ -2091,6 +2093,13 @@ class VideoPlayerLayout(QWidget):
             if duration > 0:
                 self._player_bar.sync_playback(position, duration)
 
+    def _sync_audio_background_playback(self, playing: bool) -> None:
+        """同步音频播放/暂停状态到流体与极光动态背景（平滑减速/恢复流速）。"""
+        active = bool(playing)
+        for bg in (self._fluid_background, self._aurora_background):
+            if bg is not None and hasattr(bg, "set_playback_active"):
+                bg.set_playback_active(active)
+
     def _on_state_changed(self, state: MPVState) -> None:
         """MPV 状态变化 → 更新暂停/播放按钮（媒体就绪前忽略预热期状态）。"""
         if not self._media_ready:
@@ -2098,6 +2107,7 @@ class VideoPlayerLayout(QWidget):
         is_playing = state.is_playing and not state.is_paused
         self._player_bar.set_clock_paused(self._is_mpv_clock_stalled())
         self._player_bar.set_playing(is_playing)
+        self._sync_audio_background_playback(is_playing)
 
     def _on_buffering_changed(self, is_buffering: bool) -> None:
         """MPV 缓存缓冲状态变化 → 显示/隐藏「正在缓冲…」圆环并同步时钟冻结。
@@ -2173,11 +2183,13 @@ class VideoPlayerLayout(QWidget):
         """播放/暂停按钮点击"""
         if not self._media_ready or not self._mpv_manager:
             self._player_bar.set_playing(False)
+            self._sync_audio_background_playback(False)
             return
         if playing:
             self._mpv_manager.play(component_id=self._component_id)
         else:
             self._mpv_manager.pause(component_id=self._component_id)
+        self._sync_audio_background_playback(bool(playing))
 
     def _on_progress_seek(self, value: float) -> None:
         """进度条拖动 — 以 120ms 节流向 mpv 发送实时预览 seek。
@@ -2451,6 +2463,54 @@ class VideoPlayerLayout(QWidget):
         else:
             self._exit_fullscreen()
 
+    def _active_audio_background(self) -> Optional[QWidget]:
+        """返回当前音频模式下处于激活状态的动态背景控件（流体或极光）。"""
+        if self._audio_background_effect == "fluid":
+            return self._fluid_background
+        if self._audio_background_effect == "aurora":
+            return self._aurora_background
+        return None
+
+    def _prepare_audio_bg_for_reparent(self) -> Optional[QWidget]:
+        """进入/退出全屏前取消在途延迟加载并卸下 GPU 动态背景，立即切换为静态渐变过渡。"""
+        self._cancel_deferred_audio_background()
+        self._reparent_resume_token = getattr(self, "_reparent_resume_token", 0) + 1
+        if not self._current_media_is_audio:
+            return None
+        bg = self._active_audio_background()
+        if bg is not None and hasattr(bg, "prepare_for_reparent"):
+            bg.prepare_for_reparent()
+            return bg
+        return None
+
+    def _schedule_audio_bg_resume_after_reparent(self, bg: Optional[QWidget]) -> None:
+        """全屏切换完成并稳定播放后，错峰重建 GPU 动态背景并从着色器内平滑淡入。"""
+        if bg is None:
+            return
+        token = getattr(self, "_reparent_resume_token", 0) + 1
+        self._reparent_resume_token = token
+
+        def _resume() -> None:
+            from shiboken6 import isValid as _isValid
+
+            if token != getattr(self, "_reparent_resume_token", 0):
+                return
+            if not _isValid(self) or not _isValid(bg):
+                return
+            if self._active_audio_background() is not bg or not self._current_media_is_audio:
+                return
+            if getattr(bg, "_loaded", False):
+                if hasattr(bg, "resume_after_reparent"):
+                    bg.resume_after_reparent(fade_in=True)
+            elif self.is_audio_mode:
+                bg.load(fade_in=True)
+                if bg is self._fluid_background:
+                    self._fluid_background_loaded = True
+                elif bg is self._aurora_background:
+                    self._aurora_background_loaded = True
+
+        QTimer.singleShot(self._REPARENT_BG_DEFER_MS, _resume)
+
     def _enter_fullscreen(self) -> None:
         """分离到独立 frameless 全屏窗口。"""
         if self._fullscreen_host is None:
@@ -2465,6 +2525,9 @@ class VideoPlayerLayout(QWidget):
             self._fullscreen_host.activated_changed.connect(
                 self._on_fullscreen_host_active_changed
             )
+        # 在 attach()/showFullScreen() 前卸下 GPU 动态背景，避免新顶层窗口同步
+        # 调用 QRhiGraphicsPipeline.create() 长时间阻塞 UI 线程。
+        deferred_bg = self._prepare_audio_bg_for_reparent()
         # attach() 会 reparent 本控件并触发 hideEvent；必须屏蔽其中的
         # stop_playback（否则音频页会停在加载遮罩、流体丢失）。
         self._suppress_hide_stop = True
@@ -2499,12 +2562,14 @@ class VideoPlayerLayout(QWidget):
             # 焦点守卫：全屏宿主失焦时禁止鼠标唤出浮动控制栏
             self._player_bar.set_float_focus_guard(self._allow_floating_bar_show)
         self._fullscreen = True
+        self._schedule_audio_bg_resume_after_reparent(deferred_bg)
 
     def _exit_fullscreen(self) -> None:
         """退出全屏：还原回主窗口内嵌布局。"""
         if self._fullscreen_host is None:
             self._fullscreen = False
             return
+        deferred_bg = self._prepare_audio_bg_for_reparent()
         self._player_bar.exit_floating_mode()
         self._player_bar.set_float_focus_guard(None)
         # 同步控制栏全屏按钮状态（退出全屏 → 显示全屏图标），
@@ -2525,6 +2590,7 @@ class VideoPlayerLayout(QWidget):
         # 预热控件随宿主一起销毁，清引用避免后续误用失效包装器
         self._fullscreen_rhi_prewarm = None
         self._fullscreen = False
+        self._schedule_audio_bg_resume_after_reparent(deferred_bg)
 
     def _allow_floating_bar_show(self) -> bool:
         """浮动控制栏可见性守卫回调。
@@ -2637,6 +2703,7 @@ class VideoPlayerLayout(QWidget):
         stalled = self._is_mpv_clock_stalled() or (not is_playing)
         self._player_bar.set_clock_paused(stalled)
         self._player_bar.set_playing(is_playing)
+        self._sync_audio_background_playback(is_playing)
         if duration is not None and duration > 0:
             pos = float(resumed.get("position") or 0.0) if resumed else float(position or 0.0)
             self._duration = duration
@@ -2692,6 +2759,7 @@ class VideoPlayerLayout(QWidget):
             debug("文件被 loadfile 替换（REDIRECT），跳过 overlay 切换")
             return
         self._player_bar.set_playing(False)
+        self._sync_audio_background_playback(False)
         if self._fullscreen:
             self._player_bar.reveal_float_bar()
         debug(f"播放结束, 原因码: {reason}")

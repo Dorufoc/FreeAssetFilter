@@ -197,6 +197,11 @@ class StyledFluidBackground(QWidget):
     _PALETTE_TRANSITION_DURATION_S = 0.80
     #: GPU 背景首次就绪时的渐进淡入时长（秒）。
     _FADE_IN_DURATION_S = 0.45
+    #: 音频暂停时保留的极慢呼吸流速比例（8%，既明显减速又保持画面鲜活）。
+    _PAUSED_SPEED_SCALE = 0.08
+    #: 播放→暂停减速 / 暂停→播放恢复的指数平滑速率（1/s，帧率无关）。
+    _SPEED_DECEL_RATE = 2.6
+    _SPEED_ACCEL_RATE = 4.5
 
     # Parameters for analogous palette generation from a single seed color.
     # Tuned for Apple Music-like backgrounds: high saturation, deep-to-mid
@@ -275,6 +280,11 @@ class StyledFluidBackground(QWidget):
         self._fade_in_active: bool = False
         self._fade_in_elapsed: float = 0.0
         self._fade_scrim: _FadeInScrim | None = None
+        # 播放/暂停速度缩放（默认播放态 1.0，暂停时平滑减速到 _PAUSED_SPEED_SCALE）
+        self._playback_active: bool = True
+        self._speed_scale: float = 1.0
+        # 全屏/退出全屏 reparent 期间延迟恢复 GPU 管线，避免在 showFullScreen() 内同步编译着色器阻塞 UI
+        self._reparent_defer_resume: bool = False
         self.use_accent_theme()
 
     # ------------------------------------------------------------------
@@ -416,6 +426,25 @@ class StyledFluidBackground(QWidget):
         """返回当前动态背景帧率模式（``"auto"`` / ``"120"`` / ``"60"`` / ``"45"`` / ``"30"`` / ``"15"`` / ``"static"``）。"""
         return self._fps_mode
 
+    def set_playback_active(self, active: bool) -> None:
+        """同步音频播放/暂停状态（背景流速平滑减速至极慢漂移或恢复正常速度）。"""
+        self._playback_active = bool(active)
+
+    def playback_speed_scale(self) -> float:
+        """返回当前平滑后的背景动画速度倍率（``_PAUSED_SPEED_SCALE`` ~ ``1.0``）。"""
+        return self._speed_scale
+
+    def _step_speed_scale(self, delta: float) -> float:
+        """按墙钟增量平滑推进速度倍率，返回当前帧应使用的动画时间增量。"""
+        dt = max(0.0, min(0.25, float(delta)))
+        target = 1.0 if self._playback_active else self._PAUSED_SPEED_SCALE
+        rate = self._SPEED_ACCEL_RATE if target > self._speed_scale else self._SPEED_DECEL_RATE
+        alpha = 1.0 - math.exp(-rate * dt)
+        self._speed_scale += (target - self._speed_scale) * alpha
+        if abs(target - self._speed_scale) < 1e-4:
+            self._speed_scale = target
+        return dt * self._speed_scale
+
     def set_target_fps(self, mode: str) -> None:
         """设置动态背景目标帧率（幂等）。
 
@@ -544,28 +573,64 @@ class StyledFluidBackground(QWidget):
         self._static_pixmap = None
         self.update()
 
-    def resume(self, force: bool = False) -> None:
+    def prepare_for_reparent(self) -> None:
+        """在顶层窗口迁移（进入/退出分离全屏）前预先卸下 GPU 控件。
+
+        避免新窗口 ``showFullScreen()`` 期间同步触发 ``QRhiGraphicsPipeline.create()``
+        长时间阻塞主线程；期间由轻量静态渐变占位，迁移后调用
+        :meth:`resume_after_reparent` 错峰重建并淡入。
+        """
+        if not self._loaded:
+            return
+        self._reparent_defer_resume = True
+        self._stop_fade_in()
+        self._stop_animation()
+        self._release_gpu_widget()
+        self._suspended = True
+        self._renderer = None
+        self.update()
+
+    def resume_after_reparent(self, *, fade_in: bool = True) -> None:
+        """迁移完成后按需重建 GPU 控件并从原相位续播。"""
+        if not self._reparent_defer_resume:
+            return
+        self._reparent_defer_resume = False
+        if not self._loaded or not self.isVisible():
+            return
+        self.resume(force=True, fade_in=fade_in)
+
+    def resume(self, force: bool = False, *, fade_in: bool = False) -> None:
         """从 :meth:`suspend` 恢复（P7.4）：重选渲染器并从原相位续播。
 
         Args:
             force: 为 True 时跳过可见性检查（供 ``showEvent`` 在控件即将
                 显示时调用）；默认 False 时隐藏控件不恢复渲染，避免音频
                 背景已切换为封面模式后仍被全局恢复链路重新启动动画。
+            fade_in: 为 True（且非静止模式）时，GPU 就绪后平滑淡入。
         """
         if not self._loaded or not getattr(self, "_suspended", False):
+            return
+        # 全屏/退出全屏 reparent 期间禁止被 MainWindow ActivationChange 的
+        # resume_all() 提前抢跑同步重建 GPU 管线（须由 resume_after_reparent 触发）。
+        if self._reparent_defer_resume:
             return
         if not force and not self.isVisible():
             return
         self._suspended = False
+        self._fade_in_pending = bool(fade_in) and self._fps_mode != "static"
         self._renderer = self._choose_renderer()
         if self._renderer == "gpu":
             self._frozen_pixmap = None
             self._start_animation()
             self._sync_gpu_widget()
+            if self._fade_in_pending:
+                self._fade_in_pending = False
+                self._start_fade_in()
         elif self._renderer == "gpu_pending":
             # 保留冻结的 GPU 静帧做无缝过渡，不拉起 CPU 重绘
             pass
         elif self._renderer == "cpu":
+            self._fade_in_pending = False
             self._frozen_pixmap = None
             self._bake_static_frame()
         self.update()
@@ -946,6 +1011,10 @@ class StyledFluidBackground(QWidget):
     def _release_gpu_widget(self) -> None:
         """Destroy the GPU child widget if it exists."""
         if self._gpu_widget is not None:
+            try:
+                self._gpu_widget.hide()
+            except RuntimeError:
+                pass
             self._gpu_widget.setParent(None)
             self._gpu_widget.deleteLater()
             self._gpu_widget = None
@@ -1016,8 +1085,11 @@ class StyledFluidBackground(QWidget):
         new_palette_phase = wrap_phase(
             state.palette_phase + self._PALETTE_BREATH_PER_SEC * delta
         )
+        # 注意：blob_phases 不能 wrap_phase 到 [0, 1)，否则在 _sync_gpu_widget 中
+        # 乘以非整数 Lissajous Y 频率（freq_y=0.77/1.23/0.83/1.17）时，每次回绕
+        # 都会导致 angle_y 突变并让对应色团在单帧内瞬移 17%~31% 屏高。
         new_blob_phases = tuple(
-            wrap_phase(phase + blob["speed"] * delta)
+            phase + blob["speed"] * delta
             for phase, blob in zip(state.blob_phases, self._FLUID_BLOBS)
         )
 
@@ -1064,10 +1136,11 @@ class StyledFluidBackground(QWidget):
         self._last_tick_wall = now
         delta = elapsed
         self._tick_count += 1
+        anim_delta = self._step_speed_scale(delta)
         if self._time_state is None:
             self._time_state = self._create_time_state()
         else:
-            self._time_state = self._advance_time_state(self._time_state, delta)
+            self._time_state = self._advance_time_state(self._time_state, anim_delta)
         if self._transition_from is not None:
             self._transition_elapsed += max(0.0, min(0.25, float(delta)))
             if self._transition_elapsed >= self._transition_duration:
@@ -1077,6 +1150,24 @@ class StyledFluidBackground(QWidget):
             self._advance_fade_in(delta)
         self._sync_gpu_widget()
         self._gpu_widget.update()
+
+    def _gpu_overlay_color(self) -> QColor:
+        """GPU 淡入期间在着色器内平滑过渡遮罩 alpha（零额外 QWidget 合成开销）。"""
+        target = self._overlay_color()
+        if not self._fade_in_active:
+            return target
+        duration = max(0.05, self._fade_in_duration())
+        t = max(0.0, min(1.0, self._fade_in_elapsed / duration))
+        inv = 1.0 - t
+        eased = 1.0 - inv * inv * inv
+        base = self._palette[3] if len(self._palette) > 3 else target
+        start = QColor(
+            max(0, min(255, int(round(base.red() * 0.42)))),
+            max(0, min(255, int(round(base.green() * 0.42)))),
+            max(0, min(255, int(round(base.blue() * 0.42)))),
+            255,
+        )
+        return mix_rgb(start, target, eased)
 
     def _sync_gpu_widget(self) -> None:
         """Upload the current animation state to the GPU shader widget."""
@@ -1132,7 +1223,7 @@ class StyledFluidBackground(QWidget):
             blob_radii=blob_radii,
             blob_colors=blob_colors,
             noise_offset=state.noise_offset,
-            overlay_color=self._overlay_color(),
+            overlay_color=self._gpu_overlay_color(),
         )
 
     # ------------------------------------------------------------------
@@ -1140,15 +1231,8 @@ class StyledFluidBackground(QWidget):
     # ------------------------------------------------------------------
 
     def _overlay_color(self) -> QColor:
-        """Return the translucent overlay colour for the current theme.
-
-        Dark mode applies a ~30% black overlay; light mode applies a ~25%
-        white overlay. This mimics the darkening/lightening scrim used by
-        Apple Music-style fluid backgrounds so text remains readable.
-        """
-        pct = 30.0 if tm.is_dark_theme() else 25.0
-        base = tm.black if tm.is_dark_theme() else tm.white
-        return tm.alpha_of(base, pct)
+        """统一使用深色压暗遮罩（30% 黑），确保浅/深主题下白色前景文字都清晰可读。"""
+        return tm.alpha_of(tm.black, 30.0)
 
     def _refresh_for_theme(self) -> None:
         """Rebuild palette/overlay as needed and refresh the active renderer.
@@ -1222,38 +1306,26 @@ class StyledFluidBackground(QWidget):
     # ------------------------------------------------------------------
 
     def _start_fade_in(self) -> None:
-        """启动 GPU 动态背景渐进淡入（在轻量占位渐变之上平滑显露）。"""
+        """启动纯 GPU uniform 渐进淡入（绝不叠加全屏透明 QWidget，零 CPU 合成开销）。"""
         if self._fps_mode == "static" or self._fade_in_duration() <= 0.0:
             self._stop_fade_in()
             return
-        if self._fade_scrim is None:
-            self._fade_scrim = _FadeInScrim(self, self._paint_placeholder_gradient)
         self._fade_in_active = True
         self._fade_in_elapsed = 0.0
-        self._fade_scrim.setGeometry(self.rect())
-        self._fade_scrim.set_opacity(1.0)
-        self._fade_scrim.show()
-        self._fade_scrim.raise_()
+        self._sync_gpu_widget()
 
     def _fade_in_duration(self) -> float:
         return float(self._FADE_IN_DURATION_S)
 
     def _advance_fade_in(self, delta: float) -> None:
-        """按墙钟增量推进渐进淡入遮罩透明度，收敛后自动隐藏。"""
+        """按墙钟增量推进淡入进度（由 _gpu_overlay_color 在着色器内完成混合）。"""
         self._fade_in_elapsed += max(0.0, min(0.25, float(delta)))
         duration = max(0.05, self._fade_in_duration())
-        t = min(1.0, self._fade_in_elapsed / duration)
-        if t >= 1.0:
+        if self._fade_in_elapsed >= duration:
             self._stop_fade_in()
-            return
-        # ease-out cubic：先快后柔，淡入自然顺眼
-        inv = 1.0 - t
-        eased = 1.0 - inv * inv * inv
-        if self._fade_scrim is not None:
-            self._fade_scrim.set_opacity(1.0 - eased)
 
     def _stop_fade_in(self, *, destroy: bool = False) -> None:
-        """停止渐进淡入并隐藏（或销毁）遮罩控件。"""
+        """结束淡入状态。"""
         self._fade_in_active = False
         self._fade_in_elapsed = 0.0
         scrim = self._fade_scrim
@@ -1318,6 +1390,9 @@ class StyledFluidBackground(QWidget):
         super().showEvent(event)
         # 被挂起（最小化/失焦/切到封面背景）后重新显示：先强制恢复，
         # 否则 _ensure_gpu_renderer_after_show 会因 _suspended 直接返回。
+        # 全屏 reparent 期间由 resume_after_reparent 错峰触发，不在 showEvent 同步编译管线。
+        if self._reparent_defer_resume:
+            return
         if self._suspended and self._loaded:
             self.resume(force=True)
         elif self._loaded and self._renderer == "gpu":
@@ -1381,6 +1456,8 @@ class StyledFluidBackground(QWidget):
             if pixmap is not None and not pixmap.isNull():
                 painter.drawPixmap(self.rect(), pixmap, pixmap.rect())
         elif self._loaded and self._renderer == "gpu_pending" and self._palette:
+            self._paint_placeholder_gradient(painter)
+        elif self._loaded and self._suspended and self._palette:
             self._paint_placeholder_gradient(painter)
         elif not self._loaded and self._palette:
             # 延迟启动 GPU 动画前的轻量静态底衬（歌曲先播放 + 封面文字立显，0 卡顿）
