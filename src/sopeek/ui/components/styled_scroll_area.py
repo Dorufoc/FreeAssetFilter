@@ -1636,7 +1636,9 @@ class _WheelSmoothScrollFilter(QObject):
         self._last_tick_time = time.perf_counter()
         if _frame_scheduler is not None:
             try:
-                _frame_scheduler.subscribe(
+                scheduler = _frame_scheduler()
+                scheduler.request_high_rate(self)
+                scheduler.subscribe(
                     self._tick_id,
                     self._on_frame_tick,
                     hz=None,
@@ -1659,7 +1661,9 @@ class _WheelSmoothScrollFilter(QObject):
         self._tick_active = False
         if _frame_scheduler is not None:
             try:
-                _frame_scheduler.unsubscribe(self._tick_id)
+                scheduler = _frame_scheduler()
+                scheduler.unsubscribe(self._tick_id)
+                scheduler.release_high_rate(self)
             except Exception:  # noqa: BLE001
                 pass
         if self._fallback_timer is not None:

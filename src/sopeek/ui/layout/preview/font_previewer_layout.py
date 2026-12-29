@@ -178,14 +178,14 @@ _RETIRED_FONT_THREADS: list["FontLoadThread"] = []
 
 
 class FontLoadThread(QThread):
-    """字体加载后台线程。
+    """字体加载后台线程（仅执行磁盘字节读取，QFontDatabase 注册回 GUI 主线程完成）。
 
-    通过 QFontDatabase.addApplicationFont 在后台加载字体文件，并使用
-    request_id 机制支持取消旧请求。成功时发射 ``(request_id, True,
-    font_family, font_id)``；失败时发射 ``(request_id, error_msg)``。
+    使用 request_id 机制支持取消旧请求。后台读取完成后发射 ``data_ready(request_id, data)``；
+    失败时发射 ``error(request_id, error_msg)``。保留 ``finished`` 信号定义兼容旧连接。
     """
 
     finished = Signal(int, bool, str, int)
+    data_ready = Signal(int, bytes)
     error = Signal(int, str)
     #: run() 即将返回时发射（自定义 ``finished`` 已占用 QThread.finished 的
     #: 名字，无法直接连接基类信号；此信号用于线程对象的安全回收）。
@@ -240,22 +240,20 @@ class FontLoadThread(QThread):
                     self.error.emit(request_id, f"字体文件不存在: {file_path}")
                     return
 
-                # 加载字体文件
-                font_id = QFontDatabase.addApplicationFont(file_path)
+                # 仅在后台线程执行磁盘 I/O；QFontDatabase 属于 GUI 线程专属 API，
+                # 回主线程后再调用 addApplicationFontFromData，避免 DirectWrite 竞态与句柄泄漏。
+                with open(file_path, "rb") as fh:
+                    font_bytes = fh.read()
 
-                if font_id == -1:
-                    self.error.emit(request_id, "无法加载字体文件，可能格式不支持")
+                with QMutexLocker(self._mutex):
+                    if self._abort:
+                        return
+
+                if not font_bytes:
+                    self.error.emit(request_id, "字体文件为空")
                     return
 
-                # 获取字体族名称
-                font_families = QFontDatabase.applicationFontFamilies(font_id)
-
-                if not font_families:
-                    self.error.emit(request_id, "无法获取字体族名称")
-                    return
-
-                font_family = font_families[0]
-                self.finished.emit(request_id, True, font_family, font_id)
+                self.data_ready.emit(request_id, font_bytes)
 
             except Exception as e:  # noqa: BLE001
                 self.error.emit(request_id, f"加载字体失败: {e!s}")
@@ -1325,6 +1323,7 @@ class FontPreviewerLayout(QWidget):
         thread = FontLoadThread()
         thread.set_file(self._current_file)
         thread.set_request_id(self._load_request_id)
+        thread.data_ready.connect(self._on_font_data_ready)
         thread.finished.connect(self._on_font_loaded)
         thread.error.connect(self._on_load_error)
         self._load_thread = thread
@@ -1337,15 +1336,40 @@ class FontPreviewerLayout(QWidget):
         if thread is None:
             return
         self._load_thread = None
-        try:
-            thread.finished.disconnect(self._on_font_loaded)
-        except (RuntimeError, TypeError):
-            pass
-        try:
-            thread.error.disconnect(self._on_load_error)
-        except (RuntimeError, TypeError):
-            pass
+        for sig, slot in (
+            (thread.data_ready, self._on_font_data_ready),
+            (thread.finished, self._on_font_loaded),
+            (thread.error, self._on_load_error),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
         thread.abort()
+
+    def _on_font_data_ready(self, request_id: int, font_bytes: bytes) -> None:
+        """主线程注册字体字节到 QFontDatabase（杜绝跨线程调用与句柄泄漏）。"""
+        thread = self.sender()
+        if isinstance(thread, FontLoadThread) and self._load_thread is thread:
+            self._load_thread = None
+
+        if request_id != self._load_request_id:
+            return
+
+        from PySide6.QtCore import QByteArray
+
+        font_id = QFontDatabase.addApplicationFontFromData(QByteArray(font_bytes))
+        if font_id == -1:
+            self._on_load_error(request_id, "无法加载字体文件，可能格式不支持")
+            return
+
+        font_families = QFontDatabase.applicationFontFamilies(font_id)
+        if not font_families:
+            QFontDatabase.removeApplicationFont(font_id)
+            self._on_load_error(request_id, "无法获取字体族名称")
+            return
+
+        self._on_font_loaded(request_id, True, font_families[0], font_id)
 
     def _on_font_loaded(
         self,

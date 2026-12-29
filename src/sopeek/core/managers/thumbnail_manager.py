@@ -2016,6 +2016,25 @@ class ThumbnailManager:
             warning(f"透明缩略图原生链路失败: {file_path}, {e}")
             return None, STATUS_INTERNAL
 
+    @staticmethod
+    def _write_bytes_atomic(target_path: str, data: bytes) -> None:
+        """原子写入缩略图字节（同目录临时文件 + os.replace），防止并发读到半截损坏缓存。"""
+        import tempfile
+
+        parent = os.path.dirname(target_path) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".spk_thumb_", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp_path, target_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
     def _run_native_generation_chain(self, file_path: str, thumbnail_path: str) -> tuple[str | None, int]:
         """执行三级原生生成链并透传最终状态码。
 
@@ -2044,18 +2063,21 @@ class ThumbnailManager:
             )
             if jpg_bytes:
                 increment_perf_counter("thumbnail.create_native_thumbnail", "jpg_direct")
-                with open(thumbnail_path, "wb") as f:
-                    f.write(jpg_bytes)
+                self._write_bytes_atomic(thumbnail_path, jpg_bytes)
                 return thumbnail_path, STATUS_OK
 
-            # 回退到 Rust JPEG 输出（兼容别名接口）
+            # 确定性失败（-1 非法参数 / -2 解码失败 / -3 不存在 / -6 不支持 / -7 超限）立即短路，
+            # 避免对同一坏文件重复触发 generate_jpeg（同函数）与 generate_rgba（3x 浪费）。
+            if jpg_status in (-1, -2, -3, -6, -7):
+                return None, jpg_status
+
+            # 回退到 Rust JPEG 输出（仅在瞬时/内部错误时兼容别名接口）
             jpeg_bytes, jpeg_status = self._rust_bridge.generate_jpeg_with_status(
                 file_path, dpi_scaled_size, dpi_scaled_size
             )
             if jpeg_bytes:
                 increment_perf_counter("thumbnail.create_native_thumbnail", "jpeg_direct")
-                with open(thumbnail_path, "wb") as f:
-                    f.write(jpeg_bytes)
+                self._write_bytes_atomic(thumbnail_path, jpeg_bytes)
                 return thumbnail_path, STATUS_OK
 
             # 回退到 RGBA 路径
@@ -2210,16 +2232,30 @@ class ThumbnailManager:
                 oldest_cache.clear()
 
     def release_caches(self) -> None:
-        """释放视频帧与 SVG 渲染缓存（内存压力兜底，P7.3）。"""
+        """释放视频帧、SVG 渲染与 Rust 缩略图原生内存缓存（内存压力兜底，P7.3）。"""
         with self._frame_cache_lock:
             for cache in self._frame_caches.values():
                 cache.clear()
             self._frame_caches.clear()
         try:
             with self._svg_cache_lock:
+                for entry in self._svg_render_cache.values():
+                    img = getattr(entry, "image", None)
+                    if img is not None:
+                        try:
+                            img.close()
+                        except Exception:  # noqa: BLE001
+                            pass
                 self._svg_render_cache.clear()
         except Exception:  # noqa: BLE001 - 缓存结构缺失时跳过
             pass
+        # 同步清理 200~320 MiB 的 Rust 原生缩略图内存缓存
+        bridge = getattr(self, "_rust_bridge", None)
+        if bridge is not None:
+            try:
+                bridge.clear_cache()
+            except Exception:  # noqa: BLE001
+                pass
 
     def release_frame_cache(self, keep_path: str = "") -> int:
         """释放除 ``keep_path`` 外的全部视频帧组（P7.3，切文件即释放上一组）。
@@ -2735,18 +2771,38 @@ class ThumbnailManager:
 
         try:
             if suffix in self.RAW_FORMATS:
-                # RAW格式
+                # RAW 快路径：优先提取相机内嵌 JPEG 预览（2~5ms，比全量 Demosaic 快 50~100x），
+                # 无内嵌预览或失败时再回退 rawpy.postprocess(half_size=True)。
                 try:
-                    img = load_raw_image(
-                        file_path,
-                        half_size=True,
-                        use_camera_wb=True,
-                        no_auto_bright=True,
-                        output_bps=8,
-                    )
+                    import io as _io
+                    import rawpy as _rawpy
+
+                    with _rawpy.imread(file_path) as _raw:
+                        try:
+                            thumb = _raw.extract_thumb()
+                            if thumb.format == _rawpy.ThumbFormat.JPEG and thumb.data:
+                                with Image.open(_io.BytesIO(thumb.data)) as _thumb_img:
+                                    img = normalize_pil_image(_thumb_img)
+                        except Exception:  # noqa: BLE001
+                            img = None
                 except ImportError:
                     warning(f"rawpy未安装，无法加载RAW: {file_path}")
                     return None, False
+                except Exception:  # noqa: BLE001
+                    img = None
+
+                if img is None:
+                    try:
+                        img = load_raw_image(
+                            file_path,
+                            half_size=True,
+                            use_camera_wb=True,
+                            no_auto_bright=True,
+                            output_bps=8,
+                        )
+                    except ImportError:
+                        warning(f"rawpy未安装，无法加载RAW: {file_path}")
+                        return None, False
             elif suffix in ('.avif', '.heic', '.heif'):
                 # AVIF/HEIC/HEIF 格式（T2 门控容器；jp2 由 Pillow 原生支持走通用分支）
                 try:
@@ -3226,20 +3282,21 @@ def _run_batch_video_thumbnail_subprocess(file_path: str, dpi_scale: float, pref
 _thumbnail_manager = None
 
 
-def get_thumbnail_manager(dpi_scale: float = 1.0) -> ThumbnailManager:
+def get_thumbnail_manager(dpi_scale: float | None = None) -> ThumbnailManager:
     """
     获取全局缩略图管理器实例
 
     Args:
-        dpi_scale: DPI缩放因子
+        dpi_scale: 可选 DPI 缩放因子；传 ``None`` 时保持现有实例已配置的缩放，
+            防止无参调用把高分屏 DPR 重置回 ``1.0``。
 
     Returns:
         ThumbnailManager: 缩略图管理器实例
     """
     global _thumbnail_manager
     if _thumbnail_manager is None:
-        _thumbnail_manager = ThumbnailManager(dpi_scale)
-    else:
+        _thumbnail_manager = ThumbnailManager(1.0 if dpi_scale is None else dpi_scale)
+    elif dpi_scale is not None:
         _thumbnail_manager.set_dpi_scale(dpi_scale)
     return _thumbnail_manager
 

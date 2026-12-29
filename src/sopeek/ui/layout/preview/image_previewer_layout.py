@@ -693,10 +693,11 @@ class ImagePreviewerLayout(QWidget):
             self._show_error("无法获取GIF尺寸")
             return False
 
-        label = QLabel()
-        label.setMovie(movie)
-        label.setFixedSize(frame_size)
-        register_widget_qss(label,("background: transparent;"))
+        # 直接把 QMovie 帧绘制到 QGraphicsPixmapItem，移除 QGraphicsProxyWidget
+        # 代理离屏同步层与额外事件转发开销。
+        self._pixmap_item.setVisible(True)
+        self._pixmap_item.setPixmap(movie.currentPixmap())
+        movie.frameChanged.connect(self._on_gif_frame_changed)
         movie.start()  # 自动播放
         # 显示暂停按钮（默认播放状态）
         self._gif_play_btn.show()
@@ -707,16 +708,9 @@ class ImagePreviewerLayout(QWidget):
         # 设置场景矩形为 GIF 实际尺寸，与普通图片的 setSceneRect 行为一致
         self._image_scene.setSceneRect(QRectF(QPointF(0, 0), QSizeF(frame_size)))
 
-        proxy = QGraphicsProxyWidget()
-        proxy.setWidget(label)
-        self._image_scene.addItem(proxy)
-
-        # 隐藏原有的 pixmap item
-        self._pixmap_item.setVisible(False)
-
         self._gif_movie = movie
-        self._gif_label = label
-        self._gif_proxy_item = proxy
+        self._gif_label = None
+        self._gif_proxy_item = None
         self._is_gif_mode = True
         self._current_file = file_path
 
@@ -726,13 +720,26 @@ class ImagePreviewerLayout(QWidget):
         self._content_stack.setCurrentIndex(0)
         return True
 
+    def _on_gif_frame_changed(self, _frame_number: int) -> None:
+        """GIF 帧更新回调：直接更新 QGraphicsPixmapItem。"""
+        if self._gif_movie is not None and self._is_gif_mode:
+            pix = self._gif_movie.currentPixmap()
+            if not pix.isNull():
+                self._pixmap_item.setPixmap(pix)
+
     def _clear_gif(self) -> None:
         """清理 GIF 资源并恢复 pixmap item。"""
         if self._gif_movie is not None:
+            try:
+                self._gif_movie.frameChanged.disconnect(self._on_gif_frame_changed)
+            except (RuntimeError, TypeError):
+                pass
             self._gif_movie.stop()
+            self._gif_movie.deleteLater()
             self._gif_movie = None
         if self._gif_proxy_item is not None:
             self._image_scene.removeItem(self._gif_proxy_item)
+            self._gif_proxy_item.deleteLater()
             self._gif_proxy_item = None
         self._gif_label = None
         self._gif_play_btn.hide()
@@ -1080,7 +1087,7 @@ class ImagePreviewerLayout(QWidget):
             if frame_pixmap.isNull():
                 return None
             scene_pos = self._image_view.mapToScene(viewport_pos)
-            local_pos = self._gif_proxy_item.mapFromScene(scene_pos)
+            local_pos = self._pixmap_item.mapFromScene(scene_pos)
             px = int(round(local_pos.x()))
             py = int(round(local_pos.y()))
             w, h = frame_pixmap.width(), frame_pixmap.height()
@@ -1094,6 +1101,14 @@ class ImagePreviewerLayout(QWidget):
         local_pos = self._pixmap_item.mapFromScene(scene_pos)
         px = int(round(local_pos.x()))
         py = int(round(local_pos.y()))
+        # 优先直接从缓存的原始 QImage O(1) 零分配读取像素，避免高回报率鼠标移动时
+        # 每帧执行 pixmap.copy(1, 1).toImage() 触发反复转换与分配。
+        src_img = getattr(self, "_current_image", None)
+        if src_img is not None and not src_img.isNull():
+            if src_img.width() == pixmap.width() and src_img.height() == pixmap.height():
+                if 0 <= px < src_img.width() and 0 <= py < src_img.height():
+                    return QColor(src_img.pixel(px, py))
+                return None
         w, h = pixmap.width(), pixmap.height()
         if 0 <= px < w and 0 <= py < h:
             return QColor(pixmap.copy(px, py, 1, 1).toImage().pixel(0, 0))
@@ -1392,12 +1407,17 @@ class ImagePreviewerLayout(QWidget):
         return self._top_bar
 
     def cleanup(self) -> None:
-        """清理资源；若处于全屏先退出，避免内嵌 widget 被直接销毁。"""
+        """清理资源；若处于全屏先退出，停止 GIF 解码并释放大图 QPixmap。"""
         # 注销本预览器登记的快捷键处理器（避免陈旧 handler 残留）
         self._unregister_shortcuts()
         if self._fullscreen:
             self._exit_fullscreen()
         self._cancel_decode_worker()
+        self._clear_gif()
+        try:
+            self._pixmap_item.setPixmap(QPixmap())
+        except RuntimeError:
+            pass
         self._current_image = None
         # 防御：确保离开预览器前缩放弹窗被销毁（Qt 父级已保证随预览器销毁）
         self._discard_zoom_popup()

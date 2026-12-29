@@ -43,29 +43,140 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), i32> {
     if bytes.len() < 2 || &bytes[0..2] != SOI_MARKER {
         return Err(STATUS_DECODE_FAILED);
     }
-    // 预检 A'：EOI 尾标记（`FF D9`）。JPEG 规范 EOI 为必备尾部标记；image crate
-    // 的 zune-jpeg 对仅截掉尾部（丢失 EOI）的输入宽容解码成功，若此截断不被拦截，
-    // 测试契约「截断输入必须返回错误」将被打破。PIL/ffmpeg 产出的合法 JPEG 与
-    // MJPEG 帧均以 `FF D9` 结尾，此检查不误伤合法输入 → 截断统一 -2。
-    if !bytes.ends_with(&[0xFF, 0xD9]) {
+    // 预检 A'：EOI 尾标记（`FF D9`）。允许尾部带有 Motion Photo / XMP / 0x00 填充
+    // （在尾部 64KiB 内查找 `FF D9`），同时仍严格拦截缺失 EOI 的截断文件。
+    let tail_start = bytes.len().saturating_sub(65536);
+    if !bytes[tail_start..].windows(2).any(|w| w == [0xFF, 0xD9]) {
         return Err(STATUS_DECODE_FAILED);
     }
     // 预检 B：扫描 SOF 段宽高做解压炸弹防御——超限声明（如伪造 SOF 10000×10000）
-    // 在进入 image crate 分配像素缓冲之前返回 -7。扫描失败（无 SOF / 头截断 /
-    // 结构损坏）不下结论，交 image crate 判定（正常流 SOF0/1/2 必在 SOS 前出现，
-    // 扫不到即输入损坏，image 终归返回 -2）。
+    // 在进入 image crate 分配像素缓冲之前返回 -7。
     if let Ok((w, h)) = scan_sof_dimensions(bytes) {
         check_dimensions(w, h)?;
     }
-    // 委托 image crate 内建解码（Design Revision 5：不自研 IDCT/Huffman）。
-    // EXIF/APPn 段跳过、4:4:4/4:2:2/4:2:0、灰阶、渐进（SOF2）由 zune-jpeg
-    // 全权承担；`to_rgba8` 统一 RGBA8 输出契约。
+    let orientation = read_exif_orientation(bytes).unwrap_or(1);
     let rgba = image::load_from_memory(bytes)
         .map_err(|_| STATUS_DECODE_FAILED)?
         .to_rgba8();
     let w = rgba.width();
     let h = rgba.height();
-    Ok((rgba.into_raw(), w, h))
+    Ok(apply_exif_orientation(rgba.into_raw(), w, h, orientation))
+}
+
+/// 解析 JPEG APP1(EXIF) 中的 Orientation 标签（1..=8），缺失或畸形返回 None。
+fn read_exif_orientation(bytes: &[u8]) -> Option<u16> {
+    let mut pos: usize = 2;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return None;
+        }
+        if marker == 0xE1 && seg_len >= 16 && &bytes[pos + 2..pos + 8] == b"Exif\0\0" {
+            let tiff = &bytes[pos + 8..pos + seg_len];
+            return parse_tiff_orientation(tiff);
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = tiff.get(off..off + 2)?;
+        Some(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = tiff.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    if read_u16(2)? != 0x002A {
+        return None;
+    }
+    let ifd0 = read_u32(4)? as usize;
+    let count = read_u16(ifd0)? as usize;
+    for i in 0..count.min(256) {
+        let entry = ifd0 + 2 + i * 12;
+        if entry + 12 > tiff.len() {
+            break;
+        }
+        if read_u16(entry)? == 0x0112 {
+            let val = read_u16(entry + 8)?;
+            if (1..=8).contains(&val) {
+                return Some(val);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// 按 EXIF Orientation (1..=8) 旋转/翻转 RGBA8 像素缓冲。
+fn apply_exif_orientation(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    orientation: u16,
+) -> (Vec<u8>, u32, u32) {
+    if orientation <= 1 || orientation > 8 || w == 0 || h == 0 {
+        return (rgba, w, h);
+    }
+    let (uw, uh) = (w as usize, h as usize);
+    let (nw, nh) = if orientation >= 5 { (uh, uw) } else { (uw, uh) };
+    let mut out = vec![0u8; nw * nh * 4];
+    for y in 0..uh {
+        for x in 0..uw {
+            let (nx, ny) = match orientation {
+                2 => (uw - 1 - x, y),
+                3 => (uw - 1 - x, uh - 1 - y),
+                4 => (x, uh - 1 - y),
+                5 => (y, x),
+                6 => (uh - 1 - y, x),
+                7 => (uh - 1 - y, uw - 1 - x),
+                8 => (y, uw - 1 - x),
+                _ => (x, y),
+            };
+            let src = (y * uw + x) * 4;
+            let dst = (ny * nw + nx) * 4;
+            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+    (out, nw as u32, nh as u32)
 }
 
 /// 扫描 JPEG marker 序列并读取 SOF0/SOF1/SOF2（`FFC0`/`FFC1`/`FFC2`）段的

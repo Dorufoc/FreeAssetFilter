@@ -513,8 +513,8 @@ class OfficePreviewRunner(QObject):
         )
 
     def close(self) -> None:
-        """投递关闭请求（幂等），并停止白闪抑制线程。"""
-        self._stop_suppressor()
+        """投递关闭请求（幂等），并异步停止白闪抑制线程（绝不在 UI 线程 join 阻塞）。"""
+        self._stop_suppressor(wait=False)
         if not self._started:
             return
         self._started = False

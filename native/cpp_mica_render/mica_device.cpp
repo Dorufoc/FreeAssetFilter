@@ -255,10 +255,10 @@ mica_status FailHr(Context* c, mica_status code, HRESULT hr, const char* what) {
 // ---------------------------------------------------------------------------
 
 mica_status CreateDeviceAndShaders(Context* c, bool allowWarp) {
-    // COM：优先复用调用线程已有的公寓；若本上下文是初始化方则记录，销毁时对称
-    // 反初始化。RPC_E_CHANGED_MODE 表示线程已处于另一种公寓模型，可正常继续。
+    // 按 MSDN 规范，CoInitializeEx 返回 S_OK 或 S_FALSE 均会递增 COM 引用计数，
+    // 都必须配对调用 CoUninitialize()；仅失败（如 RPC_E_CHANGED_MODE）不递增。
     const HRESULT coHr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    c->comInitialized = (coHr == S_OK);
+    c->comInitialized = SUCCEEDED(coHr);
 
     static const D3D_FEATURE_LEVEL kLevels[] = {
         D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,

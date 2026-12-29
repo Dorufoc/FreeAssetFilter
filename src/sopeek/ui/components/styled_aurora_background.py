@@ -846,20 +846,39 @@ class StyledAuroraBackground(QWidget):
         if self._fps_mode == "static":
             return
         self._last_tick_wall = time.monotonic()
-        hm = HeartbeatManager()
+        # 极光氛围背景直连 FrameScheduler（上限 60fps、不持有高刷硬令牌），
+        # 避免核显在 240Hz 满速跑重型片元着色器，空闲时自动降频至 30fps。
         try:
-            hm.register_tick_callback(
+            from sopeek.core.managers.frame_scheduler import frame_scheduler
+
+            frame_scheduler().subscribe(
                 self._tick_id(),
                 self._on_tick,
+                hz=60.0,
                 priority=3,
-                every_n_ticks=1,
                 owner=self,
-                use_fast_tick=True,
             )
-        except ValueError:
-            pass
+        except Exception:  # noqa: BLE001
+            hm = HeartbeatManager()
+            try:
+                hm.register_tick_callback(
+                    self._tick_id(),
+                    self._on_tick,
+                    priority=3,
+                    every_n_ticks=1,
+                    owner=self,
+                    use_fast_tick=False,
+                )
+            except ValueError:
+                pass
 
     def _stop_animation(self) -> None:
+        try:
+            from sopeek.core.managers.frame_scheduler import frame_scheduler
+
+            frame_scheduler().unsubscribe(self._tick_id())
+        except Exception:  # noqa: BLE001
+            pass
         HeartbeatManager().unregister_tick_callback(self._tick_id())
 
     def _sample_spectrum_frame(self) -> np.ndarray | None:

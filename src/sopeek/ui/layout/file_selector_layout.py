@@ -1849,6 +1849,13 @@ class FileSelectorLayout(QWidget):
         """
         self._async_load_token += 1
         token = self._async_load_token
+        # 切换目录时立即取消旧目录在途缩略图批任务，防止旧任务继续抢占 CPU/磁盘并锁死新目录生成。
+        thumb_ctrl = getattr(self, "_thumb_controller", None)
+        if thumb_ctrl is not None and thumb_ctrl.is_busy:
+            try:
+                thumb_ctrl.cancel()
+            except Exception:  # noqa: BLE001
+                pass
         self._pending_transition_direction = direction
         self._pending_initial_load = initial
         self._pending_history_rollback = rollback_history

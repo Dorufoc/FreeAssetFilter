@@ -218,10 +218,11 @@ class UiWatchdog(QObject):
     def _attribute_stacks(
         self, start_ts: float, end_ts: float, duration_ms: float
     ) -> None:
-        """把卡顿窗口内的栈样本累加到聚合桶。"""
-        if not self._stack_ring:
+        """把卡顿窗口内的栈样本累加到聚合桶（快照读取防跨线程 deque 迭代崩溃）。"""
+        ring_snapshot = list(self._stack_ring)
+        if not ring_snapshot:
             return
-        hits = [key for ts, key in self._stack_ring if start_ts <= ts <= end_ts]
+        hits = [key for ts, key in ring_snapshot if start_ts <= ts <= end_ts]
         if not hits:
             return
         share = duration_ms / len(hits)
@@ -275,6 +276,8 @@ class UiWatchdog(QObject):
         depth = 0
         while current is not None and depth < _STACK_DEPTH:
             code = current.f_code
+            if len(self._code_refs) > 4096:
+                self._code_refs.clear()
             self._code_refs[id(code)] = code
             collected.append((id(code), current.f_lineno))
             current = current.f_back

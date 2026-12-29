@@ -521,7 +521,15 @@ class MinimalistBackgroundWidget(QWidget):
             if t < 1.0:
                 new_frame = self._render_frame_image(width, height)
                 if new_frame is not None and not new_frame.isNull():
-                    blended = QImage(width, height, QImage.Format_RGB32)
+                    # 过渡期间复用单块离屏混合缓冲，避免 120/240Hz 每帧新分配 16~32MB QImage。
+                    blended = getattr(self, "_xfade_blended", None)
+                    if (
+                        blended is None
+                        or blended.width() != width
+                        or blended.height() != height
+                    ):
+                        blended = QImage(width, height, QImage.Format_RGB32)
+                        self._xfade_blended = blended
                     mixer = QPainter(blended)
                     try:
                         mixer.setOpacity(1.0)
@@ -536,6 +544,7 @@ class MinimalistBackgroundWidget(QWidget):
                     finally:
                         painter.end()
                     return
+            self._xfade_blended = None
             self._finish_xfade()
         painter = QPainter(self)
         if not self._ambient_enabled:

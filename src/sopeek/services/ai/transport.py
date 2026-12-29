@@ -25,11 +25,30 @@ def _validate_http_url(url: str) -> str:
 
 
 class _SafeHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """限制 HTTP 重定向仅允许跳转到 http/https 协议。"""
+    """限制 HTTP 重定向：禁止 https→http 降级，并在跨源重定向时剥离敏感认证头。"""
+
+    _SENSITIVE_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         _validate_http_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        old_parsed = urllib.parse.urlsplit(req.full_url)
+        new_parsed = urllib.parse.urlsplit(newurl)
+        if old_parsed.scheme.lower() == "https" and new_parsed.scheme.lower() != "https":
+            raise AIProtocolError("拒绝从 HTTPS 重定向降级到明文 HTTP")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            same_origin = (
+                old_parsed.scheme.lower() == new_parsed.scheme.lower()
+                and old_parsed.netloc.lower() == new_parsed.netloc.lower()
+            )
+            if not same_origin:
+                for header_name in list(redirected.headers.keys()):
+                    if header_name.lower() in self._SENSITIVE_HEADERS:
+                        redirected.remove_header(header_name)
+                for header_name in list(redirected.unredirected_hdrs.keys()):
+                    if header_name.lower() in self._SENSITIVE_HEADERS:
+                        redirected.unredirected_hdrs.pop(header_name, None)
+        return redirected
 
 
 def _urlopen_http(request: urllib.request.Request, *, timeout: float):

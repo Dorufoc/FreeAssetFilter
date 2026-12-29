@@ -3653,12 +3653,12 @@ class FilePoolLayout(QWidget):
         # 连接完成信号（在主线程处理结果）
         self._export_finished.connect(_on_finish)
 
-        # 投递后台复制任务（线程池 daemon 语义，进程退出自动结束）
-        thread_pools.pool("interactive").start(
-            _ExportCopyRunnable(
-                self, files, target_dir, mode, cancel_event=_cancel_event
-            )
+        # 投递后台复制任务到 io 池，避免批量文件导出饿死 interactive 交互任务
+        copy_task = _ExportCopyRunnable(
+            self, files, target_dir, mode, cancel_event=_cancel_event
         )
+        copy_task.setAutoDelete(False)
+        thread_pools.start(copy_task, pool_name="io")
 
         # 显示进度对话框（模态）
         progress.exec()
@@ -3984,4 +3984,5 @@ class FilePoolLayout(QWidget):
             callback: 回调函数，接收 MD5 字符串或 None。
         """
         task = MD5CalculationTask(file_path, callback)
-        thread_pools.pool("interactive").start(task)
+        task.setAutoDelete(False)
+        thread_pools.start(task, pool_name="io")

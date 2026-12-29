@@ -558,14 +558,24 @@ class FileListModel(QAbstractListModel):
         return FileIconManager().get_icon_pixmap(file_info, icon_size, dpr)
 
     def _get_device_pixel_ratio(self) -> float:
-        """获取设备像素比（DPI 缩放因子）。
+        """获取设备像素比（优先跟随所属窗口所在屏幕，避免多屏混 DPI 模糊）。
 
         Returns:
             设备像素比，始终为正数。
         """
         try:
+            parent_obj = self.parent()
+            if parent_obj is not None and hasattr(parent_obj, "devicePixelRatioF"):
+                ratio = float(parent_obj.devicePixelRatioF())
+                if ratio > 0:
+                    return ratio
             app = QApplication.instance()
             if app:
+                active_win = app.activeWindow()
+                if active_win is not None and hasattr(active_win, "devicePixelRatioF"):
+                    ratio = float(active_win.devicePixelRatioF())
+                    if ratio > 0:
+                        return ratio
                 screen = app.primaryScreen()
                 if screen:
                     ratio = float(screen.devicePixelRatio())

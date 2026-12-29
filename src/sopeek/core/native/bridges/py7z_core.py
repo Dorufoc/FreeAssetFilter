@@ -178,7 +178,12 @@ class Py7zCore:
                 if contains_injection_chars(password):
                     increment_perf_counter("py7z.run_command", "password_rejected")
                     return -1, "", "密码包含不支持的字符"
-                args = list(args) + [f"-p{password}"]
+                args = list(args)
+                # 必须把 -p{password} 插在 "--" 开关终止符之前，否则 7z 会把它当成文件名
+                if "--" in args:
+                    args.insert(args.index("--"), f"-p{password}")
+                else:
+                    args.append(f"-p{password}")
 
             cmd = [self._7z_exe_path] + args
 

@@ -1000,6 +1000,13 @@ class SpkUpdaterBridge:
             generation=generation,
         )
         self._process = None
+        # 主动关闭子进程管道句柄，避免 stop()/重启 sidecar 时泄漏 3 个 OS 管道。
+        for stream in (process.stdin, process.stdout, process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
         debug(f"spk_updater 已停止 (generation={generation})")
         return True
 

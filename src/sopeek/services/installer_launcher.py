@@ -313,9 +313,12 @@ class _WINTRUST_DATA(ctypes.Structure):
 
 _WTD_UI_NONE = 2
 _WTD_REVOKE_NONE = 0
+_WTD_REVOKE_WHOLECHAIN = 1
 _WTD_CHOICE_FILE = 1
 _WTD_STATEACTION_VERIFY = 1
 _WTD_STATEACTION_CLOSE = 2
+# 仅使用本地缓存 CRL/OCSP，避免无网环境 15s 超时挂死，同时仍拦截已知吊销证书。
+_WTD_CACHE_ONLY_URL_RETRIEVAL = 0x00001000
 _WINTRUST_ACTION_GENERIC_VERIFY_V2 = _GUID(
     0x00AAC56B,
     0xCD44,
@@ -324,9 +327,104 @@ _WINTRUST_ACTION_GENERIC_VERIFY_V2 = _GUID(
 )
 _TRUST_E_NOSIGNATURE = 0x800B0100
 
+#: 可选发布者证书 SHA-1 指纹白名单（大写无冒号，逗号分隔环境变量 ``SPK_UPDATER_PUBLISHER_THUMBPRINTS`` 亦可注入）。
+#: 非空时仅放行匹配指定发布者证书的安装包，防止任意受信任第三方签名文件冒充更新。
+ALLOWED_PUBLISHER_THUMBPRINTS: frozenset[str] = frozenset()
 
-def _verify_authenticode(path: Path) -> tuple[bool, str]:
+
+def _configured_publisher_thumbprints() -> frozenset[str]:
+    """返回当前生效的发布者证书指纹白名单（常量 ∪ 环境变量）。"""
+    env_raw = os.environ.get("SPK_UPDATER_PUBLISHER_THUMBPRINTS", "").strip()
+    env_items = {
+        item.strip().replace(":", "").replace(" ", "").upper()
+        for item in env_raw.split(",")
+        if item.strip()
+    }
+    return ALLOWED_PUBLISHER_THUMBPRINTS | frozenset(env_items)
+
+
+def _extract_signer_thumbprints(path: Path) -> set[str]:
+    """通过 CryptQueryObject 读取 PE 嵌入式签名证书链的 SHA-1 指纹集合。"""
+    thumbprints: set[str] = set()
+    if os.name != "nt":
+        return thumbprints
+    try:
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        CERT_QUERY_OBJECT_FILE = 1
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED = 1 << 10
+        CERT_QUERY_FORMAT_FLAG_BINARY = 1 << 1
+        CERT_SHA1_HASH_PROP_ID = 3
+
+        h_store = ctypes.c_void_p()
+        h_msg = ctypes.c_void_p()
+        crypt32.CryptQueryObject.argtypes = [
+            wintypes.DWORD,
+            ctypes.c_wchar_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        crypt32.CryptQueryObject.restype = wintypes.BOOL
+        ok = crypt32.CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            str(path),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            None,
+            None,
+            None,
+            ctypes.byref(h_store),
+            ctypes.byref(h_msg),
+            None,
+        )
+        if not ok or not h_store.value:
+            return thumbprints
+        try:
+            crypt32.CertEnumCertificatesInStore.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            crypt32.CertEnumCertificatesInStore.restype = ctypes.c_void_p
+            crypt32.CertGetCertificateContextProperty.argtypes = [
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            crypt32.CertGetCertificateContextProperty.restype = wintypes.BOOL
+            cert_ctx = crypt32.CertEnumCertificatesInStore(h_store, None)
+            while cert_ctx:
+                buf_len = wintypes.DWORD(64)
+                buf = (ctypes.c_ubyte * 64)()
+                if crypt32.CertGetCertificateContextProperty(
+                    cert_ctx, CERT_SHA1_HASH_PROP_ID, buf, ctypes.byref(buf_len)
+                ):
+                    thumbprints.add(bytes(buf[: int(buf_len.value)]).hex().upper())
+                cert_ctx = crypt32.CertEnumCertificatesInStore(h_store, cert_ctx)
+        finally:
+            if h_store.value:
+                crypt32.CertCloseStore.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+                crypt32.CertCloseStore(h_store, 0)
+            if h_msg.value:
+                crypt32.CryptMsgClose.argtypes = [ctypes.c_void_p]
+                crypt32.CryptMsgClose(h_msg)
+    except Exception as exc:  # noqa: BLE001
+        debug(f"提取安装包签名指纹失败: {exc!r}")
+    return thumbprints
+
+
+def _verify_authenticode(
+    path: Path, file_handle: Optional[int] = None
+) -> tuple[bool, str]:
     """通过 WinVerifyTrust 校验安装包的 Windows Authenticode 数字签名。
+
+    Args:
+        path: 安装包路径。
+        file_handle: 可选已锁定只读打开的 Win32 文件句柄（传入 ``hFile`` 消除 TOCTOU）。
 
     Returns:
         tuple[bool, str]: ``(是否通过, 失败原因)``。
@@ -346,7 +444,7 @@ def _verify_authenticode(path: Path) -> tuple[bool, str]:
         file_info = _WINTRUST_FILE_INFO(
             cbStruct=ctypes.sizeof(_WINTRUST_FILE_INFO),
             pcwszFilePath=str(path),
-            hFile=None,
+            hFile=ctypes.c_void_p(file_handle) if file_handle else None,
             pgKnownSubject=None,
         )
         trust_data = _WINTRUST_DATA(
@@ -354,13 +452,13 @@ def _verify_authenticode(path: Path) -> tuple[bool, str]:
             pPolicyCallbackData=None,
             pSIPClientData=None,
             dwUIChoice=_WTD_UI_NONE,
-            fdwRevocationChecks=_WTD_REVOKE_NONE,
+            fdwRevocationChecks=_WTD_REVOKE_WHOLECHAIN,
             dwUnionChoice=_WTD_CHOICE_FILE,
             pFile=ctypes.pointer(file_info),
             dwStateAction=_WTD_STATEACTION_VERIFY,
             hWVTStateData=None,
             pwszURLReference=None,
-            dwProvFlags=0,
+            dwProvFlags=_WTD_CACHE_ONLY_URL_RETRIEVAL,
             dwUIContext=0,
             pSignatureSettings=None,
         )
@@ -379,6 +477,14 @@ def _verify_authenticode(path: Path) -> tuple[bool, str]:
 
         unsigned_status = status & 0xFFFFFFFF
         if unsigned_status == 0:
+            allowed = _configured_publisher_thumbprints()
+            if allowed:
+                found = _extract_signer_thumbprints(path)
+                if not (found & allowed):
+                    return (
+                        False,
+                        "安装包签名发布者不在允许白名单内，已取消安装。",
+                    )
             return True, ""
         if unsigned_status == _TRUST_E_NOSIGNATURE:
             return False, "安装包未包含有效的 Authenticode 数字签名，已取消安装。"
@@ -769,7 +875,7 @@ class InstallerLauncher(QObject):
                     )
                     return
 
-                sig_ok, sig_error = _verify_authenticode(resolved)
+                sig_ok, sig_error = _verify_authenticode(resolved, file_handle=handle)
                 if not sig_ok:
                     _close_handle(handle)
                     handle = None
@@ -959,7 +1065,7 @@ def verify_and_launch_installer(
                 False, "安装包复核失败（哈希或文件标识不一致），已取消安装。"
             )
 
-        sig_ok, sig_error = _verify_authenticode(resolved)
+        sig_ok, sig_error = _verify_authenticode(resolved, file_handle=handle)
         if not sig_ok:
             return InstallerLaunchResult(False, sig_error)
 

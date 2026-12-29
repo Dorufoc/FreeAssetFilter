@@ -10,6 +10,7 @@
 控件使用 StyledButton / QTextEdit / QTextBrowser / QLabel / QPushButton，不使用旧的 D_* 或 Custom* 控件。
 """
 
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -689,22 +690,40 @@ class _LinkTextBrowser(QTextBrowser):
         """拦截 Markdown 富文本中的网络/UNC/越界本地资源加载，防止未点击外连与 NTLM 泄漏。"""
         scheme = (name.scheme() or "").lower()
         raw = name.toString()
-        if raw.startswith("\\\\") or raw.startswith("//"):
+        if raw.startswith(("\\\\", "//")):
             return None
         if scheme in ("http", "https", "ftp", "smb", "data"):
             return None
         if scheme and scheme != "file":
+            return None
+        # file://host/share/... 在 Windows Qt 下 toLocalFile() 返回 //host/share/...，
+        # 必须在调用 Path.resolve() 之前拦截非空 host，杜绝零点击 SMB/NTLMv2 外连。
+        if name.host():
             return None
         if not self._current_file:
             return None
         try:
             base_dir = Path(self._current_file).parent.resolve()
             local_path = name.toLocalFile() if scheme == "file" else raw
-            if not local_path or local_path.startswith("\\\\"):
+            if not local_path or local_path.startswith(("\\\\", "//", "\\\\?\\", "\\\\.\\")):
                 return None
-            target = Path(local_path)
-            if not target.is_absolute():
-                target = base_dir / target
+            # 词法层面先行约束：拒绝任何未落在 base_dir 内的绝对路径，避免对远端路径调 resolve()
+            norm_base = os.path.normcase(os.path.normpath(str(base_dir)))
+            candidate_raw = (
+                os.path.normpath(local_path)
+                if os.path.isabs(local_path)
+                else os.path.normpath(os.path.join(str(base_dir), local_path))
+            )
+            if candidate_raw.startswith(("\\\\", "//")):
+                return None
+            try:
+                if os.path.commonpath([norm_base, os.path.normcase(candidate_raw)]) != norm_base:
+                    return None
+            except ValueError:
+                return None
+            target = Path(candidate_raw)
+            if target.is_symlink():
+                return None
             resolved = target.resolve()
             if not resolved.is_relative_to(base_dir):
                 return None
@@ -2799,15 +2818,14 @@ class TextPreviewerLayout(QWidget):
             self._hide_loading(0)
             return
 
-        self._markdown_view._text_browser.setHtml(html)
-
-        # 设置搜索路径，使 Markdown 中的相对图片/链接可解析
-        # （时序保留：setHtml 之后、主线程）
+        # 必须在 setHtml 之前更新当前文件与搜索路径：setHtml 期间会同步触发
+        # loadResource，若滞后设置会导致新文档按上一个 Markdown 所在目录解析资源。
         if self._current_file:
             base_dir = str(Path(self._current_file).parent)
             self._markdown_view._text_browser.setSearchPaths([base_dir])
-
         self._markdown_view.set_current_file(self._current_file)
+
+        self._markdown_view._text_browser.setHtml(html)
 
         # 首次加载/解码触发的渲染：渲染完成后再撤下圆环并切到渲染页
         if self._loading_overlay_active:

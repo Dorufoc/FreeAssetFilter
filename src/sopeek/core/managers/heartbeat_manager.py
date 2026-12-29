@@ -835,7 +835,7 @@ class HeartbeatManager(QObject):
                 )
 
     def _drain_pending_queue(self) -> None:
-        """在主线程执行所有排队的跨线程请求（heapq 保优先级 + FIFO）。"""
+        """在主线程执行排队的跨线程请求（带单帧 4ms 时间片预算，防止回调突刺掉帧）。"""
         with self._pending_calls_lock:
             if not self._pending_calls:
                 return
@@ -843,8 +843,16 @@ class HeartbeatManager(QObject):
             self._pending_calls.clear()
 
         heapq.heapify(calls)
+        deadline = time.perf_counter() + 0.004
+        executed = 0
         while calls:
+            if executed > 0 and time.perf_counter() >= deadline:
+                # 剩余低优回调留待下一帧，保护 120/240Hz 帧预算
+                with self._pending_calls_lock:
+                    self._pending_calls.extend(calls)
+                break
             _priority, _seq, fn, future = heapq.heappop(calls)
+            executed += 1
             try:
                 result = fn()
                 future._set_result(result)

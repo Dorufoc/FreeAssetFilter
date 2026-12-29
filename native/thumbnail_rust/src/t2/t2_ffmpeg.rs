@@ -41,7 +41,9 @@ use std::time::Duration;
 const FFPROBE_TIMEOUT_SECS: u64 = 8;
 const FFMPEG_TIMEOUT_SECS: u64 = 20;
 const DEFAULT_MAX_CONCURRENT_HW_VIDEO_DECODES: usize = 1;
-const DEFAULT_MAX_CONCURRENT_SW_VIDEO_DECODES: usize = 4;
+// 限制软解并发槽位为 2（配合单进程 -threads 2 → 最多 4 线程），
+// 避免批量视频缩略图吃满办公本整机 CPU 卡顿其他应用。
+const DEFAULT_MAX_CONCURRENT_SW_VIDEO_DECODES: usize = 2;
 
 /// T2 视频扩展名全集（恒路由 ffmpeg 管线；README 视频清单 ∩ 计划 T2 清单）。
 /// 对照：Python 侧 `thumbnail_manager.py` VIDEO_FORMATS 仅 11 项（无 vob/m2ts/ts/
@@ -391,7 +393,7 @@ fn ffmpeg_log_indicates_hw_hit(stderr: &str, hwaccel: &str) -> bool {
 
 fn scale_filter(width: u32, height: u32) -> String {
     format!(
-        "scale={}:{}:force_original_aspect_ratio=decrease:flags=fast_bilinear",
+        "scale={}:{}:force_original_aspect_ratio=decrease:flags=lanczos",
         width.max(1),
         height.max(1)
     )
@@ -428,6 +430,9 @@ fn try_extract_frame_with_ffmpeg(
     } else {
         command.arg("-loglevel").arg("error");
     }
+    // 限制单进程解码线程数 + 仅允许本地 file 协议（防 CPU 抢占与协议歧义）
+    command.arg("-threads").arg("2");
+    command.arg("-protocol_whitelist").arg("file");
 
     if let Some(accel) = hwaccel {
         command.arg("-hwaccel").arg(accel);
@@ -496,12 +501,23 @@ fn extract_best_video_frame_jpeg(
     let seek_candidates = build_seek_candidates(&info);
     let hw_permit = HwDecodePermit::try_acquire();
     let allow_hw = hw_permit.acquired();
+    // 仅尝试本机 ffmpeg 实测支持的硬件加速后端，避免在无 QSV/DXVA2 机器上
+    // 每个 seek 点盲起注定失败的子进程。
+    static CACHED_HWACCELS: Lazy<Vec<String>> = Lazy::new(|| {
+        let supported = available_hwaccels_from_ffmpeg();
+        ["d3d11va", "dxva2", "qsv"]
+            .iter()
+            .filter(|name| supported.iter().any(|s| s == *name))
+            .map(|s| (*s).to_string())
+            .collect()
+    });
 
     for seek_time in seek_candidates {
         let mut had_hw_attempt = false;
 
         if allow_hw {
-            for accel in [Some("d3d11va"), Some("dxva2"), Some("qsv")] {
+            for accel_str in CACHED_HWACCELS.iter() {
+                let accel = Some(accel_str.as_str());
                 had_hw_attempt = true;
                 if let Some(result) =
                     try_extract_frame_with_ffmpeg(path, seek_time, width, height, accel, false)

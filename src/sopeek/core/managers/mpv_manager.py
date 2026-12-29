@@ -241,12 +241,9 @@ class MPVManager(QObject):
         self._cleanup_event.set()  # 初始状态为已完成
         self._async_cleanup_thread: Optional[threading.Thread] = None
 
-        # 状态信号节流（跟随面板帧间隔，120Hz 屏幕下可达 120fps，下限 4ms 上限 16ms）
-        try:
-            from sopeek.core.managers.frame_scheduler import panel_frame_ms
-            self._state_emit_interval_ms = max(4, min(16, int(round(panel_frame_ms()))))
-        except Exception:
-            self._state_emit_interval_ms = 8
+        # 状态信号节流：进度条动画由 UI 墙钟平滑外推，MPV 属性锚点 50ms 校准一次
+        # 即可保持精准同步，避免 240Hz 屏上每 4ms 跨线程高频发信号争抢 GIL。
+        self._state_emit_interval_ms = 50
         self._last_state_emit_time = 0.0
         self._state_emit_pending = False
         self._state_emit_timer = QTimer(self)
@@ -674,22 +671,10 @@ class MPVManager(QObject):
         return True
 
     def _register_gpu_drain_callback(self) -> None:
-        """注册 HeartbeatManager tick 回调用于 GPU drain 信号.
-
-        回调在 main-thread heartbeat tick 中运行，检查 GPU drain 时间是否已到，
-        如果已到则设置事件唤醒等待中的操作线程。
+        """保留兼容方法：GPU drain 现改由操作线程直接 _stop_event.wait(delay)，
+        不再向 HeartbeatManager 注册常驻 30Hz 心跳（允许空闲时 FrameScheduler 零唤醒停表）。
         """
-        try:
-            hm = HeartbeatManager()
-            hm.register_tick_callback(
-                "mpv_gpu_drain",
-                self._check_gpu_drain,
-                priority=0,
-                owner=self,
-            )
-            info("GPU drain heartbeat回调已注册")
-        except Exception as exc:
-            warning(f"GPU drain heartbeat回调注册失败: {exc}")
+        return
 
     def _check_gpu_drain(self) -> None:
         """HeartbeatManager tick callback: 检查 GPU drain 时间是否已到.
@@ -738,16 +723,8 @@ class MPVManager(QObject):
             if needs_gpu_drain and elapsed < self.FILE_LOAD_MIN_INTERVAL:
                 delay = self.FILE_LOAD_MIN_INTERVAL - elapsed
                 info(f"文件加载间隔过短({elapsed:.3f}s)，延迟 {delay:.3f}s 以排空GPU管线")
-                self._gpu_drain_target = time.monotonic() + delay
-                self._gpu_drain_event.clear()
-                # 可中断的轮询等待：每次最多等 50ms，HeartbeatManager 的
-                # _check_gpu_drain 回调会在目标时间到达时设置事件提前唤醒
-                while not self._stop_event.is_set():
-                    remaining = self._gpu_drain_target - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    wait_time = min(remaining, 0.05)
-                    self._gpu_drain_event.wait(timeout=wait_time)
+                # 操作线程直接做可中断等待，无需唤醒主线程 HeartbeatManager。
+                self._stop_event.wait(timeout=delay)
             self._last_file_load_time = time.monotonic()
             self._last_loaded_was_audio = bool(is_audio)
 
@@ -1322,6 +1299,11 @@ class MPVManager(QObject):
 
             handle = AddVectoredExceptionHandler(0, p_fn)
             if not handle:
+                MEM_RELEASE = 0x8000
+                VirtualFree = kernel32.VirtualFree
+                VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+                VirtualFree.restype = wintypes.BOOL
+                VirtualFree(p_fn, 0, MEM_RELEASE)
                 raise RuntimeError("AddVectoredExceptionHandler 返回 NULL")
 
             self._luajit_veh_handle = handle
@@ -1339,25 +1321,28 @@ class MPVManager(QObject):
             from ctypes import wintypes
 
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            # 注意：RemoveVectoredExceptionHandler 处理 64 位 handle 需要特殊处理
-            # 这里直接传 int，Windows 64 位 API 会正确处理
-            # 即使移除失败也不影响进程退出
-            try:
-                kernel32.RemoveVectoredExceptionHandler(self._luajit_veh_handle)
-            except (OverflowError, ctypes.ArgumentError):
-                pass  # 64 位 handle 可能超出 ctypes 默认范围，忽略
+            RemoveVectoredExceptionHandler = kernel32.RemoveVectoredExceptionHandler
+            RemoveVectoredExceptionHandler.argtypes = [ctypes.c_void_p]
+            RemoveVectoredExceptionHandler.restype = wintypes.ULONG
 
-            # 释放在 _register_luajit_veh 中分配的 VirtualAlloc 内存
-            if self._luajit_veh_fn is not None:
-                MEM_RELEASE = 0x8000
-                VirtualFree = kernel32.VirtualFree
-                VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
-                VirtualFree.restype = wintypes.BOOL
-                VirtualFree(self._luajit_veh_fn, 0, MEM_RELEASE)
+            removed = int(RemoveVectoredExceptionHandler(self._luajit_veh_handle))
 
-            self._luajit_veh_handle = None
-            self._luajit_veh_fn = None
-            info("LuaJIT SEH VEH 处理器已注销")
+            # 仅当确认 VEH 已从 ntdll 链表移除后才释放 shellcode 页，
+            # 避免移除失败时释放仍在链表中的代码页导致后续 SEH 触发 UAF 崩溃。
+            if removed != 0:
+                if self._luajit_veh_fn is not None:
+                    MEM_RELEASE = 0x8000
+                    VirtualFree = kernel32.VirtualFree
+                    VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+                    VirtualFree.restype = wintypes.BOOL
+                    VirtualFree(self._luajit_veh_fn, 0, MEM_RELEASE)
+                self._luajit_veh_handle = None
+                self._luajit_veh_fn = None
+                info("LuaJIT SEH VEH 处理器已注销")
+            else:
+                error(
+                    "RemoveVectoredExceptionHandler 返回 0，保留 VEH 页以避免悬空指针 UAF"
+                )
         except Exception as exc:
             debug(f"LuaJIT SEH VEH 处理器注销失败：{exc}")
 

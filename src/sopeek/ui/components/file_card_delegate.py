@@ -1717,34 +1717,40 @@ class FileCardDelegate(QStyledItemDelegate):
             icon_pixmap: 要绘制的 QPixmap。
             media_rect: media 区域的 QRectF（逻辑坐标）。
         """
-        dpr = icon_pixmap.devicePixelRatio()
-        logical_w = icon_pixmap.width() / dpr
-        logical_h = icon_pixmap.height() / dpr
+        # 按绘制目标屏幕 DPR（而非 1.0 的磁盘缩略图 DPR）计算物理像素尺寸，
+        # 避免 125%/150%/200% 高分屏把 128/256px 缩略图先缩小到 48px 再拉伸发糊。
+        device = painter.device()
+        device_dpr = float(device.devicePixelRatioF() or 1.0) if device is not None else 1.0
+        src_dpr = float(icon_pixmap.devicePixelRatio() or 1.0)
+        target_dpr = max(src_dpr, device_dpr)
+        logical_w = icon_pixmap.width() / src_dpr
+        logical_h = icon_pixmap.height() / src_dpr
 
         # 图标显示尺寸 = media 区域尺寸 × 放大系数（无内边距）
         display_size = int(media_rect.width() * _MEDIA_ICON_SCALE)
+        target_phys = max(1, int(round(display_size * target_dpr)))
 
-        # 等比缩放至填满 media 区域。注意 scaled() 保留原 DPR：目标尺寸必须用
-        # 物理像素（display_size × dpr），否则高 DPI 下逻辑尺寸会缩小 dpr 倍
-        #（恰好同尺寸时跳过缩放，避免无谓拷贝）
-        if logical_w != display_size or logical_h != display_size:
+        # 若物理尺寸或 DPR 与目标不匹配，按屏幕物理像素缩放并写入 target_dpr
+        if (
+            abs(logical_w - display_size) > 0.5
+            or abs(logical_h - display_size) > 0.5
+            or abs(src_dpr - target_dpr) > 0.01
+        ):
             if display_size > _ICON_SCALE_CACHE_MAX_DISPLAY:
-                # 超大图不进阶梯缓存：按需直接缩放，避免 LRU 被巨图冲刷
-                target_phys = max(1, int(display_size * dpr))
                 icon_pixmap = icon_pixmap.scaled(
                     target_phys, target_phys,
                     Qt.KeepAspectRatio,
                     Qt.SmoothTransformation,
                 )
+                icon_pixmap.setDevicePixelRatio(target_dpr)
                 _ICON_SCALE_STATS["scaled_calls"] += 1
             else:
-                # 阶梯量化：相邻显示尺寸吸附到同一档位，命中零缩放；
-                # 阈值外落精确尺寸条目，同尺寸复用零缩放
                 icon_pixmap = _get_cached_scaled_icon(
-                    icon_pixmap, _quantize_icon_size(display_size), dpr
+                    icon_pixmap, _quantize_icon_size(display_size), target_dpr
                 )
-            # 缩放后的 pixmap 保持原 DPR，重新计算逻辑尺寸
-            dpr = icon_pixmap.devicePixelRatio()
+                if abs(float(icon_pixmap.devicePixelRatio() or 1.0) - target_dpr) > 0.01:
+                    icon_pixmap.setDevicePixelRatio(target_dpr)
+            dpr = float(icon_pixmap.devicePixelRatio() or 1.0)
             logical_w = icon_pixmap.width() / dpr
             logical_h = icon_pixmap.height() / dpr
 
@@ -2087,6 +2093,11 @@ class FileCardDelegate(QStyledItemDelegate):
         if cached is not None:
             return cached
         info = self._get_file_info(index)
+        # 限制 _info_cache 上限为 256 行，防止浏览 3000~10000 图目录滚动后强引用
+        # QPixmap 无界堆积（500MB~2GB+）绕过 FileIconManager 与 QPixmapCache 预算。
+        if len(self._info_cache) >= 256:
+            for stale_row in list(self._info_cache)[:128]:
+                self._info_cache.pop(stale_row, None)
         self._info_cache[row] = info
         return info
 
@@ -2099,6 +2110,7 @@ class FileCardDelegate(QStyledItemDelegate):
         stale = [
             key for key in self._row_pixmaps
             if key[0] == row
+            and len(key) > _ROW_KEY_HOVER_PROGRESS_INDEX
             and 0.0 < float(key[_ROW_KEY_HOVER_PROGRESS_INDEX]) < 1.0
         ]
         for key in stale:
@@ -2157,18 +2169,10 @@ class FileCardDelegate(QStyledItemDelegate):
 
         device = painter.device()
         dpr = float(device.devicePixelRatioF() or 1.0) if device is not None else 1.0
-        # 落位点必须落在整数设备像素上：DPI 缩放 1.5 时，逻辑坐标 13 对应
-        # 设备像素 19.5，按整数逻辑像素取整仍会落在半物理像素上，blit 会被
-        # 重采样。这里先按设备像素取整再换算回逻辑坐标，小数部分（<1 逻辑
-        # 像素）留进 pixmap 内部，保持与直接绘制相同的亚像素相位。
         origin_x_dev = math.floor(card_rect.x() * dpr + 1e-6)
         origin_y_dev = math.floor(card_rect.y() * dpr + 1e-6)
         origin_x = origin_x_dev / dpr
         origin_y = origin_y_dev / dpr
-        # 缓存键可以用四位小数归并几乎相同的亚像素偏移；真正绘制必须用
-        # 未舍入的偏移：DPR=1.5 时偏移×1.5 常恰好落在 x.5 物理像素上，
-        # Qt 对半像素的取整会因 0.3333（12.49995→12）与 1/3（12.5→13）
-        # 不同，四舍五入后的偏移会把图标/文本整体错开 1 个物理像素。
         offset_x = round(card_rect.x() - origin_x, 4)
         offset_y = round(card_rect.y() - origin_y, 4)
         paint_offset_x = card_rect.x() - origin_x
@@ -2188,7 +2192,6 @@ class FileCardDelegate(QStyledItemDelegate):
             file_info.get("suffix", ""),
             bool(file_info.get("is_drive", False)),
             file_info.get("usage_ratio"),
-            # 图标/缩略图异步到达后必须重画，使用 QPixmap.cacheKey 避免地址复用串图
             icon_key,
             round(width, 1),
             round(height, 1),
@@ -2215,11 +2218,6 @@ class FileCardDelegate(QStyledItemDelegate):
             try:
                 row_painter.setRenderHint(QPainter.Antialiasing)
                 row_painter.setRenderHint(QPainter.TextAntialiasing)
-                # 把亚像素偏移放在画笔平移里，而不是塞进绘制矩形坐标：
-                # `_draw_icon_pixmap` 等对落点做了 int() 取整（与直绘路径保持
-                # 逐像素一致），若把偏移写进 rect.x()，小数会被 int() 吞掉，
-                # 图标反而与直绘帧错开半个物理像素。平移后绘制矩形保持相对
-                # 整数起点，整张 pixmap 再落在整数设备像素网格上。
                 row_painter.translate(paint_offset_x, paint_offset_y)
                 row_rect = QRectF(0.0, 0.0, width, height)
                 if self._layout_mode == "card":
@@ -2237,9 +2235,6 @@ class FileCardDelegate(QStyledItemDelegate):
             finally:
                 row_painter.end()
             if len(self._row_pixmaps) >= _ROW_PIXMAP_LIMIT:
-                # 淘汰较早的一半而不是整块清空：清空会让下一次滚动把所有可见行
-                # 重新光栅化（一次 30 行 ≈ 10ms 的卡顿尖峰），而按插入序丢一半
-                # 只影响已经滚出视口的历史行。
                 for stale in list(self._row_pixmaps)[: len(self._row_pixmaps) // 2]:
                     self._row_pixmaps.pop(stale, None)
             self._row_pixmaps[key] = pixmap

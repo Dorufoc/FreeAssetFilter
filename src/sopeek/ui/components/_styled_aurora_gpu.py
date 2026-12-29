@@ -122,6 +122,9 @@ class _AuroraGPUShaderWidget(QRhiWidget):
             cap = int(get_memory_budget().tier.fluid_texture_max_px)
         except Exception:  # noqa: BLE001
             cap = 4096
+        # 极光柔焦背景限制内部渲染长边 ≤960px，D3D11 硬件双线性上采样画质几乎无损，
+        # 显著降低核显 344× 哈希/像素 的 EU 占用与 TDP 发热。
+        cap = min(cap, 960)
         dpr = float(self.devicePixelRatioF())
         width = max(1, round(self.width() * dpr))
         height = max(1, round(self.height() * dpr))

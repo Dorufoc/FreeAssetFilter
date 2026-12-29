@@ -66,10 +66,13 @@ def _norm(path: Path | str) -> str:
 
 
 def _is_within(path: Path | str, base: Path | str) -> bool:
-    """判断 *path* 是否位于 *base* 目录内（含自身）。"""
-    normalized = _norm(path)
-    base_normalized = _norm(base)
-    return normalized == base_normalized or normalized.startswith(base_normalized + os.sep)
+    """判断 *path* 是否位于 *base* 目录内（含自身；解析符号链接/联接防越界）。"""
+    try:
+        real_path = os.path.normcase(os.path.realpath(str(path)))
+        real_base = os.path.normcase(os.path.realpath(str(base)))
+        return os.path.commonpath([real_path, real_base]) == real_base
+    except ValueError:
+        return False
 
 
 def _rewrite_under(path: str, old_dir: Path, new_dir: Path) -> str:

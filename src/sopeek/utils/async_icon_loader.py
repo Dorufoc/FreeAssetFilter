@@ -1,20 +1,19 @@
 from __future__ import annotations
 
-import os
 from typing import Callable, Optional
 
 from PySide6.QtCore import (
     QObject,
     QRunnable,
-    QThreadPool,
     Signal,
 )
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImage, QPixmap
 
+from sopeek.core import pools as thread_pools
 from sopeek.utils.icon_utils import (
     DestroyIcon,
     get_highest_resolution_icon,
-    hicon_to_pixmap,
+    hicon_to_image,
     get_cached_icon_path,
     save_icon_to_cache,
 )
@@ -38,6 +37,8 @@ class _IconLoadSignals(QObject):
 
 
 class _IconLoadRunnable(QRunnable):
+    """在后台 io 池提取系统图标，仅操作线程安全的 QImage，绝不构造 QPixmap。"""
+
     def __init__(
         self,
         file_path: str,
@@ -45,7 +46,8 @@ class _IconLoadRunnable(QRunnable):
         signals: _IconLoadSignals,
     ) -> None:
         super().__init__()
-        self.setAutoDelete(True)
+        # 交由 core.pools._NamedRunnable 管理生命周期，避免 shiboken 双释放。
+        self.setAutoDelete(False)
         self.file_path = file_path
         self.icon_size = icon_size
         self.signals = signals
@@ -60,15 +62,15 @@ class _IconLoadRunnable(QRunnable):
 
         _debug(f"开始加载图标: {self.file_path}")
         hicon = None
-        pixmap = None
+        image: Optional[QImage] = None
 
         cached_path = get_cached_icon_path(self.file_path)
         if cached_path:
             try:
-                pixmap = QPixmap(cached_path)
-                if pixmap and not pixmap.isNull():
+                loaded = QImage(cached_path)
+                if not loaded.isNull():
                     _debug(f"从文件缓存加载图标: {self.file_path}")
-                    self.signals.finished.emit(self.file_path, pixmap)
+                    self.signals.finished.emit(self.file_path, loaded)
                     return
             except Exception as e:
                 _debug(f"加载缓存图标失败，尝试重新获取: {self.file_path}, {e}")
@@ -76,9 +78,9 @@ class _IconLoadRunnable(QRunnable):
         try:
             hicon = get_highest_resolution_icon(self.file_path)
             if hicon and not self._cancelled:
-                pixmap = hicon_to_pixmap(hicon, self.icon_size, None)
-                if pixmap and not pixmap.isNull():
-                    save_icon_to_cache(self.file_path, pixmap)
+                image = hicon_to_image(hicon, self.icon_size, None)
+                if image is not None and not image.isNull():
+                    save_icon_to_cache(self.file_path, image)
                     _debug(f"图标已保存到缓存: {self.file_path}")
         except Exception as e:
             _debug(f"加载图标异常: {self.file_path}, {e}")
@@ -93,15 +95,13 @@ class _IconLoadRunnable(QRunnable):
             return
 
         _debug(f"图标加载完成: {self.file_path}")
-        self.signals.finished.emit(self.file_path, pixmap)
+        self.signals.finished.emit(self.file_path, image)
 
 
 class AsyncIconLoader:
     _instance: Optional["AsyncIconLoader"] = None
 
     def __init__(self) -> None:
-        self._pool = QThreadPool()
-        self._pool.setMaxThreadCount(max(2, min(os.cpu_count() or 4, 8)))
         self._signals = _IconLoadSignals()
         self._callbacks: dict[str, Callable[[str, Optional[QPixmap]], None]] = {}
         self._runnables: dict[str, _IconLoadRunnable] = {}
@@ -128,7 +128,7 @@ class AsyncIconLoader:
 
         runnable = _IconLoadRunnable(file_path, icon_size, self._signals)
         self._runnables[file_path] = runnable
-        self._pool.start(runnable)
+        thread_pools.start(runnable, pool_name="io")
         _debug(f"提交图标加载任务: {file_path}")
 
     def cancel_load(self, file_path: str) -> None:
@@ -144,10 +144,17 @@ class AsyncIconLoader:
         self._callbacks.clear()
         _debug("清理所有待处理任务")
 
-    def _on_finished(self, file_path: str, pixmap: Optional[QPixmap]) -> None:
+    def _on_finished(self, file_path: str, image: Optional[QImage]) -> None:
         self._runnables.pop(file_path, None)
         callback = self._callbacks.pop(file_path, None)
         if callback is not None:
+            pixmap: Optional[QPixmap] = None
+            if isinstance(image, QPixmap):
+                pixmap = image
+            elif isinstance(image, QImage) and not image.isNull():
+                pixmap = QPixmap.fromImage(image)
+                if image.devicePixelRatio() > 0:
+                    pixmap.setDevicePixelRatio(image.devicePixelRatio())
             try:
                 callback(file_path, pixmap)
             except Exception as e:

@@ -680,11 +680,27 @@ class NativePdfRenderer(QWidget):
                 painter.setBrush(Qt.white)
                 painter.drawRect(QRectF(card_x, card_y, card_w, card_h))
 
-                # 页面图像
-                painter.drawImage(
+                # 页面图像：把后台已转为 32-bit RGB32 的 QImage 缓存为 QPixmap（LRU 16），
+                # 120/240Hz 滚动帧直接 blit，避免每帧重传。
+                pix_cache = getattr(self, "_page_pixmap_cache", None)
+                if pix_cache is None:
+                    from collections import OrderedDict
+
+                    pix_cache = OrderedDict()
+                    self._page_pixmap_cache = pix_cache
+                img_key = id(response.image)
+                page_pix = pix_cache.get(img_key)
+                if page_pix is None or page_pix.isNull():
+                    page_pix = QPixmap.fromImage(response.image)
+                    pix_cache[img_key] = page_pix
+                    while len(pix_cache) > 16:
+                        pix_cache.popitem(last=False)
+                else:
+                    pix_cache.move_to_end(img_key)
+                painter.drawPixmap(
                     QRectF(card_x, card_y, card_w, card_h),
-                    response.image,
-                    QRectF(0, 0, response.image.width(), response.image.height()),
+                    page_pix,
+                    QRectF(0, 0, page_pix.width(), page_pix.height()),
                 )
 
                 # 卡片外边框：仅深色模式描边（G4 近白细线勾勒白页）；

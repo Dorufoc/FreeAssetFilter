@@ -139,7 +139,7 @@ def _paced_apply(animation: Any) -> None:
         is_end = (current <= 0.0) if is_backward else (current >= duration)
         if not is_end and frame_scheduler().behind:
             return
-        _apply_current_time(animation, int(current))
+        _apply_current_time(animation, int(round(current)))
     except RuntimeError:
         # C++ 对象已销毁（DeleteWhenStopped / 父对象析构）。
         _paced_unregister(animation, force=True)

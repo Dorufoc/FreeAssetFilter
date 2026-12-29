@@ -68,13 +68,17 @@ class FileIconManager(QObject):
 
     system_icon_loaded = Signal(str)  # 系统图标异步加载完成通知
 
-    # 文件后缀常量集合
+    # 文件后缀常量集合（与 ThumbnailManager 全格式矩阵对齐，避免已生成缩略图不显示）
     _PHOTO_SUFFIXES = frozenset({
-        "jpg", "jpeg", "png", "gif", "bmp", "webp", "tiff", "svg",
-        "avif", "cr2", "cr3", "nef", "arw", "dng", "orf", "psd", "psb",
+        "jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "svg",
+        "avif", "heic", "heif", "jp2", "ico", "cur", "icns", "dds", "tga",
+        "qoi", "pbm", "pgm", "ppm", "pnm", "pam", "dib", "xcf", "jxr", "vp8",
+        "cr2", "cr3", "nef", "arw", "dng", "orf", "raf", "rw2", "pef", "x3f",
+        "psd", "psb",
     })
     _VIDEO_SUFFIXES = frozenset({
-        "mp4", "mov", "avi", "mkv", "wmv", "flv", "webm", "m4v", "mpeg", "mpg", "mxf",
+        "mp4", "mov", "avi", "mkv", "wmv", "flv", "webm", "m4v", "mpeg", "mpg",
+        "mxf", "vob", "m2ts", "ts", "mts", "m2t", "dv", "prores", "3gp", "hevc", "h264",
     })
     _SYSTEM_ICON_SUFFIXES = frozenset({"lnk", "exe", "url"})
 

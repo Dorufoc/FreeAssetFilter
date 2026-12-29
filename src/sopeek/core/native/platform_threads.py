@@ -671,18 +671,24 @@ def configure_worker_thread(
         if on_mmcss is not None and summary["mmcss"] is not None:
             on_mmcss(summary["mmcss"])
         return summary
-    # performance 档：钉核 + MMCSS + 提权。
+    # performance 档：钉核 + MMCSS + 安全优先级。
+    # 严禁对 decode（缩略图等后台 Python 线程）设 TIME_CRITICAL(15)，否则 GIL 竞争时
+    # 会无条件抢占 NORMAL(0) 的 UI 主线程并拖慢其他应用；decode 保持 BELOW_NORMAL。
     topology = detect_cpu_topology()
     if topology["available"]:
         ids = topology["e_core_ids"] if role == "decode" else topology["p_core_ids"]
         if ids:
             summary["pinned"] = pin_thread_to_cpu_set(handle, ids)
-    summary["mmcss"] = register_mmcss(
-        MMCSS_TASK_AUDIO if role == "audio" else MMCSS_TASK_PLAYBACK
-    )
-    if on_mmcss is not None and summary["mmcss"] is not None:
-        on_mmcss(summary["mmcss"])
-    summary["priority"] = set_thread_priority(handle, THREAD_PRIORITY_TIME_CRITICAL)
+    if role == "decode":
+        # 后台吞吐型解码线程不注册实时 MMCSS，优先级设为 BELOW_NORMAL(-1)
+        summary["priority"] = set_thread_priority(handle, -1)
+    else:
+        summary["mmcss"] = register_mmcss(
+            MMCSS_TASK_AUDIO if role == "audio" else MMCSS_TASK_PLAYBACK
+        )
+        if on_mmcss is not None and summary["mmcss"] is not None:
+            on_mmcss(summary["mmcss"])
+        summary["priority"] = set_thread_priority(handle, THREAD_PRIORITY_ABOVE_NORMAL)
     return summary
 
 

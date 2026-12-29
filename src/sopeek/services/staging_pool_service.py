@@ -368,12 +368,11 @@ class StagingPoolService(BaseService):
             folder_path: 文件夹路径。
         """
         normalized = os.path.normpath(folder_path)
-
-        cancel_event = self._size_calculator_cancel_events.pop(normalized, None)
+        with self._instance_lock:
+            cancel_event = self._size_calculator_cancel_events.pop(normalized, None)
+            future = self._active_size_calculators.pop(normalized, None)
         if cancel_event is not None:
             cancel_event.set()
-
-        future = self._active_size_calculators.pop(normalized, None)
         if future is not None and not future.done():
             future.cancel()
 

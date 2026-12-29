@@ -156,12 +156,20 @@ class _FramePacedTimer:
         callback: Callable[[], None],
         *,
         key_prefix: str = "player_bar",
+        hz: Optional[float] = None,
+        high_rate: bool = True,
     ) -> None:
         self._owner = owner
         self._callback = callback
         self._key = f"{key_prefix}:{id(self)}"
         self._token = object()
+        self._hz = hz
+        self._high_rate = high_rate
         self._active = False
+        try:
+            owner.destroyed.connect(self.stop)
+        except (RuntimeError, TypeError, AttributeError):
+            pass
 
     def isActive(self) -> bool:  # noqa: N802 - 兼容 QTimer API
         return self._active
@@ -177,11 +185,12 @@ class _FramePacedTimer:
             scheduler.subscribe(
                 self._key,
                 self._on_frame,
-                hz=None,
+                hz=self._hz,
                 priority=1,
                 owner=self._owner,
             )
-            scheduler.request_high_rate(self._token)
+            if self._high_rate:
+                scheduler.request_high_rate(self._token)
         except Exception:
             self._active = False
 
@@ -194,7 +203,8 @@ class _FramePacedTimer:
 
             scheduler = frame_scheduler()
             scheduler.unsubscribe(self._key)
-            scheduler.release_high_rate(self._token)
+            if self._high_rate:
+                scheduler.release_high_rate(self._token)
         except Exception:
             pass
 
@@ -2042,8 +2052,13 @@ class StyledPlayerBar(QWidget):
         self._smooth_clock_paused: bool = False
         self._seek_guard_target: Optional[float] = None
         self._seek_guard_until: float = 0.0
+        self._smooth_last_tick_ts: float = 0.0
         self._smooth_timer = _FramePacedTimer(
-            self, self._on_smooth_tick, key_prefix="player_bar_smooth"
+            self,
+            self._on_smooth_tick,
+            key_prefix="player_bar_smooth",
+            hz=60.0,
+            high_rate=False,
         )
 
         self.setAttribute(Qt.WA_StyledBackground, False)
@@ -2248,6 +2263,9 @@ class StyledPlayerBar(QWidget):
             self._smooth_timer.stop()
             return
         now = time.monotonic()
+        last_tick = self._smooth_last_tick_ts
+        dt = max(0.001, min(0.1, now - last_tick)) if last_tick > 0.0 else (1.0 / 60.0)
+        self._smooth_last_tick_ts = now
         if self._seek_guard_target is not None and now >= self._seek_guard_until:
             self._seek_guard_target = None
         expected = self._smooth_target_pos + (now - self._smooth_anchor_ts) * self._smooth_speed
@@ -2256,11 +2274,16 @@ class StyledPlayerBar(QWidget):
         if abs(err) < 0.002:
             self._smooth_pos = expected
         else:
-            # 指数追赶：吸收 mpv 上报与墙钟外推之间的微小漂移，不抖动、不回退
-            self._smooth_pos += err * 0.35
+            # 帧率无关指数追赶（等价 60fps 下 0.35 系数）：不同刷新率表现一致
+            alpha = 1.0 - math.exp(-dt * 25.8)
+            self._smooth_pos += err * alpha
         self._smooth_pos = max(0.0, min(self._smooth_duration, self._smooth_pos))
         ratio = self._smooth_pos / self._smooth_duration
-        if abs(ratio - self._progress) >= 1e-4:
+        # 仅当滑块位移达到 >= 0.5 物理像素时才触发重绘，消除 0.05px 微动引发的整窗上传
+        track_w = max(1, self._progress_slider.width())
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        min_ratio_step = 0.5 / (track_w * dpr)
+        if abs(ratio - self._progress) >= min_ratio_step:
             self._progress = ratio
             self._progress_slider.value = ratio
 

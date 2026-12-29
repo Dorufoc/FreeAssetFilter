@@ -336,7 +336,7 @@ class _ThumbnailDrawerTask(QRunnable):
             samples: bytes = bytes(pix.samples)
             return QImage(
                 samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888
-            )
+            ).copy()
         except Exception:
             # 失败占位：纯色 QImage（GUI 线程再经 QPixmap.fromImage 转换）
             img = QImage(140, 180, QImage.Format_RGB888)

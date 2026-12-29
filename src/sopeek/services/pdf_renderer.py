@@ -202,10 +202,16 @@ class _RenderTask(QRunnable):
             w: int = pix.width
             h: int = pix.height
             stride: int = pix.stride
-            fmt: QImage.Format = (
-                QImage.Format_RGBA8888 if pix.alpha else QImage.Format_RGB888
-            )
-            image: Optional[QImage] = QImage(samples, w, h, stride, fmt).copy()
+            if pix.alpha:
+                image: Optional[QImage] = QImage(
+                    samples, w, h, stride, QImage.Format_RGBA8888
+                ).convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            else:
+                # 后台线程直接转为 Windows 光栅引擎原生 32-bit Format_RGB32，
+                # 避免主线程 120/240Hz 滚动绘制时每帧对整页做 24→32bpp 软件转码。
+                image = QImage(
+                    samples, w, h, stride, QImage.Format_RGB888
+                ).convertToFormat(QImage.Format_RGB32)
         except Exception:
             image = None
         finally:

@@ -726,6 +726,10 @@ def _wait_for_gpu_launcher_parent() -> None:
 def main(argv=None) -> int:
     """应用引导入口（返回退出码）。"""
     argv = list(sys.argv) if argv is None else list(argv)
+    # 在任何原生 DLL（spk_core / thumbnail_generator）加载前即刻限制 Rayon 线程数，
+    # 防止 Rust 全局线程池按逻辑核数建满突破 32 线程进程预算。
+    _cpu_cnt = max(1, os.cpu_count() or 1)
+    os.environ.setdefault("RAYON_NUM_THREADS", str(max(2, min(_cpu_cnt // 8, 4))))
     info("程序启动")
     _start_ts = time.perf_counter()
 
@@ -988,6 +992,22 @@ def main(argv=None) -> int:
     # 无边框能力运行时检查（Qt<6.10 退化时显著告警，不阻塞启动）
     _warn_if_frameless_unsupported()
 
+    # ── 内存压力周期监测（10s 低频采样，激活 MemoryBudget.on_pressure 自救）──
+    _mem_watch = QTimer(app)
+    _mem_watch.setInterval(10_000)
+
+    def _poll_memory_pressure() -> None:
+        try:
+            from sopeek.core.memory_budget import get_memory_budget
+
+            get_memory_budget().sample()
+        except Exception:  # noqa: BLE001
+            pass
+
+    _mem_watch.timeout.connect(_poll_memory_pressure)
+    _mem_watch.start()
+    app.aboutToQuit.connect(_mem_watch.stop)
+
     # ── 退出链（单一处理器 + 幂等标志：aboutToQuit 与 atexit 双挂但只执行一次）──
     exit_done = [False]
 
@@ -1008,6 +1028,14 @@ def main(argv=None) -> int:
             controller.cleanup()
         except Exception as e:
             warning(f"[退出] 引导层清理失败: {e}")
+
+        # 1.2) 显式关停 FrameScheduler，释放原生 spk_frameclock 句柄与时钟线程
+        try:
+            from sopeek.core.managers.frame_scheduler import frame_scheduler
+
+            frame_scheduler().shutdown()
+        except Exception as e:
+            debug(f"[退出] FrameScheduler 关闭失败: {e}")
 
         # 1.5) 先回收 Mica 烘焙线程（有界 join），再释放 GPU 渲染器。
         # 顺序不能反：烘焙线程在途时正阻塞在 gpu_bake，先停渲染器会让它

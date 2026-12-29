@@ -458,12 +458,12 @@ def get_all_icons_from_exe(file_path):
                     small_icons = (HICON * 1)()
                     
                     extracted_count = ExtractIconExW(file_path, i, byref(large_icons), byref(small_icons), 1)
-                    
+
                     if extracted_count > 0:
-                        # 处理大图标的情况
-                        if large_icons[0]:
-                            try:
-                                # 获取图标尺寸
+                        try:
+                            adopted = False
+                            # 处理大图标的情况
+                            if large_icons[0]:
                                 icon_info = ICONINFO()
                                 if GetIconInfo(large_icons[0], byref(icon_info)):
                                     try:
@@ -476,22 +476,15 @@ def get_all_icons_from_exe(file_path):
                                                 "height": bmp.bmHeight
                                             })
                                             large_icons[0] = HICON()  # 置空，表示图标已被接管
-                                            continue  # 保留当前图标句柄
+                                            adopted = True
                                     finally:
-                                        # 释放图标信息资源
                                         if icon_info.hbmMask:
                                             DeleteObject(icon_info.hbmMask)
                                         if icon_info.hbmColor:
                                             DeleteObject(icon_info.hbmColor)
-                            finally:
-                                # 如果图标未被添加到列表（continue 未执行），释放图标
-                                if large_icons[0]:
-                                    DestroyIcon(large_icons[0])
-                        
-                        # 处理小图标的情况
-                        if small_icons[0]:
-                            try:
-                                # 获取图标尺寸
+
+                            # 仅在大图标未接管时处理小图标
+                            if not adopted and small_icons[0]:
                                 icon_info = ICONINFO()
                                 if GetIconInfo(small_icons[0], byref(icon_info)):
                                     try:
@@ -504,17 +497,17 @@ def get_all_icons_from_exe(file_path):
                                                 "height": bmp.bmHeight
                                             })
                                             small_icons[0] = HICON()  # 置空，表示图标已被接管
-                                            continue  # 保留当前图标句柄
                                     finally:
-                                        # 释放图标信息资源
                                         if icon_info.hbmMask:
                                             DeleteObject(icon_info.hbmMask)
                                         if icon_info.hbmColor:
                                             DeleteObject(icon_info.hbmColor)
-                            finally:
-                                # 如果图标未被添加到列表（continue 未执行），释放图标
-                                if small_icons[0]:
-                                    DestroyIcon(small_icons[0])
+                        finally:
+                            # 无论采用大图标还是小图标或中途异常，均确保未被接管的 HICON 全部销毁
+                            if large_icons[0]:
+                                DestroyIcon(large_icons[0])
+                            if small_icons[0]:
+                                DestroyIcon(small_icons[0])
 
     except (OSError, ctypes.WinError) as e:
         warning(f"提取EXE图标失败: {file_path}, 错误: {e}")
@@ -761,31 +754,36 @@ def get_icon_from_shell_item_image_factory(file_path, size=256):
             GetObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
             GetObject.restype = ctypes.c_int
 
-            bmp = BITMAP()
-            if GetObject(hbitmap, ctypes.sizeof(bmp), byref(bmp)) == 0:
-                debug(f"获取位图信息失败: {file_path}")
-                windll.gdi32.DeleteObject(hbitmap)
-                return None
+            hbm_mask = None
+            try:
+                bmp = BITMAP()
+                if GetObject(hbitmap, ctypes.sizeof(bmp), byref(bmp)) == 0:
+                    debug(f"获取位图信息失败: {file_path}")
+                    return None
 
-            # 创建掩码位图
-            hbm_mask = CreateBitmap(bmp.bmWidth, bmp.bmHeight, 1, 1, None)
+                # 创建掩码位图
+                hbm_mask = CreateBitmap(bmp.bmWidth, bmp.bmHeight, 1, 1, None)
+                if not hbm_mask:
+                    debug(f"创建掩码位图失败: {file_path}")
+                    return None
 
-            icon_info = ICONINFO()
-            icon_info.fIcon = True
-            icon_info.xHotspot = 0
-            icon_info.yHotspot = 0
-            icon_info.hbmMask = hbm_mask
-            icon_info.hbmColor = hbitmap
+                icon_info = ICONINFO()
+                icon_info.fIcon = True
+                icon_info.xHotspot = 0
+                icon_info.yHotspot = 0
+                icon_info.hbmMask = hbm_mask
+                icon_info.hbmColor = hbitmap
 
-            CreateIconIndirect = user32.CreateIconIndirect
-            CreateIconIndirect.argtypes = [ctypes.POINTER(ICONINFO)]
-            CreateIconIndirect.restype = HICON
+                CreateIconIndirect = user32.CreateIconIndirect
+                CreateIconIndirect.argtypes = [ctypes.POINTER(ICONINFO)]
+                CreateIconIndirect.restype = HICON
 
-            hicon = CreateIconIndirect(byref(icon_info))
-
-            # 清理位图资源
-            windll.gdi32.DeleteObject(hbitmap)
-            windll.gdi32.DeleteObject(hbm_mask)
+                hicon = CreateIconIndirect(byref(icon_info))
+            finally:
+                if hbitmap:
+                    windll.gdi32.DeleteObject(hbitmap)
+                if hbm_mask:
+                    windll.gdi32.DeleteObject(hbm_mask)
 
             if hicon:
                 debug(f"IShellItemImageFactory获取图标成功: {file_path}")
@@ -815,6 +813,169 @@ def get_icon_from_shell_item_image_factory(file_path, size=256):
         debug(f"IShellItemImageFactory获取图标失败(运行时错误): {file_path}, 错误: {e}")
 
     return None
+
+def hicon_to_image(hicon, size, device_pixel_ratio=None, keep_original_size=False):
+    """将 HICON 转换为线程安全的 QImage（可在后台工作线程调用，不触碰 QPixmap）。"""
+    debug(f"HICON转QImage: size={size}, keep_original={keep_original_size}")
+    try:
+        from PySide6.QtGui import QImage, QGuiApplication
+        from PIL import Image, ImageFilter, ImageEnhance
+        import io
+
+        if device_pixel_ratio is None:
+            screen = QGuiApplication.primaryScreen()
+            device_pixel_ratio = float(screen.devicePixelRatio()) if screen is not None else 1.0
+
+        class ICONINFO(ctypes.Structure):
+            _fields_ = [
+                ("fIcon", BOOL),
+                ("xHotspot", ctypes.c_uint),
+                ("yHotspot", ctypes.c_uint),
+                ("hbmMask", ctypes.c_void_p),
+                ("hbmColor", ctypes.c_void_p)
+            ]
+
+        class BITMAP(ctypes.Structure):
+            _fields_ = [
+                ("bmType", DWORD),
+                ("bmWidth", DWORD),
+                ("bmHeight", DWORD),
+                ("bmWidthBytes", DWORD),
+                ("bmPlanes", ctypes.c_ushort),
+                ("bmBitsPixel", ctypes.c_ushort),
+                ("bmBits", ctypes.c_void_p)
+            ]
+
+        GetIconInfo = user32.GetIconInfo
+        GetIconInfo.argtypes = [HICON, ctypes.POINTER(ICONINFO)]
+        GetIconInfo.restype = BOOL
+
+        GetObjectW = windll.gdi32.GetObjectW
+        GetObjectW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        GetObjectW.restype = ctypes.c_int
+
+        GetDIBits = windll.gdi32.GetDIBits
+        GetDIBits.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, DWORD, DWORD,
+            ctypes.c_void_p, ctypes.c_void_p, UINT
+        ]
+        GetDIBits.restype = DWORD
+
+        CreateCompatibleDC = windll.gdi32.CreateCompatibleDC
+        CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+        CreateCompatibleDC.restype = ctypes.c_void_p
+
+        DeleteDC = windll.gdi32.DeleteDC
+        DeleteDC.argtypes = [ctypes.c_void_p]
+        DeleteDC.restype = BOOL
+
+        DeleteObject = windll.gdi32.DeleteObject
+        DeleteObject.argtypes = [ctypes.c_void_p]
+        DeleteObject.restype = BOOL
+
+        icon_info = ICONINFO()
+        if not GetIconInfo(hicon, byref(icon_info)):
+            debug("GetIconInfo获取图标信息失败")
+            return None
+
+        try:
+            bmp = BITMAP()
+            if GetObjectW(icon_info.hbmColor, sizeof(bmp), byref(bmp)) == 0:
+                debug("GetObjectW获取位图信息失败")
+                return None
+
+            width, height = bmp.bmWidth, bmp.bmHeight
+            debug(f"图标原始尺寸: {width}x{height}")
+
+            class BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", DWORD),
+                    ("biWidth", ctypes.c_long),
+                    ("biHeight", ctypes.c_long),
+                    ("biPlanes", ctypes.c_ushort),
+                    ("biBitCount", ctypes.c_ushort),
+                    ("biCompression", DWORD),
+                    ("biSizeImage", DWORD),
+                    ("biXPelsPerMeter", ctypes.c_long),
+                    ("biYPelsPerMeter", ctypes.c_long),
+                    ("biClrUsed", DWORD),
+                    ("biClrImportant", DWORD)
+                ]
+
+            bmi_header = BITMAPINFOHEADER()
+            bmi_header.biSize = sizeof(bmi_header)
+            bmi_header.biWidth = width
+            bmi_header.biHeight = -height
+            bmi_header.biPlanes = 1
+            bmi_header.biBitCount = 32
+            bmi_header.biCompression = 0
+
+            buffer_size = width * height * 4
+            buffer = (ctypes.c_ubyte * buffer_size)()
+
+            dc = CreateCompatibleDC(None)
+            if not dc:
+                debug("CreateCompatibleDC创建设备上下文失败")
+                return None
+
+            try:
+                bits_copied = GetDIBits(
+                    dc, icon_info.hbmColor, 0, height,
+                    byref(buffer), byref(bmi_header), 0
+                )
+                if bits_copied == 0:
+                    debug("GetDIBits获取像素数据失败")
+                    return None
+
+                qimage = QImage(buffer, width, height, width * 4, QImage.Format_ARGB32).copy()
+
+                if keep_original_size:
+                    qimage.setDevicePixelRatio(1.0)
+                    return qimage
+
+                if width == size and height == size:
+                    qimage.setDevicePixelRatio(device_pixel_ratio)
+                    return qimage
+
+                from PySide6.QtCore import QBuffer
+                qt_buffer = QBuffer()
+                qt_buffer.open(QBuffer.OpenModeFlag.WriteOnly)
+                qimage.save(qt_buffer, "PNG")
+                qt_buffer.seek(0)
+                with Image.open(io.BytesIO(qt_buffer.data())) as _img:
+                    pil_image = _img.convert("RGBA")
+
+                scale_factor = min(size / width, size / height)
+                new_width = max(1, int(width * scale_factor))
+                new_height = max(1, int(height * scale_factor))
+                pil_image = pil_image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+
+                if scale_factor < 1.0:
+                    sharpen_amount = 1.0 + (1.0 - scale_factor) * 0.5
+                    pil_image = ImageEnhance.Sharpness(pil_image).enhance(sharpen_amount)
+                    pil_image = pil_image.filter(ImageFilter.UnsharpMask(radius=1, percent=100, threshold=2))
+
+                new_pil_image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+                x_offset = (size - new_width) // 2
+                y_offset = (size - new_height) // 2
+                new_pil_image.paste(pil_image, (x_offset, y_offset), pil_image)
+
+                temp_buffer = io.BytesIO()
+                new_pil_image.save(temp_buffer, format="PNG")
+                processed_qimage = QImage.fromData(temp_buffer.getvalue(), "PNG")
+                processed_qimage.setDevicePixelRatio(device_pixel_ratio)
+                return processed_qimage
+            finally:
+                DeleteDC(dc)
+        finally:
+            if icon_info.hbmMask:
+                DeleteObject(icon_info.hbmMask)
+            if icon_info.hbmColor:
+                DeleteObject(icon_info.hbmColor)
+    except Exception as e:  # noqa: BLE001
+        debug(f"HICON转QImage失败: {e}")
+    return None
+
 
 def hicon_to_pixmap(hicon, size, qt_app, device_pixel_ratio=None, keep_original_size=False):
     """

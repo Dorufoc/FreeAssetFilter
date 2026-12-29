@@ -264,6 +264,7 @@ def shutdown(timeout_ms: int = 2000) -> None:
         _POOLS.clear()
         _EXECUTORS.clear()
         _THREAD_NAMES.clear()
+        _INFLIGHT.clear()
     for item in pools:
         try:
             item.waitForDone(timeout_ms)
@@ -299,7 +300,7 @@ def snapshot() -> Dict[str, Any]:
             name: {
                 "max": item.maxThreadCount(),
                 "active": item.activeThreadCount(),
-                "queued": item.activeThreadCount(),
+                "inflight": sum(1 for r in _INFLIGHT if r._pool_name == name),
             }
             for name, item in _POOLS.items()
         }

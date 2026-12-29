@@ -67,7 +67,7 @@ TIERS: Dict[str, BudgetTier] = {
         pixmap_cache_kb=24 * 1024,
         rust_thumb_cache_bytes=96 * _MIB,
         frame_cache_bytes=128 * _MIB,
-        frame_cache_groups=64,
+        frame_cache_groups=12,
         frame_cache_bytes_per_group=24 * _MIB,
         icon_cache_entries=128,
         icon_scale_cache_entries=128,
@@ -85,7 +85,7 @@ TIERS: Dict[str, BudgetTier] = {
         pixmap_cache_kb=50 * 1024,
         rust_thumb_cache_bytes=200 * _MIB,
         frame_cache_bytes=256 * _MIB,
-        frame_cache_groups=128,
+        frame_cache_groups=16,
         frame_cache_bytes_per_group=32 * _MIB,
         icon_cache_entries=256,
         icon_scale_cache_entries=256,
@@ -103,7 +103,7 @@ TIERS: Dict[str, BudgetTier] = {
         pixmap_cache_kb=96 * 1024,
         rust_thumb_cache_bytes=320 * _MIB,
         frame_cache_bytes=384 * _MIB,
-        frame_cache_groups=192,
+        frame_cache_groups=24,
         frame_cache_bytes_per_group=40 * _MIB,
         icon_cache_entries=384,
         icon_scale_cache_entries=384,
@@ -404,7 +404,7 @@ class MemoryBudget:
                 pass
 
     def release_caches(self) -> None:
-        """释放可立即回收的缓存（压力兜底）。"""
+        """释放可立即回收的缓存（压力兜底：覆盖 Qt/Rust 缩略图/图标/软阴影/SVG 缓存）。"""
         try:
             from PySide6.QtGui import QPixmapCache
 
@@ -418,6 +418,27 @@ class MemoryBudget:
 
             manager = get_thumbnail_manager()
             manager.release_caches()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from sopeek.ui.components.paint_utils import clear_soft_shadow_cache
+
+            clear_soft_shadow_cache()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from sopeek.ui.components.icon_utils import clear_svg_caches
+
+            clear_svg_caches()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if "sopeek.services.file_icon_manager" in sys.modules:
+                from sopeek.services.file_icon_manager import FileIconManager
+
+                inst = getattr(FileIconManager, "_instance", None)
+                if inst is not None and hasattr(inst, "clear_cache"):
+                    inst.clear_cache()
         except Exception:  # noqa: BLE001
             pass
 

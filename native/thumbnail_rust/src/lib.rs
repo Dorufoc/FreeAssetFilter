@@ -295,8 +295,14 @@ pub(crate) fn ffmpeg_path() -> Result<PathBuf, i32> {
 /// Windows「不分配控制台窗口」创建标志（winbase.h `CREATE_NO_WINDOW`）。
 #[cfg(windows)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Windows 低优先级类（winbase.h `BELOW_NORMAL_PRIORITY_CLASS`），
+/// 保证批量视频缩略图子进程绝不抢占其他前台应用 CPU。
+#[cfg(windows)]
+pub(crate) const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+/// 子进程 stdout/stderr 单流最大读取上限（2 MiB），防止坏视频刷屏日志致 OOM。
+const MAX_SUBPROCESS_PIPE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// 统一构造「窗口隐藏」的子进程命令。
+/// 统一构造「窗口隐藏 + 低于普通优先级」的子进程命令。
 ///
 /// 打包为 PyInstaller GUI 子系统（`console=False`）后，父进程没有控制台；
 /// 此时以默认 flags 启动控制台子程序（ffmpeg/ffprobe）会让系统为每个子进程
@@ -310,7 +316,7 @@ pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
     command
 }
@@ -326,28 +332,35 @@ pub(crate) fn run_command_with_timeout(
         .stderr(Stdio::piped());
 
     // 防御：即使调用方漏用 `hidden_command`，Windows 下也不为子进程分配控制台
-    // 窗口（重复设置同值 flags 无副作用）。
+    // 窗口并保持低优先级（重复设置同值 flags 无副作用）。
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
 
     let mut child = command.spawn()?;
-    // 立即接管并在后台线程持续排空 stdout/stderr，避免 Windows 默认 4KB 匿名管道写满导致子进程永久死锁。
+    // 立即接管并在后台线程持续排空 stdout/stderr，同时对保留字节封顶（2 MiB），
+    // 避免 Windows 4KB 管道死锁及坏文件刷日志致 OOM。
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdout_handle = thread::spawn(move || -> Vec<u8> {
         let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        if let Some(pipe) = stdout_pipe {
+            let mut limited = std::io::Read::take(pipe, MAX_SUBPROCESS_PIPE_BYTES);
+            let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
+            let mut rest = limited.into_inner();
+            let _ = std::io::copy(&mut rest, &mut std::io::sink());
         }
         buf
     });
     let stderr_handle = thread::spawn(move || -> Vec<u8> {
         let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        if let Some(pipe) = stderr_pipe {
+            let mut limited = std::io::Read::take(pipe, MAX_SUBPROCESS_PIPE_BYTES);
+            let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
+            let mut rest = limited.into_inner();
+            let _ = std::io::copy(&mut rest, &mut std::io::sink());
         }
         buf
     });
@@ -1020,12 +1033,42 @@ pub extern "C" fn native_generate_batch_to_paths(
                 }
                 match generate_jpeg_bytes(src, width as u32, height as u32) {
                     Ok(bytes) => {
-                        if let Some(parent) = Path::new(dst).parent() {
+                        let dst_path = Path::new(dst);
+                        if let Some(parent) = dst_path.parent() {
                             let _ = fs::create_dir_all(parent);
                         }
-                        match fs::write(dst, &bytes) {
-                            Ok(_) => STATUS_OK,
-                            Err(_) => STATUS_INTERNAL,
+                        // 原子写盘：先写同目录临时文件再 rename，避免 UI 并发读到半截损坏缓存。
+                        static TMP_SEQ: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let tmp_name = format!(
+                            "{}.tmp.{}.{}",
+                            dst_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("thumb"),
+                            std::process::id(),
+                            seq
+                        );
+                        let tmp_path = dst_path.with_file_name(tmp_name);
+                        match fs::write(&tmp_path, &bytes) {
+                            Ok(_) => match fs::rename(&tmp_path, dst_path) {
+                                Ok(_) => STATUS_OK,
+                                Err(_) => {
+                                    // Windows 上目标已存在时 rename 可能失败，兜底覆盖并清临时文件
+                                    let res = fs::write(dst_path, &bytes);
+                                    let _ = fs::remove_file(&tmp_path);
+                                    if res.is_ok() {
+                                        STATUS_OK
+                                    } else {
+                                        STATUS_INTERNAL
+                                    }
+                                }
+                            },
+                            Err(_) => {
+                                let _ = fs::remove_file(&tmp_path);
+                                STATUS_INTERNAL
+                            }
                         }
                     }
                     Err(code) => code,

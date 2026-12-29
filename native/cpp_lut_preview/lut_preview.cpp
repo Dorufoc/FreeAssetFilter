@@ -17,6 +17,8 @@
 #include <mutex>
 #include <filesystem>
 
+namespace py = pybind11;
+
 using ContiguousU8Array = py::array_t<uint8_t, py::array::c_style | py::array::forcecast>;
 static constexpr int kMaxLut3DSize = 256;
 static constexpr int kMaxLut1DSize = 65536;
@@ -31,8 +33,6 @@ static constexpr int kMaxOutputDimension = 8192;
 #endif
 
 #define VERSION "1.0.0"
-
-namespace py = pybind11;
 
 // ============================================================================
 // CRC32 查找表
@@ -545,27 +545,35 @@ py::bytes generate_preview_from_data_impl(const std::string& lut_content,
     }
 
     const uint8_t* src_data = static_cast<const uint8_t*>(buf.ptr);
-
-    std::vector<uint8_t> rgb_data;
-    if (channels == 4) {
-        rgb_data.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 3);
-        #pragma omp parallel for schedule(dynamic)
-        for (int i = 0; i < width * height; i++) {
-            rgb_data[i * 3] = src_data[i * 4];
-            rgb_data[i * 3 + 1] = src_data[i * 4 + 1];
-            rgb_data[i * 3 + 2] = src_data[i * 4 + 2];
-        }
-        src_data = rgb_data.data();
-    }
-
-    std::vector<uint8_t> scaled_data(static_cast<size_t>(output_width) * static_cast<size_t>(output_height) * 3);
-    resize_image(src_data, width, height, scaled_data.data(), output_width, output_height);
-
-    std::vector<uint8_t> output_data(static_cast<size_t>(output_width) * static_cast<size_t>(output_height) * 3);
-    apply_lut_to_image(lut, scaled_data.data(), output_width, output_height, output_data.data());
-
     std::vector<uint8_t> png_data;
-    write_png_to_buffer(output_data.data(), output_width, output_height, png_data);
+    {
+        // 释放 Python GIL 后执行 OpenMP 多核 3D LUT 插值与编码，避免阻塞 UI 主线程。
+        py::gil_scoped_release release;
+        std::vector<uint8_t> rgb_data;
+        if (channels == 4) {
+            const size_t total_px = static_cast<size_t>(width) * static_cast<size_t>(height);
+            rgb_data.resize(total_px * 3);
+            #pragma omp parallel for schedule(dynamic)
+            for (ptrdiff_t i = 0; i < static_cast<ptrdiff_t>(total_px); i++) {
+                rgb_data[static_cast<size_t>(i) * 3] = src_data[static_cast<size_t>(i) * 4];
+                rgb_data[static_cast<size_t>(i) * 3 + 1] = src_data[static_cast<size_t>(i) * 4 + 1];
+                rgb_data[static_cast<size_t>(i) * 3 + 2] = src_data[static_cast<size_t>(i) * 4 + 2];
+            }
+            src_data = rgb_data.data();
+        }
+
+        const uint8_t* lut_in = src_data;
+        std::vector<uint8_t> scaled_data;
+        if (width != output_width || height != output_height) {
+            scaled_data.resize(static_cast<size_t>(output_width) * static_cast<size_t>(output_height) * 3);
+            resize_image(src_data, width, height, scaled_data.data(), output_width, output_height);
+            lut_in = scaled_data.data();
+        }
+
+        std::vector<uint8_t> output_data(static_cast<size_t>(output_width) * static_cast<size_t>(output_height) * 3);
+        apply_lut_to_image(lut, lut_in, output_width, output_height, output_data.data());
+        write_png_to_buffer(output_data.data(), output_width, output_height, png_data);
+    }
 
     return py::bytes(reinterpret_cast<const char*>(png_data.data()), png_data.size());
 }
@@ -580,46 +588,56 @@ py::bytes generate_preview_from_array_impl(const std::string& lut_file_path,
     }
     init_crc_table();
 
-    LUTData lut;
-    if (!parse_cube_file(lut_file_path, lut)) {
-        throw std::runtime_error("Failed to parse LUT file: " + lut_file_path);
-    }
-
     py::buffer_info buf = image_array.request();
     if (buf.ndim != 3) {
         throw std::runtime_error("Image array must be 3D (height, width, channels)");
     }
 
-    int height = buf.shape[0];
-    int width = buf.shape[1];
-    int channels = buf.shape[2];
+    int height = static_cast<int>(buf.shape[0]);
+    int width = static_cast<int>(buf.shape[1]);
+    int channels = static_cast<int>(buf.shape[2]);
 
-    if (channels != 3 && channels != 4) {
-        throw std::runtime_error("Image must have 3 (RGB) or 4 (RGBA) channels");
+    if (width <= 0 || height <= 0 || (channels != 3 && channels != 4)) {
+        throw std::runtime_error("Image must have positive dimensions and 3 (RGB) or 4 (RGBA) channels");
     }
 
     const uint8_t* src_data = static_cast<const uint8_t*>(buf.ptr);
-
-    std::vector<uint8_t> rgb_data;
-    if (channels == 4) {
-        rgb_data.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 3);
-        #pragma omp parallel for schedule(dynamic)
-        for (int i = 0; i < width * height; i++) {
-            rgb_data[i * 3] = src_data[i * 4];
-            rgb_data[i * 3 + 1] = src_data[i * 4 + 1];
-            rgb_data[i * 3 + 2] = src_data[i * 4 + 2];
-        }
-        src_data = rgb_data.data();
-    }
-
-    std::vector<uint8_t> scaled_data(static_cast<size_t>(output_width) * static_cast<size_t>(output_height) * 3);
-    resize_image(src_data, width, height, scaled_data.data(), output_width, output_height);
-
-    std::vector<uint8_t> output_data(static_cast<size_t>(output_width) * static_cast<size_t>(output_height) * 3);
-    apply_lut_to_image(lut, scaled_data.data(), output_width, output_height, output_data.data());
-
     std::vector<uint8_t> png_data;
-    write_png_to_buffer(output_data.data(), output_width, output_height, png_data);
+    bool parsed_ok = false;
+    {
+        py::gil_scoped_release release;
+        LUTData lut;
+        parsed_ok = parse_cube_file(lut_file_path, lut);
+        if (parsed_ok) {
+            std::vector<uint8_t> rgb_data;
+            if (channels == 4) {
+                const size_t total_px = static_cast<size_t>(width) * static_cast<size_t>(height);
+                rgb_data.resize(total_px * 3);
+                #pragma omp parallel for schedule(dynamic)
+                for (ptrdiff_t i = 0; i < static_cast<ptrdiff_t>(total_px); i++) {
+                    rgb_data[static_cast<size_t>(i) * 3] = src_data[static_cast<size_t>(i) * 4];
+                    rgb_data[static_cast<size_t>(i) * 3 + 1] = src_data[static_cast<size_t>(i) * 4 + 1];
+                    rgb_data[static_cast<size_t>(i) * 3 + 2] = src_data[static_cast<size_t>(i) * 4 + 2];
+                }
+                src_data = rgb_data.data();
+            }
+
+            const uint8_t* lut_in = src_data;
+            std::vector<uint8_t> scaled_data;
+            if (width != output_width || height != output_height) {
+                scaled_data.resize(static_cast<size_t>(output_width) * static_cast<size_t>(output_height) * 3);
+                resize_image(src_data, width, height, scaled_data.data(), output_width, output_height);
+                lut_in = scaled_data.data();
+            }
+
+            std::vector<uint8_t> output_data(static_cast<size_t>(output_width) * static_cast<size_t>(output_height) * 3);
+            apply_lut_to_image(lut, lut_in, output_width, output_height, output_data.data());
+            write_png_to_buffer(output_data.data(), output_width, output_height, png_data);
+        }
+    }
+    if (!parsed_ok) {
+        throw std::runtime_error("Failed to parse LUT file: " + lut_file_path);
+    }
 
     return py::bytes(reinterpret_cast<const char*>(png_data.data()), png_data.size());
 }

@@ -370,7 +370,7 @@ class FrameScheduler(QObject):
         if self._idle:
             self._idle = False
             debug("FrameScheduler: leaving idle cadence")
-            self._retune()
+            self._retune(force=True)
 
     def request_frame(self, callback: Callable[[], None]) -> None:
         """把回调排到下一帧执行（不参与节流）。
@@ -562,11 +562,11 @@ class FrameScheduler(QObject):
         )
         if not changed:
             return
-        if not force:
+        if not force and effective <= self._cadence_hz + 0.01:
             # 需求抖动（悬停动画 60Hz ↔ 滑动动画 240Hz ↔ 短暂空档）不应每帧
             # 都改一次档：每次改档都要让 native 时钟重算 divisor、重锚相位，
-            # 实测 3 秒内能抖出 79 次 resync，画面反而顿。等档位稳定一小会儿
-            # 再落地。
+            # 实测 3 秒内能抖出 79 次 resync，画面反而顿。仅对降频做去抖，
+            # 升频立即生效避免动画起手掉帧。
             now = time.perf_counter()
             if self._pending_hz is None or abs(effective - self._pending_hz) > 0.01:
                 self._pending_hz = effective
@@ -577,6 +577,12 @@ class FrameScheduler(QObject):
         self._pending_hz = None
         self._cadence_hz = effective
         self._interval_ms = interval
+        # 切换帧率（尤其是 30Hz 空闲 → 120/240Hz）时重置 EWMA 与 behind：
+        # 否则 33.3ms 的空闲历史会把新档位前 14~24 帧误判为过载并跳过绘制。
+        if self._achieved_ms > interval:
+            self._achieved_ms = interval
+        self._behind = False
+        self._overload_streak = 0
         if self._clock_handle:
             # 时钟泵在跑：让 native 侧改档（它会重算 divisor 并重锚相位）。
             self._clock_apply_rate()
@@ -739,10 +745,9 @@ class FrameScheduler(QObject):
                 pass
         with self._clock_slot_cond:
             self._clock_slot_cond.notify_all()
-        # join 只在主线程上、且必须很短：线程在 ``wait`` 里最多阻塞一个
-        # ``_CLOCK_WAIT_MS``，``frameclock_stop`` 会让它在下一个 vblank 返回。
-        # 长时间 join 会直接卡住界面（旧实现 1.0s，悬停动画一停一开就是一次卡顿）。
-        thread.join(timeout=0.25)
+        # 缩短主线程等待上限至 15ms，避免 DwmFlush 阻塞时停表卡住主线程 250ms；
+        # 每个时钟线程已持有独立 stop_event，即使未立刻退出也不会与后续新线程冲突。
+        thread.join(timeout=0.015)
         if thread.is_alive():
             # 线程卡在 native 里时不能复用它：标记失败让主线程改走 QTimer，
             # 否则旧线程会在下一次启动后继续投递，帧率翻倍。

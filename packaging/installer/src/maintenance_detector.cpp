@@ -295,7 +295,7 @@ public:
     using QueryFn = BOOL(WINAPI*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
 
     VersionApi() {
-        module_ = LoadLibraryW(L"version.dll");
+        module_ = LoadLibraryExW(L"version.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (module_ == nullptr) return;
         getSize_ = LoadVersionFn<GetSizeFn>(module_, "GetFileVersionInfoSizeW");
         getInfo_ = LoadVersionFn<GetInfoFn>(module_, "GetFileVersionInfoW");

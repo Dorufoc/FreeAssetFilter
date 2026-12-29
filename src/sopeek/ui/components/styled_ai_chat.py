@@ -1391,8 +1391,10 @@ class StyledAIToolApproval(QWidget):
 
         title = QLabel(f"工具请求 · {name}", self)
         title.setObjectName("StyledAIToolApprovalTitle")
+        title.setTextFormat(Qt.PlainText)
         details = QLabel(arguments, self)
         details.setObjectName("StyledAIToolApprovalDetails")
+        details.setTextFormat(Qt.PlainText)
         details.setWordWrap(True)
         details.setTextInteractionFlags(Qt.TextSelectableByMouse)
 

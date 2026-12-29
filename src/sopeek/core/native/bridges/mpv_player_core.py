@@ -316,12 +316,12 @@ class MPVDLLLoader:
                 # 1. 依赖 DLL 所在目录（core/native/bin/）
                 mpv_runtime_dir = str(native_bin_dir())
                 os.add_dll_directory(mpv_runtime_dir)
-                # 2. MSYS2 MinGW 路径（仅开发环境补充依赖搜索路径）：
-                #    优先 SPK_MSYS2_BIN 环境变量，未设置时回退默认安装路径；
-                #    发行环境两者都不存在时静默跳过，不硬编码依赖开发机布局。
-                msys2_mingw_bin = os.environ.get("SPK_MSYS2_BIN", r"C:\msys64\mingw64\bin")
-                if os.path.isdir(msys2_mingw_bin):
-                    os.add_dll_directory(msys2_mingw_bin)
+                # 2. MSYS2 MinGW 路径（仅非冻结开发环境补充依赖搜索路径）：
+                #    冻结生产态禁止把用户可写路径或环境变量加入 DLL 搜索目录，防 DLL 劫持。
+                if not getattr(sys, "frozen", False):
+                    msys2_mingw_bin = os.environ.get("SPK_MSYS2_BIN", r"C:\msys64\mingw64\bin")
+                    if os.path.isdir(msys2_mingw_bin):
+                        os.add_dll_directory(msys2_mingw_bin)
 
             dll_paths = self._get_dll_paths()
             
@@ -665,6 +665,7 @@ class MPVPlayerCore(QObject):
             self._observe_properties(mpv_handle)
             
             with self._state_lock:
+                self._mpv_handle = mpv_handle
                 self._initialized = True
             self._initialized_event.set()
             
@@ -677,7 +678,9 @@ class MPVPlayerCore(QObject):
 
                     try:
                         if not self._stop_event.is_set() and mpv_handle:
-                            event_ptr = self._dll_loader.dll.mpv_wait_event(mpv_handle, 0.01)
+                            # 配合 _send_command 入队后的 mpv_wakeup，实现命令 0ms 响应，
+                            # 同时把空闲轮询从 100Hz(0.01s) 降至 2Hz(0.5s)，消除空转耗电与 GIL 争用。
+                            event_ptr = self._dll_loader.dll.mpv_wait_event(mpv_handle, 0.5)
                             if event_ptr and not self._stop_event.is_set():
                                 event = event_ptr.contents
                                 extracted = None
@@ -695,10 +698,10 @@ class MPVPlayerCore(QObject):
         except Exception as e:
             exception_details("MPV工作线程致命错误", e)
         finally:
-            self._cleanup_mpv_handle(mpv_handle)
-
             with self._state_lock:
+                self._mpv_handle = None
                 self._initialized = False
+            self._cleanup_mpv_handle(mpv_handle)
             self._initialized_event.clear()
 
             # 检测非预期退出（崩溃）：如果 stop_event 未设置但线程退出了，说明是崩溃
@@ -765,9 +768,15 @@ class MPVPlayerCore(QObject):
             window_id = self._window_id
 
         config = {
-            # 视频输出配置
+            # 视频输出配置（Windows 核显友好：显式 D3D11 + Flip 模式 + 轻量双线性缩放）
             "vo": "gpu-next",
+            "gpu-api": "d3d11",
+            "d3d11-flip": "yes",
             "hwdec": "auto-safe",
+            "hwdec-codecs": "all",
+            "scale": "bilinear",
+            "dscale": "bilinear",
+            "cscale": "bilinear",
             "keep-open": "yes",
             # 注意：捆绑的 libmpv 构建只接受 yes/once/no（不支持 always）。
             # idle=yes 保持空闲常驻，防止 stop 命令清空播放列表后核心 SHUTDOWN 自杀。
@@ -2158,6 +2167,16 @@ class MPVPlayerCore(QObject):
                     error("命令队列仍然满，放弃执行命令")
                     self._resolve_command_result(command, None)
                     return None
+
+        # 入队后立即通过 mpv_wakeup 唤醒阻塞在 mpv_wait_event 的工作线程（0ms 响应）
+        if command_enqueued:
+            with self._state_lock:
+                active_handle = getattr(self, "_mpv_handle", None)
+            if active_handle and self._dll_loader.dll is not None:
+                try:
+                    self._dll_loader.dll.mpv_wakeup(active_handle)
+                except (OSError, AttributeError, ctypes.ArgumentError):
+                    pass
 
         # 锁已释放，其他 _send_command 调用方可以继续入队
         if command_enqueued and result_event.wait(timeout):

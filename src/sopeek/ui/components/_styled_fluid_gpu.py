@@ -202,6 +202,9 @@ class _FluidGPUShaderWidget(QRhiWidget):
             cap = int(get_memory_budget().tier.fluid_texture_max_px)
         except Exception:  # noqa: BLE001 - 预算不可用时给安全上限
             cap = 4096
+        # 柔焦流体氛围背景无需在 2.5K/4K 满分辨率跑 120× 过程式噪声哈希；
+        # 限制内部渲染长边 ≤720px 由 D3D11 硬件双线性零成本上采样，核显开销直降 10x+。
+        cap = min(cap, 720)
         dpr = float(self.devicePixelRatioF())
         width = max(1, round(self.width() * dpr))
         height = max(1, round(self.height() * dpr))

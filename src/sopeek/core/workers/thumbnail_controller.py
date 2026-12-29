@@ -77,7 +77,7 @@ class _GenerationTask(QRunnable):
         cancel_event: threading.Event,
     ) -> None:
         super().__init__()
-        self.setAutoDelete(True)
+        self.setAutoDelete(False)
         self._controller = controller
         self._file_paths = file_paths
         self._token = token
@@ -105,7 +105,7 @@ class _ClearTask(QRunnable):
         self, controller: ThumbnailController, token: int, paths=None
     ) -> None:
         super().__init__()
-        self.setAutoDelete(True)
+        self.setAutoDelete(False)
         self._controller = controller
         self._token = token
         #: ``None`` = 全量清除；列表 = 只清这些文件的缓存。
@@ -197,8 +197,9 @@ class ThumbnailController(QObject):
 
         # 非阻塞投递：任务完成/进度经 Qt 队列信号回传，调用方线程不在
         # 此等待工作线程启动（旧实现的 started.wait 是最长 10s 冻结点）。
-        thread_pools.pool("decode").start(
-            _GenerationTask(self, pending_files, token, self._cancel_event)
+        thread_pools.start(
+            _GenerationTask(self, pending_files, token, self._cancel_event),
+            pool_name="decode",
         )
         return True
 
@@ -220,7 +221,7 @@ class ThumbnailController(QObject):
             token = self._generation_token
             self._cancel_event.clear()
 
-        thread_pools.pool("decode").start(_ClearTask(self, token, paths))
+        thread_pools.start(_ClearTask(self, token, paths), pool_name="decode")
         return True
 
     def cancel(self) -> None:

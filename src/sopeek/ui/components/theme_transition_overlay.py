@@ -382,41 +382,37 @@ class _SnapshotTransitionOverlay(QWidget):
             return
         painter = QPainter(self)
         try:
-            # 快照按原生 DPR 保留；1:1 落点（见 _draw_snapshot）不做缩放，
-            # 平滑过滤仅在 DPR 存在取整差异时兜底。
-            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            # 1:1 快照无需开启 SmoothPixmapTransform，避免每帧软件滤波开销
             painter.setOpacity(self._opacity)
             self._draw_snapshot(painter)
         finally:
             painter.end()
 
     def _paint_reveal(self) -> None:
-        """径向揭示：整幅旧外观打底，自圆心挖出扩张圆洞透出新主题。
+        """径向揭示：通过 QPainterPath 差集裁剪只读快照透出圆内新主题。
 
-        洞直接挖在**快照位图**上（``DestinationOut`` 增量、抗锯齿），再整幅
-        以 ``SourceOver`` 绘制到控件：
-
-        - 不触碰控件背景存储——Qt 对子控件的绘制是就地合成，破坏性合成
-          模式会连下层内容一起清掉（实测 ``CompositionMode_Source`` 会把
-          父级像素一并覆盖）；且每帧重绘会先把下层按新主题重画，快照
-          ``SourceOver`` 覆盖后圆内透明处自然透出新主题；
-        - 洞只增不减：每帧按当前半径重挖（幂等），未扩张时不重复动作；
-        - 半径 0 时洞为空，整幅旧外观——点击瞬间不发新主题闪现；
-        - 抗锯齿圆缘由 ``DestinationOut`` 的椭圆覆盖率给出，与下方新主题
-          平滑过渡，无锯齿硬边。
+        相比每帧在整窗快照上做 ``DestinationOut`` 像素擦写，差集裁剪零内存分配、
+        不修改位图，在 2.5K/4K 120/240Hz 核显上可大幅降低带宽消耗。
         """
         center = self._reveal_center
         if center is None:
             return
         radius = self._revealed_radius
-        if radius > self._punched_radius and not self._snapshot.isNull():
-            self._punch_reveal_hole(center, radius)
         painter = QPainter(self)
         try:
-            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            if radius > 0.0:
+                from PySide6.QtGui import QPainterPath
+
+                clip_path = QPainterPath()
+                clip_path.addRect(QRectF(self.rect()))
+                hole = QPainterPath()
+                hole.addEllipse(QPointF(center), radius, radius)
+                painter.setClipPath(clip_path.subtracted(hole))
             self._draw_snapshot(painter)
         finally:
             painter.end()
+        self._punched_radius = max(self._punched_radius, radius)
 
     def _punch_reveal_hole(self, center: QPoint, radius: float) -> None:
         """在快照位图上挖出半径 *radius* 的圆洞（增量、抗锯齿）。

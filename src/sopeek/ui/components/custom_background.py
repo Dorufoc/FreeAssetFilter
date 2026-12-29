@@ -433,15 +433,17 @@ class CustomImageBackgroundWidget(QWidget):
     def _start_xfade(self, backdrop: QPixmap) -> None:
         """以旧背景帧为底图启动交叉过渡：新帧自进度 0 淡入（450ms）。"""
         self._xfade_backdrop = backdrop
+        self._xfade_new_frame: QImage | None = None
         self._xfade_active = True
         self._xfade_t = 0.0
         self._xfade_anim.stop()
         self._xfade_anim.start()
 
     def _finish_xfade(self) -> None:
-        """结束并清理交叉过渡：释放旧帧、停机。"""
+        """结束并清理交叉过渡：释放旧帧、新帧缓存并停机。"""
         self._xfade_active = False
         self._xfade_backdrop = None
+        self._xfade_new_frame = None
         self._xfade_t = 1.0
         self._xfade_anim.stop()
 
@@ -506,7 +508,17 @@ class CustomImageBackgroundWidget(QWidget):
                 else:
                     painter.setOpacity(1.0)
                     painter.drawPixmap(self.rect(), backdrop)
-                    new_frame = self._render_current_frame()
+                    # 整个过渡期间仅合成一次新帧并缓存，尺寸变化时再重算，
+                    # 避免 120/240Hz 下每帧分配整窗 QImage 并重绘壁纸。
+                    new_frame = getattr(self, "_xfade_new_frame", None)
+                    if (
+                        new_frame is None
+                        or new_frame.isNull()
+                        or new_frame.width() != self.width()
+                        or new_frame.height() != self.height()
+                    ):
+                        new_frame = self._render_current_frame()
+                        self._xfade_new_frame = new_frame
                     if new_frame is not None and not new_frame.isNull():
                         painter.setOpacity(max(0.0, min(1.0, t)))
                         painter.drawImage(0, 0, new_frame)

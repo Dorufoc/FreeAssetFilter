@@ -602,12 +602,17 @@ def _screen_dpr() -> float:
     return dpr if dpr > 0 else 1.0
 
 
+def clear_svg_caches() -> None:
+    """清空 SVG 渲染与着色 pixmap 缓存（供主题切换与内存压力释放调用）。"""
+    _svg_pixmap_cache.clear()
+
+
 def svg_tinted_pixmap(name: str, size: int, color: QColor) -> QPixmap:
     """Render ``sopeek/resources/icons/{name}.svg`` as a monochrome tinted pixmap.
 
     The whole SVG is colored via ``CompositionMode_SourceIn``, so it does not
     depend on whether the file declares fill/stroke.  Results are cached by
-    (name, size, color, dpr).
+    (name, size, color, dpr) with a bounded 512-entry cap.
 
     Args:
         name: File name (without ``.svg``) inside ``sopeek/resources/icons/``.
@@ -645,6 +650,9 @@ def svg_tinted_pixmap(name: str, size: int, color: QColor) -> QPixmap:
     finally:
         painter.end()
     tinted.setDevicePixelRatio(dpr)
+    if len(_svg_pixmap_cache) >= 512:
+        for stale_key in list(_svg_pixmap_cache)[:128]:
+            _svg_pixmap_cache.pop(stale_key, None)
     _svg_pixmap_cache[cache_key] = tinted
     return tinted
 

@@ -1035,18 +1035,31 @@ class StyledFluidBackground(QWidget):
         # Reset the wall-clock baseline so the first post-start delta
         # measures from here instead of from an arbitrarily old tick.
         self._last_tick_wall = time.monotonic()
-        hm = HeartbeatManager()
+        # 氛围背景直连 FrameScheduler（上限 60fps、不持有 request_high_rate 硬令牌），
+        # 既保证核显丝滑 60fps，又允许空闲 1.2s 后自动降频至 30fps 省电。
         try:
-            hm.register_tick_callback(
+            from sopeek.core.managers.frame_scheduler import frame_scheduler
+
+            frame_scheduler().subscribe(
                 self._tick_id(),
                 self._on_tick,
+                hz=60.0,
                 priority=3,
-                every_n_ticks=1,
                 owner=self,
-                use_fast_tick=True,
             )
-        except ValueError:
-            pass
+        except Exception:  # noqa: BLE001
+            hm = HeartbeatManager()
+            try:
+                hm.register_tick_callback(
+                    self._tick_id(),
+                    self._on_tick,
+                    priority=3,
+                    every_n_ticks=1,
+                    owner=self,
+                    use_fast_tick=False,
+                )
+            except ValueError:
+                pass
 
     def _create_time_state(self) -> _FluidTimeState:
         """Return the initial GPU animation state.
@@ -1107,7 +1120,13 @@ class StyledFluidBackground(QWidget):
         )
 
     def _stop_animation(self) -> None:
-        """Unregister the HeartbeatManager tick callback."""
+        """Unregister the frame scheduler / HeartbeatManager tick callback."""
+        try:
+            from sopeek.core.managers.frame_scheduler import frame_scheduler
+
+            frame_scheduler().unsubscribe(self._tick_id())
+        except Exception:  # noqa: BLE001
+            pass
         HeartbeatManager().unregister_tick_callback(self._tick_id())
 
     def _tick_id(self) -> str:
@@ -1148,8 +1167,8 @@ class StyledFluidBackground(QWidget):
                 self._transition_elapsed = 0.0
         if self._fade_in_active:
             self._advance_fade_in(delta)
+        # _sync_gpu_widget() 内部已调用 _gpu_widget.update()，无需重复触发。
         self._sync_gpu_widget()
-        self._gpu_widget.update()
 
     def _gpu_overlay_color(self) -> QColor:
         """GPU 淡入期间在着色器内平滑过渡遮罩 alpha（零额外 QWidget 合成开销）。"""

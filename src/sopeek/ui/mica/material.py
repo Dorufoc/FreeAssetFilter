@@ -727,7 +727,9 @@ class MicaMaterial(QObject):
         self._xfade_backdrop: Optional[QPixmap] = None
         #: 已交付层缓存：完整缓存键 -> (ViewportLayer, QPixmap)，往返切换即时应用；
         #: speculative 预烘结果也只进这里（见 prebake_theme_variant）。
-        self._layer_cache: dict = {}
+        from collections import OrderedDict as _OrderedDict
+
+        self._layer_cache: _OrderedDict = _OrderedDict()
         #: 在途 speculative 烘焙的完整缓存键（单飞；交付时路由进缓存，不提交为当前层）。
         self._speculative_key = None
         #: 在途 speculative 烘焙的 (overlay, surface_rgb)（交付组缓存键用）。

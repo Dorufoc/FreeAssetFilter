@@ -1394,19 +1394,40 @@ class OfficeConverter:
             except Exception as exc:  # noqa: BLE001
                 debug(f"设置 Office DisplayAlerts 失败（忽略）: {exc}")
 
-        # msoAutomationSecurityForceDisable = 3：预览不受信任文档时不执行宏。
+        # msoAutomationSecurityForceDisable = 3：预览不受信任文档时强制禁用宏（Fail-Closed）。
+        # 若 COM 服务不支持或拒绝禁用宏，直接中止 COM 转换并交由更安全的回退路径处理。
         try:
             app.AutomationSecurity = 3
         except Exception as exc:  # noqa: BLE001
-            debug(f"设置 Office AutomationSecurity 失败（忽略）: {exc}")
+            raise RuntimeError(
+                f"无法禁用 Office 宏安全策略（AutomationSecurity=3 失败），已中止 COM 转换: {exc}"
+            ) from exc
 
     @staticmethod
     def _open_com_document(app: Any, path: str, suffix: str) -> Any:
-        """按格式打开文档（只读），返回 Document / Workbook / Presentation。"""
+        """按格式以安全只读参数打开文档，抑制外部链接、模板弹窗与最近文件记录。"""
         if suffix in ("doc", "docx"):
-            return app.Documents.Open(path, ReadOnly=True)
+            try:
+                return app.Documents.Open(
+                    path,
+                    ConfirmConversions=False,
+                    ReadOnly=True,
+                    AddToRecentFiles=False,
+                    NoEncodingDialog=True,
+                )
+            except TypeError:
+                return app.Documents.Open(path, ReadOnly=True)
         if suffix in ("xls", "xlsx"):
-            return app.Workbooks.Open(path, ReadOnly=True, UpdateLinks=0)
+            try:
+                return app.Workbooks.Open(
+                    path,
+                    UpdateLinks=0,
+                    ReadOnly=True,
+                    IgnoreReadOnlyRecommended=True,
+                    AddToMru=False,
+                )
+            except TypeError:
+                return app.Workbooks.Open(path, ReadOnly=True, UpdateLinks=0)
         return app.Presentations.Open(
             path,
             ReadOnly=True,

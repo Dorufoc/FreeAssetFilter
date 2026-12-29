@@ -116,7 +116,12 @@ def _wait_with_cancel(
     while True:
         if should_stop():
             terminate_then_kill(process)
-            raise SubprocessCancelled(f"子进程已取消: {process.args!r}")
+            exe_name = (
+                process.args[0]
+                if isinstance(process.args, (list, tuple)) and process.args
+                else str(process.args)
+            )
+            raise SubprocessCancelled(f"子进程已取消: {exe_name}")
         wait_for = poll
         if deadline is not None:
             remaining = deadline - time.monotonic()

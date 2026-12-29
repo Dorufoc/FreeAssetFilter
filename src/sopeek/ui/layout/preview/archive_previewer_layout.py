@@ -749,8 +749,9 @@ class _ArchiveSearchWorker(QRunnable):
         return self._signals.search_failed
 
     def start(self) -> None:
-        """投递到全局线程池执行。"""
-        thread_pools.pool("interactive").start(self)
+        """投递到 io 线程池执行，避免长耗时 7z 解压占满 interactive 交互池。"""
+        self.setAutoDelete(False)
+        thread_pools.start(self, pool_name="io")
 
     def run(self) -> None:
         try:
@@ -801,8 +802,9 @@ class _ArchiveExtractWorker(QRunnable):
         return self._signals.extract_finished
 
     def start(self) -> None:
-        """投递到全局线程池执行。"""
-        thread_pools.pool("interactive").start(self)
+        """投递到 io 线程池执行，避免长耗时 7z 解压占满 interactive 交互池。"""
+        self.setAutoDelete(False)
+        thread_pools.start(self, pool_name="io")
 
     def run(self) -> None:
         try:

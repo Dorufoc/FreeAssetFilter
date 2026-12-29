@@ -13,11 +13,34 @@ Qt 缩放模糊近似（审查 3.1#15），不再直接 ImportError。
 """
 
 import math
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Optional
 
-from PySide6.QtCore import Qt, QRectF, QPointF
+from PySide6.QtCore import QCoreApplication, Qt, QRectF, QPointF
 from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QImage, QPixmap
+
+_SHADOW_PIXMAP_CACHE_MAX = 96
+_SHADOW_PIXMAP_CACHE: "OrderedDict[tuple[int, int, int, int, tuple[int, int, int, int], int], QPixmap]" = OrderedDict()
+_SHADOW_CACHE_QUIT_HOOKED = False
+
+
+def clear_soft_shadow_cache() -> None:
+    """清空预烘焙软阴影 QPixmap 缓存（退出与内存压力释放时调用）。"""
+    _SHADOW_PIXMAP_CACHE.clear()
+
+
+def _ensure_shadow_cache_quit_hook() -> None:
+    global _SHADOW_CACHE_QUIT_HOOKED
+    if _SHADOW_CACHE_QUIT_HOOKED:
+        return
+    app = QCoreApplication.instance()
+    if app is not None:
+        try:
+            app.aboutToQuit.connect(clear_soft_shadow_cache)
+            _SHADOW_CACHE_QUIT_HOOKED = True
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def draw_capsule(
@@ -454,21 +477,33 @@ def render_soft_shadow(
     blur_px = max(1, int(blur_px))
     # 阴影尾部（≈3σ）必须落在位图内，否则会在位图边界被硬切成矩形。
     pad = shadow_padding(blur_px, pad)
+    cache_key = (content_w, content_h, radius_px, blur_px, color_rgba, pad)
+    cached = _SHADOW_PIXMAP_CACHE.get(cache_key)
+    if cached is not None and not cached.isNull():
+        _SHADOW_PIXMAP_CACHE.move_to_end(cache_key)
+        return cached
+
     full_w = content_w + pad * 2
     full_h = content_h + pad * 2
     try:
         raw = _cached_shadow_bitmap(
             content_w, content_h, radius_px, blur_px, color_rgba, pad
         )
+        image = QImage(
+            raw, full_w, full_h, full_w * 4, QImage.Format_ARGB32
+        )
+        pixmap = QPixmap.fromImage(image.copy())
     except ImportError:
         # numpy 缺失：纯 Qt 回退（审查 3.1#15，与 minimalist_background 的
         # 降级策略一致），视觉近似、缓存键相同。
-        return QPixmap.fromImage(
+        pixmap = QPixmap.fromImage(
             _cached_qt_shadow_image(
                 content_w, content_h, radius_px, blur_px, color_rgba, pad
             )
         )
-    image = QImage(
-        raw, full_w, full_h, full_w * 4, QImage.Format_ARGB32
-    )
-    return QPixmap.fromImage(image.copy())
+    if not pixmap.isNull():
+        _ensure_shadow_cache_quit_hook()
+        _SHADOW_PIXMAP_CACHE[cache_key] = pixmap
+        while len(_SHADOW_PIXMAP_CACHE) > _SHADOW_PIXMAP_CACHE_MAX:
+            _SHADOW_PIXMAP_CACHE.popitem(last=False)
+    return pixmap

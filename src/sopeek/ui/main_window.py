@@ -2811,30 +2811,28 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                 return
         except Exception:  # noqa: BLE001 - 平台查询失败按不预热处理
             return
-        prewarm = None
-        prewarm_started = time.perf_counter()
+        # 不再在启动后 4s 于主线程同步创建一次性 SettingsWindow（实测阻塞主线程 ~455ms）；
+        # SettingsWindow 自身已具备「轻量空壳 + 分帧构建」能力，改为首次点击设置时按需构建，
+        # 此处仅在后台线程池异步预导入 layout.settings_layout，主线程零阻塞。
         try:
-            # 预导入设置布局模块：这是延迟加载路径里唯一仍在点击关键路径上
-            # 的冷导入成本（页面构建已移到窗口可见后的异步阶段）。
-            import layout.settings_layout  # noqa: F401  # 预热模块导入
-            prewarm = SettingsWindow(self, prewarm=True)
-            self._prepare_settings_prewarm_window(prewarm)
-            prewarm.destroyed.connect(
-                lambda _obj=None: QTimer.singleShot(0, self._prune_qss_registrations)
-            )
-            prewarm.show()
-            # WA_DontShowOnScreen 下 show() 只做布局/样式，不映射像素；
-            # 再强制一次原生 HWND 创建，保留建窗预热，但不会闪出窗口边框。
-            prewarm.winId()
-            debug(
-                "设置窗口启动预热完成: "
-                f"{(time.perf_counter() - prewarm_started) * 1000:.0f}ms"
-            )
-        except Exception as exc:  # noqa: BLE001 - 预热失败不能影响启动
-            debug(f"设置窗口启动预热失败：{exc}")
-        finally:
-            if prewarm is not None:
-                QTimer.singleShot(60, lambda w=prewarm: self._finish_settings_prewarm(w))
+            from PySide6.QtCore import QRunnable
+            from sopeek.core import pools as thread_pools
+
+            class _SettingsModulePreload(QRunnable):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.setAutoDelete(False)
+
+                def run(self) -> None:
+                    try:
+                        import layout.settings_layout  # noqa: F401
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            thread_pools.start(_SettingsModulePreload(), pool_name="background")
+            debug("设置模块后台预导入已调度（设置窗口改为首次点击按需构建）")
+        except Exception as exc:  # noqa: BLE001 - 预导入失败不能影响启动
+            debug(f"设置模块后台预导入调度失败：{exc}")
 
     @staticmethod
     def _prepare_settings_prewarm_window(prewarm: QWidget) -> None:
@@ -4222,6 +4220,12 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         （见 :meth:`_finalize_panels`），改由文件池就绪后触发。
         """
         super().showEvent(event)
+        try:
+            from sopeek.core.managers.display_timing import DisplayTiming
+
+            DisplayTiming().follow_window(self)
+        except Exception:  # noqa: BLE001
+            pass
         if getattr(self, "_background_mode", "mica") == "acrylic":
             self._apply_native_acrylic_mode(True)
         # （MicaMaterial lazy=True），这里在窗口显示后的第一轮事件循环里
@@ -4696,6 +4700,12 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         # 在激活的当拍先落到文件列表，避免路径框被动获焦，并保证方向键
         # 文件导航立即可用；已有焦点时不做任何改动。
         if event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            try:
+                from sopeek.core.managers.display_timing import DisplayTiming
+
+                DisplayTiming().follow_window(self)
+            except Exception:  # noqa: BLE001
+                pass
             self._restore_default_focus_if_needed()
         if (
             event.type() == QEvent.ActivationChange
@@ -8297,6 +8307,12 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
         之前完成；这里只补发显示后才就绪的轻量项。
         """
         super().showEvent(event)
+        try:
+            from sopeek.core.managers.display_timing import DisplayTiming
+
+            DisplayTiming().follow_window(self)
+        except Exception:  # noqa: BLE001
+            pass
         if getattr(self, "_settings_background_mode", "") == "acrylic":
             self._apply_settings_acrylic(True)
         # 延迟内容加载；present() 会在首帧揭开后再安排，避免两处重复。

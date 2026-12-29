@@ -648,6 +648,16 @@ private:
         // 都不执行，循环会在几毫秒内空转 10 次后退出；此时进程仍持有 exe 锁，
         // 目录（只剩 SopeekInstaller.exe）永远删不掉。修复有两点：等待放在循环体
         // 最前（与条件无关），且 if 的命令体用括号显式分组。
+        // 安全守卫（防 cmd.exe %VAR% 展开与元字符命令注入）：
+        // 拒绝任何可能逃逸双引号或触发环境变量展开的字符；若命中则改用
+        // MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT) 兜底，绝不拼接进 cmd.exe。
+        constexpr const wchar_t* kCmdUnsafeChars = L"%\"^&|<>()!;\r\n`";
+        if (tempDirectory_.find_first_of(kCmdUnsafeChars) != std::wstring::npos) {
+            DiagLog(L"maintenance temp cleanup rejected unsafe path characters; scheduling reboot delete");
+            MoveFileExW(tempDirectory_.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            return;
+        }
+
         constexpr int kDeleteAttempts = 10;
         std::wstring commandLine = L"\"" + cmdPath + L"\" /d /c for /l %i in (1,1,";
         commandLine += std::to_wstring(kDeleteAttempts);
@@ -727,7 +737,7 @@ void EnableProcessDpiAwareness() {
         if (setContext && setContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return;
     }
 
-    HMODULE shcore = LoadLibraryW(L"shcore.dll");
+    HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (shcore) {
         using SetProcessDpiAwarenessFn = HRESULT(WINAPI*)(PROCESS_DPI_AWARENESS);
         auto setAwareness = reinterpret_cast<SetProcessDpiAwarenessFn>(
@@ -744,6 +754,10 @@ void EnableProcessDpiAwareness() {
 }  // namespace
 
 int APIENTRY WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
+    // 安全加固：进程最早入口限定系统 DLL 仅从 System32 搜索，杜绝 Downloads/Temp 同目录 DLL 劫持。
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    SetDllDirectoryW(L"");
+
     // §6：必须位于 WinMain 最早期，早于任何窗口创建与 COM 初始化。
     EnableProcessDpiAwareness();
 
