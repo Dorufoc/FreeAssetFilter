@@ -1,0 +1,10 @@
+# Local production footage, rendered media and isolated Sopeek sessions.
+/qa/
+/assets/
+/out/
+/audio/
+/视听/
+/山海集/
+/fonts/
+__pycache__/
+
