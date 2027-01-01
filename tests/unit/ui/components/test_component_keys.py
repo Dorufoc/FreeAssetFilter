@@ -485,6 +485,104 @@ def test_dialog_arrow_key_moves_focus_between_fields(host: QWidget, qapp: Any) -
         qapp.processEvents()
 
 
+def test_dialog_line_edit_left_right_move_caret_without_stealing_focus(
+    host: QWidget, qapp: Any
+) -> None:
+    """弹窗内单行输入框按 ``←``/``→`` 必须移动光标，不得切走焦点。"""
+    from PySide6.QtWidgets import QVBoxLayout
+
+    from sopeek.ui.components.styled_dialog import StyledDialog
+    from sopeek.ui.components.styled_lineedit import StyledLineEdit
+
+    body = QWidget()
+    layout = QVBoxLayout(body)
+    edit = StyledLineEdit(text="abcd", size="default")
+    layout.addWidget(edit)
+
+    dialog = StyledDialog(title="输入", body_widget=body, parent=host, animate=False)
+    dialog.add_footer_button("取消", variant="ghost")
+    dialog.add_footer_button("确定", variant="primary")
+    dialog.show()
+    qapp.processEvents()
+    try:
+        edit.setFocus()
+        edit.setCursorPosition(2)
+        qapp.processEvents()
+        assert QApplication.focusWidget() is edit
+
+        QTest.keyClick(edit, Qt.Key.Key_Left)
+        qapp.processEvents()
+        assert QApplication.focusWidget() is edit
+        assert edit.cursorPosition() == 1
+
+        QTest.keyClick(edit, Qt.Key.Key_Right)
+        qapp.processEvents()
+        assert QApplication.focusWidget() is edit
+        assert edit.cursorPosition() == 2
+
+        QTest.keyClick(edit, Qt.Key.Key_Right)
+        qapp.processEvents()
+        assert QApplication.focusWidget() is edit
+        assert edit.cursorPosition() == 3
+
+        # 垂直方向键仍保留空间导航语义（移到下方按钮）
+        QTest.keyClick(edit, Qt.Key.Key_Down)
+        qapp.processEvents()
+        assert QApplication.focusWidget() is not edit
+    finally:
+        dialog.close_dialog(0)
+        qapp.processEvents()
+        dialog.deleteLater()
+        qapp.processEvents()
+
+
+def test_drawer_line_edit_left_right_move_caret_without_stealing_focus(
+    host: QWidget, qapp: Any
+) -> None:
+    """抽屉内单行输入框按 ``←``/``→`` 必须移动光标，不得切走焦点。"""
+    from PySide6.QtWidgets import QVBoxLayout
+
+    from sopeek.ui.components.styled_button import StyledButton
+    from sopeek.ui.components.styled_drawer import StyledDrawer
+    from sopeek.ui.components.styled_lineedit import StyledLineEdit
+
+    drawer = StyledDrawer(parent=host)
+    lay = QVBoxLayout(drawer.panel)
+    edit = StyledLineEdit(text="abcd", size="default", parent=drawer.panel)
+    btn = StyledButton("确定", variant="primary", parent=drawer.panel)
+    btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    lay.addWidget(edit)
+    lay.addWidget(btn)
+    drawer.open_drawer()
+    QTest.qWait(400)
+    qapp.processEvents()
+    try:
+        edit.setFocus()
+        edit.setCursorPosition(2)
+        qapp.processEvents()
+        assert QApplication.focusWidget() is edit
+
+        QTest.keyClick(edit, Qt.Key.Key_Left)
+        qapp.processEvents()
+        assert QApplication.focusWidget() is edit
+        assert edit.cursorPosition() == 1
+
+        QTest.keyClick(edit, Qt.Key.Key_Right)
+        qapp.processEvents()
+        assert QApplication.focusWidget() is edit
+        assert edit.cursorPosition() == 2
+
+        QTest.keyClick(edit, Qt.Key.Key_Down)
+        qapp.processEvents()
+        assert QApplication.focusWidget() is btn
+    finally:
+        drawer.close_drawer()
+        QTest.qWait(400)
+        qapp.processEvents()
+        drawer.deleteLater()
+        qapp.processEvents()
+
+
 def test_drawer_close_restores_previous_focus(host: QWidget, qapp: Any) -> None:
     """抽屉关闭后焦点回到打开前的控件（而不是落到路径框）。"""
     from PySide6.QtWidgets import QLineEdit

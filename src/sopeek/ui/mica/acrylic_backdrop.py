@@ -38,6 +38,9 @@ from sopeek.ui.mica.winapi import (
     WCA_ACCENT_POLICY,
     _ACCENT_POLICY,
     _WINDOWCOMPOSITIONATTRIBDATA,
+    clear_window_region,
+    set_window_acrylic,
+    set_window_rounded_region,
     windows_build_number,
 )
 from sopeek.utils.app_logger import debug, warning
@@ -49,6 +52,8 @@ ACCENT_ENABLE_HOSTBACKDROP: int = 5
 DEFAULT_BLUR_AMOUNT: float = 9.0
 
 _BACKDROP_WND_CLASS = "SopeekRoundedAcrylicBackdrop"
+_WCA_BACKDROP_WND_CLASS = "SopeekWcaAcrylicBackdrop"
+_WM_ERASEBKGND = 0x0014
 
 if IS_WINDOWS:  # pragma: no cover - 仅 Windows 加载系统 DLL
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -976,6 +981,307 @@ class RoundedAcrylicBackdrop:
 
         if self._hwnd and _user32 is not None:
             try:
+                _user32.DestroyWindow(self._hwnd)
+            except OSError:
+                pass
+            self._hwnd = 0
+
+
+# ── Windows 10 WCA 伴生圆角亚克力底层（绕开 WS_EX_LAYERED 互斥）────────
+
+_wca_wndclass_registered = False
+_wca_wndproc_ref: Optional[object] = None
+
+
+def _ensure_wca_backdrop_class() -> bool:
+    """惰性注册 Win10 WCA 伴生窗口类（幂等）。"""
+    global _wca_wndclass_registered, _wca_wndproc_ref, _set_window_pos_fn
+
+    if not IS_WINDOWS or _user32 is None:
+        return False
+    if _wca_wndclass_registered:
+        return True
+    try:
+        _user32.DefWindowProcW.argtypes = [
+            wintypes.HWND,
+            ctypes.c_uint,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        _user32.DefWindowProcW.restype = ctypes.c_ssize_t
+        _user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        _user32.RegisterClassExW.restype = wintypes.ATOM
+        hinst = None
+        if _kernel32 is not None:
+            _kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+            _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+            hinst = _kernel32.GetModuleHandleW(None)
+
+        def _wndproc(h, m, w, l):
+            # 吞掉 WM_ERASEBKGND，避免 GDI 刷出不透明白/黑底色遮挡 WCA 模糊
+            if m == _WM_ERASEBKGND:
+                return 1
+            return _user32.DefWindowProcW(h, m, w, l)
+
+        _wca_wndproc_ref = _WNDPROC_T(_wndproc)
+        wc = _WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+        wc.lpfnWndProc = _wca_wndproc_ref
+        wc.hInstance = hinst
+        wc.hbrBackground = None
+        wc.lpszClassName = _WCA_BACKDROP_WND_CLASS
+        _user32.RegisterClassExW(ctypes.byref(wc))
+        _wca_wndclass_registered = True
+
+        if _set_window_pos_fn is None:
+            swp = _user32.SetWindowPos
+            swp.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            swp.restype = ctypes.c_int
+            _set_window_pos_fn = swp
+        return True
+    except Exception as exc:  # noqa: BLE001
+        warning(f"[acrylic_backdrop] 注册 Win10 WCA 伴生窗口类失败：{exc}")
+        return False
+
+
+class WcaAcrylicBackdrop:
+    """Windows 10 专用伴生圆角亚克力底层窗口（无 ``WS_EX_LAYERED``）。
+
+    用于承载 ``FloatingPoolWindow`` 等自带 ``WA_TranslucentBackground``
+    （``WS_EX_LAYERED`` / ``UpdateLayeredWindow``）的异形浮窗：
+    * 伴生窗口本身仅设 ``WS_POPUP`` + ``WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
+      WS_EX_TOOLWINDOW``（**不带 ``WS_EX_LAYERED`` 与 ``WS_EX_NOREDIRECTIONBITMAP``**）；
+    * 通过 ``SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)``
+      （1803+）或 ``ACCENT_ENABLE_BLURBEHIND``（1507–1709）由 DWM 提供实时硬件模糊；
+    * 通过 ``SetWindowRgn`` 对伴生窗口做精确圆角/正圆裁剪（Win10 DWM 严格尊重
+      ``SetWindowRgn``，且不裁切前景浮窗的抗锯齿描边与柔和外投影）。
+
+    对外接口与 :class:`RoundedAcrylicBackdrop` 保持一致。
+    """
+
+    def __init__(
+        self,
+        tint_rgba: tuple[int, int, int, int] = (16, 16, 18, 175),
+        *,
+        dark: Optional[bool] = None,
+    ) -> None:
+        self._tint_rgba = tuple(int(c) for c in tint_rgba)
+        self._dark = dark
+        self._hwnd: int = 0
+        self._active: bool = False
+        self._visible: bool = False
+        self._last_pos_key: Optional[tuple[int, int, int, int, int, bool]] = None
+        self._last_xy: Optional[tuple[int, int, int]] = None
+        self._last_geom_key: Optional[tuple[int, int, int, int, int]] = None
+
+    @property
+    def is_active(self) -> bool:
+        """当前 Win10 WCA 伴生底层是否已成功建立并运行。"""
+        return self._active and self._hwnd != 0
+
+    @property
+    def hwnd(self) -> int:
+        """伴生窗口句柄（未创建时为 0）。"""
+        return self._hwnd
+
+    def set_tint_rgba(
+        self,
+        tint_rgba: tuple[int, int, int, int],
+        *,
+        dark: Optional[bool] = None,
+    ) -> bool:
+        """更新亚克力染色与深浅色属性（已激活时立即下发到伴生窗口）。"""
+        self._tint_rgba = tuple(int(c) for c in tint_rgba)
+        if dark is not None:
+            self._dark = dark
+        if not self._active or not self._hwnd:
+            return False
+        return set_window_acrylic(
+            self._hwnd,
+            True,
+            tint_rgba=self._tint_rgba,
+            dark=self._dark,
+            fallback_blur=True,
+        )
+
+    def attach(self, host_hwnd: int) -> bool:
+        """创建并绑定 Win10 WCA 伴生底层窗口（幂等；失败返回 False）。"""
+        if self._active and self._hwnd:
+            return True
+        if not IS_WINDOWS or not host_hwnd or not _ensure_wca_backdrop_class():
+            return False
+        try:
+            # 绝不添加 WS_EX_LAYERED / WS_EX_NOREDIRECTIONBITMAP，确保 Win10 DWM
+            # 正常渲染 ACCENT_ENABLE_ACRYLICBLURBEHIND。
+            ex_style = 0x00000020 | 0x08000000 | 0x00000080  # TRANSPARENT | NOACTIVATE | TOOLWINDOW
+            ws_popup = 0x80000000
+            _user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD,
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                wintypes.DWORD,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.HWND,
+                wintypes.HMENU,
+                wintypes.HINSTANCE,
+                wintypes.LPVOID,
+            ]
+            _user32.CreateWindowExW.restype = wintypes.HWND
+            hinst = None
+            if _kernel32 is not None:
+                _kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+                _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+                hinst = _kernel32.GetModuleHandleW(None)
+            hwnd = _user32.CreateWindowExW(
+                ex_style,
+                _WCA_BACKDROP_WND_CLASS,
+                "",
+                ws_popup,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            if not hwnd:
+                warning(
+                    f"[acrylic_backdrop] WCA 伴生窗口 CreateWindowExW 失败: "
+                    f"last_error={ctypes.get_last_error()}"
+                )
+                return False
+            self._hwnd = int(hwnd)
+            if not set_window_acrylic(
+                self._hwnd,
+                True,
+                tint_rgba=self._tint_rgba,
+                dark=self._dark,
+                fallback_blur=True,
+            ):
+                self.destroy()
+                return False
+            self._active = True
+            return True
+        except Exception as exc:  # noqa: BLE001
+            warning(f"[acrylic_backdrop] WcaAcrylicBackdrop.attach 失败：{exc}")
+            self.destroy()
+            return False
+
+    def sync_pos(self, host_hwnd: int, screen_x: int, screen_y: int) -> None:
+        """高频拖动快路径：仅同步伴生窗口物理位置。"""
+        if not self._active or not self._hwnd or not host_hwnd or not self._visible:
+            return
+        swp = _set_window_pos_fn
+        if swp is None:
+            return
+        hh = int(host_hwnd)
+        sx = int(screen_x)
+        sy = int(screen_y)
+        xy_key = (hh, sx, sy)
+        if xy_key == self._last_xy:
+            return
+        flags = 0x0001 | 0x0008 | 0x0010 | 0x0200 | 0x0400
+        if self._last_xy is not None and self._last_xy[0] == hh:
+            flags |= 0x0004  # SWP_NOZORDER
+        swp(self._hwnd, hh, sx, sy, 0, 0, flags)
+        self._last_xy = xy_key
+        if self._last_pos_key is not None:
+            self._last_pos_key = (
+                hh,
+                sx,
+                sy,
+                self._last_pos_key[3],
+                self._last_pos_key[4],
+                self._last_pos_key[5],
+            )
+
+    def sync(
+        self,
+        host_hwnd: int,
+        screen_x: int,
+        screen_y: int,
+        win_w: int,
+        win_h: int,
+        clip_x: float,
+        clip_y: float,
+        clip_w: float,
+        clip_h: float,
+        radius: float,
+        *,
+        opacity: float = 1.0,
+        visible: bool = True,
+    ) -> None:
+        """同步伴生窗口的位置、尺寸、Z 序与硬件圆角裁剪区域（物理像素）。"""
+        if not self._active or not self._hwnd or not host_hwnd:
+            return
+
+        win_w = max(1, int(win_w))
+        win_h = max(1, int(win_h))
+        rx = int(round(clip_x))
+        ry = int(round(clip_y))
+        rw = max(1, int(round(clip_w)))
+        rh = max(1, int(round(clip_h)))
+        rr = max(0, int(round(min(float(radius), min(rw, rh) / 2.0))))
+        op = max(0.0, min(1.0, float(opacity)))
+
+        # 1) 同步窗口位置、尺寸、可见性与 Z 序（紧贴 host_hwnd 正下方）
+        show_now = bool(visible) and op > 0.01
+        hh = int(host_hwnd)
+        sx = int(screen_x)
+        sy = int(screen_y)
+        pos_key = (hh, sx, sy, win_w, win_h, show_now)
+        if pos_key != self._last_pos_key:
+            swp = _set_window_pos_fn or _user32.SetWindowPos
+            flags = 0x0010 | 0x0200 | 0x0400  # NOACTIVATE | NOOWNERZORDER | NOSENDCHANGING
+            if show_now != self._visible:
+                flags |= 0x0040 if show_now else 0x0080  # SHOWWINDOW / HIDEWINDOW
+            elif show_now:
+                flags |= 0x0008  # NOREDRAW
+            swp(self._hwnd, hh, sx, sy, win_w, win_h, flags)
+            self._visible = show_now
+            self._last_pos_key = pos_key
+            self._last_xy = (hh, sx, sy) if show_now else None
+
+        # 2) 同步 SetWindowRgn 硬件圆角/正圆裁剪（不裁切前景浮窗）
+        geom_key = (rx, ry, rw, rh, rr)
+        if show_now and geom_key != self._last_geom_key:
+            set_window_rounded_region(self._hwnd, rx, ry, rw, rh, rr)
+            self._last_geom_key = geom_key
+
+    def hide(self) -> None:
+        """隐藏伴生窗口。"""
+        if not self._hwnd or _user32 is None:
+            return
+        if self._visible:
+            _user32.ShowWindow(self._hwnd, 0)  # SW_HIDE
+            self._visible = False
+            self._last_pos_key = None
+            self._last_xy = None
+
+    def destroy(self) -> None:
+        """销毁伴生窗口并清理 WCA 与区域（幂等）。"""
+        self._active = False
+        self._visible = False
+        self._last_pos_key = None
+        self._last_xy = None
+        self._last_geom_key = None
+        if self._hwnd and _user32 is not None:
+            try:
+                set_window_acrylic(self._hwnd, False)
+                clear_window_region(self._hwnd)
                 _user32.DestroyWindow(self._hwnd)
             except OSError:
                 pass

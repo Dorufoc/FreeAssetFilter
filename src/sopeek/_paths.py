@@ -138,9 +138,16 @@ def native_source_root() -> Path:
 def launcher_dir() -> Path:
     """返回独显启动器目录（``SPK-Launcher.exe`` 的构建与安装位置）。
 
+    源码态位于 ``<repo>/packaging/launcher/``（与 ``build_launcher.ps1``
+    及 ``packaging/build.py`` 收集源一致）；PyInstaller 6 onedir 冻结态由
+    ``packaging/build.py`` 投放至 ``_internal/launcher/``（即 ``src_dir()/launcher``）。
+
     Returns:
-        Path: ``<repo>/packaging/launcher/``。
+        Path: ``<repo>/packaging/launcher/``（源码态）或
+        ``<_internal>/launcher/``（冻结态）。
     """
+    if getattr(os.sys, "frozen", False):
+        return src_dir() / "launcher"
     return repo_root() / "packaging" / "launcher"
 
 

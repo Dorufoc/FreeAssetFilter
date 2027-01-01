@@ -564,16 +564,17 @@ DEFAULT_SETTINGS_V2: Dict[str, Any] = {
     "performance": {
         # 性能档位（设置页「性能档位」三段选择）：
         # "performance"（性能） | "balanced"（均衡，默认） | "powersave"（省电）。
-        # 提交时经 SettingsLayout._submit_settings 下发到三钩子
+        # 启动时由 app.main._init_settings_manager 应用，提交时经
+        # SettingsLayout._submit_settings 下发到三钩子
         #（platform_gpu.apply_gpu_profile / platform_threads
         # .apply_process_power_policy / platform_timing.set_active_profile）。
         # 注意：工作线程钩子（MMCSS/钉核）在线程入口注册，只影响
         # 新建/下轮工作线程会话，不追溯已在跑的线程。
         "profile": "balanced",
-        # 使用硬件加速（设置页「使用硬件加速」开关，默认关闭）：
+        # 使用硬件加速（设置页「使用硬件加速」开关，默认开启）：
         # 开启后下次启动经 SPK-Launcher.exe 请求独立显卡；启动器缺失或
         # PE 导出校验失败时自动回退直启。
-        "hardware_acceleration": False,
+        "hardware_acceleration": True,
     },
     "general": {
         # 主界面布局（设置页「通用」分类）：
@@ -633,6 +634,10 @@ DEFAULT_SETTINGS_V2: Dict[str, Any] = {
         # MainWindow._load_office_preview_mode 读取，提交时经
         # MainWindow.set_office_preview_mode 下发。
         "office_preview_mode": "native",
+        # 系统缩略图缓存与自动分层预热（设置页「通用」分类，默认开启）：
+        # 进入目录时先零网络读 Windows thumbcache_*.db，再快抽/异步提取；
+        # 专业格式或系统提取失败自动回退 Sopeek 内置 Rust/FFmpeg/Python 引擎。
+        "system_thumbnail_cache": True,
     },
     "update": {
         # 更新检查源（设置页「检查更新」页，默认 GitHub）：
@@ -1027,7 +1032,7 @@ class SettingsManagerV2:
 
         # performance 域合并：profile 为扁平键，只接受三档合法值；
         # 旧文件缺键或非法值时回退默认 balanced（不抛异常）。
-        # hardware_acceleration 为布尔白名单键，非布尔值一律丢弃并回退 False。
+        # hardware_acceleration 为布尔白名单键，非布尔值一律丢弃并回退 True。
         if "performance" in loaded and isinstance(loaded["performance"], dict):
             perf_loaded = loaded["performance"]
             staged_profile = perf_loaded.get("profile", None)
@@ -1108,6 +1113,11 @@ class SettingsManagerV2:
                 "native",
             ):
                 merged["general"]["office_preview_mode"] = staged_office_mode
+            # system_thumbnail_cache 为默认 True 的布尔白名单键：
+            # 非布尔值丢弃并回退 True；旧文件缺键亦为 True。
+            staged_sys_thumb = general_loaded.get("system_thumbnail_cache", None)
+            if isinstance(staged_sys_thumb, bool):
+                merged["general"]["system_thumbnail_cache"] = staged_sys_thumb
 
         # update 域合并：source 只接受已登记的更新源标识（github/gitcode），
         # 旧文件缺键或非法值时回退默认 github（不抛异常）。

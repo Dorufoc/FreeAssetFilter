@@ -14,7 +14,7 @@ qa/review_log.md qa/inspect-local.mjs qa/fluentText.log qa/fluentText.json qa/fl
 qa/acceptance-fluent.log qa/render-fluent.log qa/benchmark.json qa/export-check.txt
 qa/fluent-sheet.png qa/fluent-phone.png qa/fluent-audio-wave.png qa/fluent-audio-spectrum.png
 qa/format_scope.json qa/fluent-probe.json qa/position_check.py qa/fluent-position.json""".split())
-files.update('qa/'+p.name for p in (base/'qa').glob('smooth-strip-*.png'))
+files.update('qa/'+p.name for p in (base/'qa').glob('smoothFinal-strip-*.png'))
 names = re.search(r"const names='([^']+)'", (base/'film.js').read_text(encoding='utf8'))
 files.update(f'assets/{name}.png' for name in names.group(1).split())
 takes = json.loads((base/'assets/takes.json').read_text(encoding='utf8'))

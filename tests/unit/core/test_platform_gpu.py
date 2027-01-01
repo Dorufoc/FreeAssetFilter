@@ -21,6 +21,21 @@ def test_launcher_path_lives_in_packaging_launcher() -> None:
     assert path.parent.parent.name == "packaging"
 
 
+def test_launcher_path_in_frozen_mode_uses_internal_launcher(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """冻结态（PyInstaller 6 onedir）与 packaging/build.py 投递的 _internal/launcher/ 对齐。"""
+    import sopeek._paths as spk_paths
+
+    fake_internal = tmp_path / "Sopeek" / "_internal"
+    fake_pkg_dir = fake_internal / "sopeek"
+    monkeypatch.setattr(spk_paths.os.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(spk_paths, "package_dir", lambda: fake_pkg_dir)
+
+    path = platform_gpu.launcher_exe_path()
+    assert path == fake_internal / "launcher" / platform_gpu.LAUNCHER_EXE_NAME
+
+
 def test_launcher_exists_matches_filesystem() -> None:
     assert platform_gpu.launcher_exists() is platform_gpu.launcher_exe_path().is_file()
 

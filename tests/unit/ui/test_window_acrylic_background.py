@@ -200,6 +200,7 @@ def test_win10_fallback_for_native_acrylic_and_floating_pool(qapp):
     wca_calls = []
     with (
         patch.object(winapi, "windows_build_number", return_value=19045),
+        patch.object(winapi, "is_dwm_composition_enabled", return_value=True),
         patch.object(
             winapi,
             "dwm_extend_frame_into_client_area",
@@ -216,22 +217,20 @@ def test_win10_fallback_for_native_acrylic_and_floating_pool(qapp):
         assert len(wca_calls) == 1
         assert wca_calls[0][2]["tint_rgba"] == (8, 8, 10, 180)
 
-    # 2. FloatingPoolWindow 在 RoundedAcrylicBackdrop 失败时自动回退到 WCA + SetWindowRgn
-    fp_wca = []
-    fp_rgn = []
+    # 2. FloatingPoolWindow 在 Win11 RoundedAcrylicBackdrop 不可用时，改用无 WS_EX_LAYERED
+    # 的 WcaAcrylicBackdrop 伴生窗口，而不是直接对分层浮窗自身调用 WCA
+    wca_sync_calls = []
     with (
+        patch("sopeek.ui.floating_pool_window.is_dwm_composition_enabled", return_value=True),
         patch("sopeek.ui.floating_pool_window.is_system_transparency_enabled", return_value=True),
         patch("sopeek.ui.floating_pool_window.is_battery_saver_enabled", return_value=False),
         patch("sopeek.ui.floating_pool_window.RoundedAcrylicBackdrop.attach", return_value=False),
+        patch("sopeek.ui.floating_pool_window.WcaAcrylicBackdrop.attach", return_value=True),
         patch(
-            "sopeek.ui.floating_pool_window.set_window_acrylic",
-            side_effect=lambda h, en, **kw: fp_wca.append((h, en)) or True,
+            "sopeek.ui.floating_pool_window.WcaAcrylicBackdrop.sync",
+            side_effect=lambda *a, **kw: wca_sync_calls.append((a, kw)),
         ),
-        patch(
-            "sopeek.ui.floating_pool_window.set_window_rounded_region",
-            side_effect=lambda *a: fp_rgn.append(a) or True,
-        ),
-        patch("sopeek.ui.floating_pool_window.clear_window_region", return_value=True),
+        patch("sopeek.ui.floating_pool_window.window_rect", return_value=(100, 100, 64, 64)),
         patch.object(QApplication, "platformName", return_value="windows"),
     ):
         pool = FloatingPoolWindow()
@@ -239,10 +238,110 @@ def test_win10_fallback_for_native_acrylic_and_floating_pool(qapp):
             with patch.object(FloatingPoolWindow, "_native_hwnd", return_value=54321):
                 ok = pool._apply_native_acrylic(force=True)
                 assert ok is True
-                assert pool._acrylic_backend == "wca"
+                assert pool._acrylic_backend == "wca_backdrop"
                 assert pool.is_acrylic_active is True
-                assert fp_wca and fp_wca[0] == (54321, True)
-                assert len(fp_rgn) >= 1
+                assert len(wca_sync_calls) >= 1
         finally:
             pool.close()
             pool.deleteLater()
+
+
+def test_winapi_dwm_and_wca_version_compliance():
+    import ctypes
+    from types import SimpleNamespace
+    from sopeek.ui.mica import winapi
+
+    # 1. dwm_use_dark_mode：Win10 1809–1909 使用属性 19，20H1+/Win11 优先使用 20
+    attr_log: list[int] = []
+
+    def _fake_dwm_set_attr(hwnd, attr, val_ptr, size):
+        attr_log.append(int(attr.value))
+        return 0  # S_OK
+
+    fake_dwmapi = SimpleNamespace(DwmSetWindowAttribute=_fake_dwm_set_attr)
+
+    with patch.object(winapi, "_get_dwmapi", return_value=fake_dwmapi):
+        with patch.object(winapi, "windows_build_number", return_value=17763):
+            assert winapi.dwm_use_dark_mode(100, True) is True
+            assert attr_log[-1] == winapi.DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1
+
+        with patch.object(winapi, "windows_build_number", return_value=19045):
+            assert winapi.dwm_use_dark_mode(100, True) is True
+            assert attr_log[-1] == winapi.DWMWA_USE_IMMERSIVE_DARK_MODE
+
+        with patch.object(winapi, "windows_build_number", return_value=16299):
+            assert winapi.dwm_use_dark_mode(100, True) is False
+
+    # 2. set_window_acrylic：Win10 上检测到 WS_EX_LAYERED 时必须拒绝并返回 False
+    with (
+        patch.object(winapi, "is_dwm_composition_enabled", return_value=True),
+        patch.object(winapi, "windows_build_number", return_value=19045),
+        patch.object(winapi, "is_window_layered", return_value=True),
+    ):
+        assert winapi.set_window_acrylic(99999, True) is False
+
+    # 3. set_window_acrylic：DWM 合成未启用时安全返回 False
+    with patch.object(winapi, "is_dwm_composition_enabled", return_value=False):
+        assert winapi.set_window_acrylic(99999, True) is False
+        assert winapi.set_native_acrylic(99999, True) is False
+
+    # 4. Win10 1507–1709（Build 15063）直接走 ACCENT_ENABLE_BLURBEHIND(3), Flags=0
+    recorded_policies: list[tuple[int, int, int]] = []
+
+    def _fake_set_wca(hwnd, data_ptr):
+        data = ctypes.cast(
+            data_ptr, ctypes.POINTER(winapi._WINDOWCOMPOSITIONATTRIBDATA)
+        ).contents
+        pol = ctypes.cast(
+            data.Data, ctypes.POINTER(winapi._ACCENT_POLICY)
+        ).contents
+        recorded_policies.append(
+            (int(pol.AccentState), int(pol.AccentFlags), int(pol.GradientColor))
+        )
+        return 1
+
+    fake_user32 = SimpleNamespace(SetWindowCompositionAttribute=_fake_set_wca)
+
+    with (
+        patch.object(winapi, "_user32", fake_user32),
+        patch.object(winapi, "is_dwm_composition_enabled", return_value=True),
+        patch.object(winapi, "is_window_layered", return_value=False),
+        patch.object(winapi, "windows_build_number", return_value=15063),
+    ):
+        assert winapi.set_window_acrylic(100, True, tint_rgba=(10, 20, 30, 180)) is True
+        assert recorded_policies == [(winapi.ACCENT_ENABLE_BLURBEHIND, 0, 0)]
+
+
+def test_acrylic_failure_falls_back_to_minimalist_on_main_and_settings(qapp):
+    # 主窗口与设置窗口在亚克力失败时必须主动降级回退到简约样式
+    with (
+        patch("sopeek.ui.main_window.mica_winapi.is_dwm_composition_enabled", return_value=True),
+        patch("sopeek.ui.main_window.mica_winapi.is_system_transparency_enabled", return_value=True),
+        patch("sopeek.ui.main_window.mica_winapi.set_native_acrylic", return_value=False),
+    ):
+        mw = MainWindow()
+        sw = SettingsWindow(parent=mw)
+        try:
+            # SettingsWindow 必须预先启用 WA_TranslucentBackground（适配 Win10 Alpha 通道）
+            assert sw.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+            mw.show()
+            qapp.processEvents()
+            mw.set_background_mode("acrylic")
+            qapp.processEvents()
+
+            # 亚克力失败后主窗口应主动回退到 minimalist，并恢复简约层与不透明擦除
+            assert mw.get_background_mode() == "minimalist"
+            assert not getattr(mw, "_native_acrylic_active", False)
+            assert not getattr(mw, "_transparent_erase_background", False)
+            assert mw.autoFillBackground()
+            assert mw._minimalist_background.isVisible()
+            # 设置窗口同步跟随降级到简约样式
+            assert sw._settings_background_mode == "minimalist"
+            assert sw.autoFillBackground()
+        finally:
+            sw.close()
+            sw.deleteLater()
+            mw._force_quit = True
+            mw.close()
+            mw.deleteLater()

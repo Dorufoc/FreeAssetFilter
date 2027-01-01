@@ -66,7 +66,7 @@ IS_WINDOWS: bool = sys.platform == "win32"
 #: ``timeBeginPeriod`` 的目标分辨率（毫秒）。
 TARGET_RESOLUTION_MS: int = 1
 
-#: 性能档位。``powersave`` 下 begin 直接拒绝。
+#: 性能档位。默认 ``balanced``；``powersave`` 下 begin 直接拒绝。
 _ACTIVE_PROFILE: str = "balanced"
 _PROFILE_LOCK: threading.Lock = threading.Lock()
 
@@ -118,6 +118,19 @@ def set_active_profile(profile: str) -> None:
         normalized = "balanced"
     with _PROFILE_LOCK:
         _ACTIVE_PROFILE = normalized
+
+
+def get_profile_worker_factor(profile: Optional[str] = None) -> float:
+    """返回指定（或当前）性能档位对应的后台并发缩放系数。
+
+    ``performance`` → 1.0（满速）；``balanced`` → 0.75；``powersave`` → 0.5。
+    """
+    active = str(profile).lower() if profile else get_active_profile()
+    if active == "powersave":
+        return 0.5
+    if active == "balanced":
+        return 0.75
+    return 1.0
 
 
 def get_active_profile() -> str:

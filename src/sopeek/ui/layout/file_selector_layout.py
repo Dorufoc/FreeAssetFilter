@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
@@ -19,6 +20,9 @@ from sopeek.core import pools as thread_pools
 from theme import tm
 from sopeek.utils.app_logger import debug
 from sopeek._paths import icons_dir as get_icons_dir, last_path_file
+from sopeek.core.workers.system_thumbnail_scheduler import (
+    SystemThumbnailScheduler,
+)
 from sopeek.core.workers.thumbnail_controller import ThumbnailController
 from components.styled_button import StyledButton
 from components.styled_lineedit import StyledLineEdit
@@ -45,6 +49,7 @@ from components.file_list_model import (
     SuffixRole,
     IsPreviewingRole,
     IconPixmapRole,
+    IsDriveRole,
     resolve_icon_size_tier,
 )
 from components.icon_utils import render_icon, svg_tinted_pixmap
@@ -58,6 +63,7 @@ from components.file_card_delegate import (
 from components.animated_file_list_view import AnimatedFileListView
 from sopeek.services.favorites_service import FavoritesService
 from sopeek.services.file_icon_manager import FileIconManager
+from sopeek.services.staging_pool_service import StagingPoolService
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
 from sopeek.core.native import api as native_api
 
@@ -305,8 +311,60 @@ class _DirectoryStreamRunnable(QRunnable):
                 pass
 
 
+class _FolderSizeBatchRunnable(QRunnable):
+    """详细条形模式下后台计算当前目录文件夹体积的批任务。
+
+    投递至 ``thread_pools.pool("background")``（单线程顺序扫描，不抢占
+    交互导航与缩略图解码线程），每算完一个文件夹立即通过信号回到主线程
+    更新单行。切目录、刷新或离开 ``list_detail`` 模式时通过
+    ``cancel_event`` + 世代 ``token`` 取消并丢弃过期结果。
+    """
+
+    def __init__(
+        self,
+        owner: "FileSelectorLayout",
+        folder_paths: List[str],
+        token: int,
+        cancel_event: threading.Event,
+    ) -> None:
+        super().__init__()
+        self.setAutoDelete(True)
+        self._owner = owner
+        self._folder_paths = list(folder_paths)
+        self._token = token
+        self._cancel_event = cancel_event
+
+    def run(self) -> None:
+        for folder_path in self._folder_paths:
+            if (
+                self._cancel_event.is_set()
+                or self._owner._folder_size_token != self._token
+            ):
+                return
+            try:
+                size = StagingPoolService._sum_folder_file_sizes(
+                    folder_path, self._cancel_event
+                )
+            except Exception as exc:  # noqa: BLE001 - 后台任务兜底
+                debug(f"文件夹体积计算异常（{folder_path}）: {exc}")
+                size = None
+            if (
+                self._cancel_event.is_set()
+                or self._owner._folder_size_token != self._token
+            ):
+                return
+            try:
+                self._owner._folder_size_ready.emit(folder_path, size, self._token)
+            except RuntimeError:
+                # 宿主（FileSelectorLayout）已销毁：停止后续计算
+                return
+
+
 class FileSelectorLayout(QWidget):
     """文件选择器布局（左侧栏）"""
+
+    #: 本次运行期目录滚动位置内存缓存的 LRU 上限（纯内存，不落盘）。
+    _SCROLL_POSITION_CACHE_LIMIT: int = 1024
 
     file_selected = Signal(dict)
     file_selection_changed = Signal(dict, bool)
@@ -325,6 +383,8 @@ class FileSelectorLayout(QWidget):
     # 流式目录加载：后台线程分批发射（path, batch 或 None, token, is_final）。
     # entries 为 None 且 is_final=True 表示"零批错误"（打开目录即失败）。
     _dir_batch_ready = Signal(str, object, int, bool)
+    # 详细条形模式文件夹体积就绪（folder_path, size_bytes 或 None, token）
+    _folder_size_ready = Signal(str, object, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -457,6 +517,7 @@ class FileSelectorLayout(QWidget):
         list_vbar.rangeChanged.connect(self._on_list_range_changed)
         self._file_scrollbar.valueChanged.connect(list_vbar.setValue)
         list_vbar.valueChanged.connect(self._file_scrollbar.setValue)
+        list_vbar.valueChanged.connect(self._on_list_scroll_value_changed)
 
         # 应用平滑滚动 + 触摸手势，并绑定浮动滚动条以同步边界弹性长度变化
         StyledScrollArea.apply_to(
@@ -532,10 +593,21 @@ class FileSelectorLayout(QWidget):
         self._batch_anchor: str = ""
         # 进入新目录后是否自动把光标落到第一个非文件夹条目（见 _finalize_stream）
         self._pending_auto_select: bool = False
+        # 本次运行期目录滚动位置临时记忆（纯内存，不落盘，程序退出即重置）
+        self._scroll_positions: Dict[str, int] = {}
+        self._pending_scroll_restore: Optional[Tuple[str, int]] = None
+        self._restoring_scroll: bool = False
         # 异步目录加载：递增 token 丢弃过期结果（快速连续导航场景）
         self._async_load_token: int = 0
         self._dir_entries_ready.connect(self._on_dir_entries_ready)
         self._dir_batch_ready.connect(self._on_dir_batch_ready)
+        # 详细条形模式下的文件夹体积异步计算状态
+        self._folder_size_token: int = 0
+        self._folder_size_cancel_event: Optional[threading.Event] = None
+        self._folder_size_results: Dict[str, Optional[int]] = {}
+        self._folder_size_pending: Set[str] = set()
+        self._folder_size_cache_dir: str = ""
+        self._folder_size_ready.connect(self._on_folder_size_ready)
         # 流式加载状态：_stream_active_token 为在途流式请求的 token（-1=无）；
         # _stream_started_token 为首帧已落地（呈现）的 token（-1=无），用于区分
         # "零批错误"（回滚）与"已落地若干批后错误"（保留部分结果）；"All"
@@ -595,6 +667,14 @@ class FileSelectorLayout(QWidget):
         self._thumb_controller.batch_finished.connect(self._on_thumbnail_batch_finished)
         self._thumb_controller.clear_finished.connect(self._on_thumbnails_cleared)
         self._thumb_controller.failed.connect(self._on_thumbnail_failed)
+
+        # ── Windows 系统缩略图缓存分层预热调度器（默认开启，可由设置页切换）──
+        self._system_thumb_cache_enabled: bool = True
+        self._system_thumb_scheduler = SystemThumbnailScheduler(self)
+        self._viewport_thumb_timer = QTimer(self)
+        self._viewport_thumb_timer.setSingleShot(True)
+        self._viewport_thumb_timer.setInterval(80)
+        self._viewport_thumb_timer.timeout.connect(self._promote_visible_thumbnails)
 
         # ── 信号连接 ──
         self._path_input.returnPressed.connect(self._navigate_to_input_path)
@@ -1648,6 +1728,9 @@ class FileSelectorLayout(QWidget):
         仅供测试与特殊同步场景使用；交互式导航请走 ``_load_directory_async``
         （后台线程收集，不阻塞 UI 线程）。
         """
+        self._save_current_scroll_position()
+        self._stop_smooth_scrolling()
+        self._pending_scroll_restore = None
         entries = self._collect_directory_entries(
             path,
             include_remote=self._include_remote_drives,
@@ -1668,6 +1751,7 @@ class FileSelectorLayout(QWidget):
             self._sync_content_placeholder()
             return
         self._apply_directory_entries(path, entries)
+        self._restore_scroll_position(path)
 
     def _apply_directory_entries(self, path: str, entries: List[Dict[str, Any]]) -> None:
         """在主线程应用收集到的目录条目：过滤 + 排序 + 更新 model/路径/计数。
@@ -1701,6 +1785,7 @@ class FileSelectorLayout(QWidget):
         file_list.viewport().update()
         self._has_loaded_once = True
         self._sync_content_placeholder()
+        self._sync_folder_size_tasks(path)
 
     # ── 加载指示器与空状态占位 ────────────────────────────────────────────
 
@@ -1847,6 +1932,10 @@ class FileSelectorLayout(QWidget):
             rollback_history: 失败时是否回滚已压入的历史栈条目
                 （显式导航 True；刷新/返回 False）。
         """
+        self._save_current_scroll_position()
+        self._stop_smooth_scrolling()
+        self._pending_scroll_restore = None
+        self._cancel_folder_size_tasks(clear_cache=True)
         self._async_load_token += 1
         token = self._async_load_token
         # 切换目录时立即取消旧目录在途缩略图批任务，防止旧任务继续抢占 CPU/磁盘并锁死新目录生成。
@@ -1856,6 +1945,9 @@ class FileSelectorLayout(QWidget):
                 thumb_ctrl.cancel()
             except Exception:  # noqa: BLE001
                 pass
+        sys_thumb = getattr(self, "_system_thumb_scheduler", None)
+        if sys_thumb is not None:
+            sys_thumb.cancel()
         self._pending_transition_direction = direction
         self._pending_initial_load = initial
         self._pending_history_rollback = rollback_history
@@ -1999,9 +2091,13 @@ class FileSelectorLayout(QWidget):
         if not streaming or self._file_model.rowCount() > 0:
             self._stop_loading_indicator()
         self._sync_content_placeholder()
+        restored_with_flush = self._restore_scroll_position(
+            path, defer_if_streaming=streaming
+        )
         if direction != 0:
             # 快照前同步完成布局：Batched 模式下入帧快照可能只含部分卡片
-            self._file_list.flush_pending_layout()
+            if not restored_with_flush:
+                self._file_list.flush_pending_layout()
             self._file_list.finish_path_transition(direction)
 
     def _on_stream_hold_timeout(self) -> None:
@@ -2063,11 +2159,13 @@ class FileSelectorLayout(QWidget):
         if not display:
             return
         file_list = self._file_list
+        self._restoring_scroll = True
         file_list.setUpdatesEnabled(False)
         try:
             self._file_model.append_files(display)
         finally:
             file_list.setUpdatesEnabled(True)
+            self._restoring_scroll = False
         file_list.viewport().update()
         self._stop_loading_indicator()
         self._set_count_loading(self._file_model.rowCount())
@@ -2137,13 +2235,18 @@ class FileSelectorLayout(QWidget):
                 model.rowCount() == len(settled_paths)
                 and all(model.get_row(p) >= 0 for p in settled_paths)
             )
-            if consistent:
-                model.apply_order(settled_paths)
-            else:
-                # 流式期间筛选条件变更过：增量追加的成员集与最终集合不一致，
-                # 需整表重建到最终集合（apply_order 只重排不删减）。
-                model.set_files(settled)
-            self._update_grid_size()
+            self._restoring_scroll = True
+            try:
+                if consistent:
+                    model.apply_order(settled_paths)
+                else:
+                    # 流式期间筛选条件变更过：增量追加的成员集与最终集合不一致，
+                    # 需整表重建到最终集合（apply_order 只重排不删减）。
+                    model.set_files(settled)
+                self._update_grid_size()
+            finally:
+                self._restoring_scroll = False
+            self._complete_pending_scroll_restore(path)
             final_n = len(settled)
         if self._pending_auto_select:
             # 进入新目录后**不**自动选中 / 不自动预览（用户要求：保持无高亮），
@@ -2156,8 +2259,11 @@ class FileSelectorLayout(QWidget):
         self._update_file_count(final_n)
         self._has_loaded_once = True
         self._sync_content_placeholder()
+        self._sync_folder_size_tasks(path)
         if self._pending_locate_path:
             self._handle_pending_locate()
+        if path != "All":
+            self._start_system_thumbnail_preheat()
         legacy_entries = (
             self._stream_all_entries if path == "All" else list(self._raw_entries)
         )
@@ -2180,6 +2286,7 @@ class FileSelectorLayout(QWidget):
         self._pending_initial_load = False
         self._pending_history_rollback = False
         self._pending_locate_path = ""
+        self._pending_scroll_restore = None
         self._file_list.cancel_path_transition()
         self._update_file_count(self._file_model.rowCount())
         self._sync_content_placeholder()
@@ -2221,6 +2328,7 @@ class FileSelectorLayout(QWidget):
         if entries is None:
             self._file_list.cancel_path_transition()
             self._pending_locate_path = ""
+            self._pending_scroll_restore = None
             self._update_file_count(self._file_model.rowCount())
             if initial:
                 debug(f"启动恢复路径不可读，回退到 All 视图: {path}")
@@ -2240,6 +2348,7 @@ class FileSelectorLayout(QWidget):
             # 「无光标、无预览高亮」，首次方向键再落位到第一个条目。
             self._pending_auto_select = False
             self.clear_previewing_state()
+        self._restore_scroll_position(path)
         if direction != 0:
             self._file_list.finish_path_transition(direction)
         self._handle_pending_locate()
@@ -2448,6 +2557,7 @@ class FileSelectorLayout(QWidget):
         file_list.viewport().update()
         self._has_loaded_once = True
         self._sync_content_placeholder()
+        self._sync_folder_size_tasks(self._current_path)
 
     def _apply_filter_or_reload(self) -> None:
         """筛选应用/清除后：raw 缓存可用则内存重排，否则回退重扫磁盘。
@@ -3325,6 +3435,93 @@ class FileSelectorLayout(QWidget):
 
     # ── 缩略图生成 / 清除 ──────────────────────────────────────────────────
 
+    def set_system_thumbnail_cache_enabled(self, enabled: bool) -> None:
+        """启用/禁用系统缩略图缓存与自动分层预热（由设置提交路径下发）。"""
+        flag = bool(enabled)
+        changed = self._system_thumb_cache_enabled != flag
+        self._system_thumb_cache_enabled = flag
+        scheduler = getattr(self, "_system_thumb_scheduler", None)
+        if scheduler is not None:
+            scheduler.set_enabled(flag)
+        # 同步到已创建的 ThumbnailManager（影响手动「生成缩略图」按钮路径）
+        try:
+            from sopeek.core.managers.thumbnail_manager import ThumbnailManager
+
+            mgr = getattr(ThumbnailManager, "_instance", None)
+            if mgr is not None:
+                mgr.set_system_thumbnail_cache_enabled(flag)
+        except Exception:  # noqa: BLE001
+            pass
+        if flag and changed and self._current_path and self._current_path != "All":
+            self._start_system_thumbnail_preheat()
+
+    def is_system_thumbnail_cache_enabled(self) -> bool:
+        """返回当前是否启用系统缩略图缓存与自动分层预热。"""
+        return bool(self._system_thumb_cache_enabled)
+
+    def _collect_visible_thumbnail_paths(self) -> List[str]:
+        """收集当前视口内（含上下缓冲区）可见文件条目路径。"""
+        model = self._file_model
+        view = self._file_list
+        if model.rowCount() == 0 or view is None:
+            return []
+        viewport = view.viewport()
+        if viewport is None:
+            return []
+        rect = viewport.rect()
+        if rect.isEmpty():
+            return []
+        top_idx = view.indexAt(rect.topLeft())
+        bottom_idx = view.indexAt(rect.bottomRight())
+        total = model.rowCount()
+        start_row = top_idx.row() if top_idx.isValid() else 0
+        end_row = bottom_idx.row() if bottom_idx.isValid() else min(total - 1, start_row + 39)
+        pad = 12
+        lo = max(0, start_row - pad)
+        hi = min(total - 1, end_row + pad)
+        paths: List[str] = []
+        for row in range(lo, hi + 1):
+            idx = model.index(row, 0)
+            if model.data(idx, IsDirRole):
+                continue
+            file_path = model.data(idx, FilePathRole)
+            if file_path:
+                paths.append(file_path)
+        return paths
+
+    def _start_system_thumbnail_preheat(self) -> None:
+        """按可视区优先启动当前目录的分层缩略图自动预热。"""
+        scheduler = getattr(self, "_system_thumb_scheduler", None)
+        if scheduler is None or not self._system_thumb_cache_enabled:
+            return
+        targets = self._collect_thumbnail_targets()
+        if not targets:
+            scheduler.cancel()
+            return
+        visible = self._collect_visible_thumbnail_paths()
+        icon_size = resolve_icon_size_tier(getattr(self, "_card_scale", 1.0))
+        try:
+            dpr = float(self.devicePixelRatioF())
+            if dpr <= 0:
+                dpr = 1.0
+        except (RuntimeError, AttributeError, TypeError, ValueError):
+            dpr = 1.0
+        scheduler.start_preheat(
+            targets,
+            visible_paths=visible,
+            icon_size=icon_size,
+            dpr=dpr,
+        )
+
+    def _promote_visible_thumbnails(self) -> None:
+        """滚动停顿后提升当前可视区条目在分层预热队列中的优先级。"""
+        scheduler = getattr(self, "_system_thumb_scheduler", None)
+        if scheduler is None or not self._system_thumb_cache_enabled:
+            return
+        visible = self._collect_visible_thumbnail_paths()
+        if visible:
+            scheduler.update_visible_paths(visible)
+
     def _collect_thumbnail_targets(self) -> List[str]:
         """收集缩略图生成目标：当前目录全部文件。
 
@@ -3699,8 +3896,123 @@ class FileSelectorLayout(QWidget):
 
     def _on_list_range_changed(self, min_val: int, max_val: int) -> None:
         """列表模式下滚动范围变化后修正卡片边距（延迟到 Qt 布局稳定后执行）。"""
-        if self._view_mode == "list":
+        if self._is_list_view_mode():
             QTimer.singleShot(0, self._update_list_grid)
+
+    # ── 本次运行期目录滚动位置临时记忆（纯内存，退出即重置）────────────────
+
+    @staticmethod
+    def _scroll_cache_key(path: str) -> str:
+        """将路径归一化为滚动位置缓存键（'All' 原样保留，空串返回空串）。"""
+        if not path:
+            return ""
+        if path == "All":
+            return "All"
+        try:
+            return os.path.normcase(os.path.normpath(path))
+        except (TypeError, ValueError):
+            return ""
+
+    def _stop_smooth_scrolling(self) -> None:
+        """停止平滑滚轮动画与边界弹性偏移，避免旧目录惯性串扰新目录。"""
+        viewport = self._file_list.viewport()
+        wheel_filter = (
+            getattr(viewport, "_smooth_wheel_filter", None)
+            if viewport is not None
+            else None
+        )
+        if wheel_filter is not None:
+            if hasattr(wheel_filter, "stop"):
+                wheel_filter.stop()
+            overscroll = getattr(wheel_filter, "_content_overscroll", None)
+            if overscroll is not None and hasattr(overscroll, "reset"):
+                overscroll.reset()
+
+    def _on_list_scroll_value_changed(self, _value: int) -> None:
+        """渐进加载期间若用户主动滚动，则取消挂起的自动滚动恢复，并提升可视区缩略图优先级。"""
+        if not self._restoring_scroll and self._pending_scroll_restore is not None:
+            self._pending_scroll_restore = None
+        timer = getattr(self, "_viewport_thumb_timer", None)
+        if timer is not None and getattr(self, "_system_thumb_cache_enabled", False):
+            timer.start()
+
+    def _save_current_scroll_position(self) -> None:
+        """将当前路径的垂直滚动位置写入本次运行期内存缓存（含 LRU 上限）。"""
+        if not self._has_loaded_once:
+            return
+        key = self._scroll_cache_key(self._current_path)
+        if not key:
+            return
+        pos = max(0, int(self._file_list.verticalScrollBar().value()))
+        if key in self._scroll_positions:
+            del self._scroll_positions[key]
+        self._scroll_positions[key] = pos
+        while len(self._scroll_positions) > self._SCROLL_POSITION_CACHE_LIMIT:
+            oldest_key = next(iter(self._scroll_positions))
+            del self._scroll_positions[oldest_key]
+
+    def _apply_scroll_value(self, target_pos: int) -> None:
+        """将垂直滚动条安全设置到目标像素（自动钳位并同步浮动滚动条）。"""
+        vbar = self._file_list.verticalScrollBar()
+        clamped = max(vbar.minimum(), min(int(target_pos), vbar.maximum()))
+        self._restoring_scroll = True
+        try:
+            vbar.setValue(clamped)
+            self._sync_scrollbar_range()
+            self._file_scrollbar.setValue(vbar.value())
+        finally:
+            self._restoring_scroll = False
+
+    def _restore_scroll_position(
+        self, path: str, *, defer_if_streaming: bool = False
+    ) -> bool:
+        """恢复目标路径已缓存的滚动位置；无缓存时归零。
+
+        Args:
+            path: 目标目录路径或 ``"All"``。
+            defer_if_streaming: 是否处于渐进流式首帧（超大目录尚未扫完时，
+                若当前最大滚动范围不足以到达目标位置，则登记挂起恢复等待
+                ``_finalize_stream`` 收尾补齐）。
+
+        Returns:
+            bool: 本次恢复期间是否已调用过 ``flush_pending_layout``。
+        """
+        if self._pending_locate_path:
+            self._pending_scroll_restore = None
+            return False
+        key = self._scroll_cache_key(path)
+        saved_pos = self._scroll_positions.get(key) if key else None
+        self._stop_smooth_scrolling()
+        if not saved_pos or saved_pos <= 0:
+            self._pending_scroll_restore = None
+            self._apply_scroll_value(0)
+            return False
+        self._file_list.flush_pending_layout()
+        self._apply_scroll_value(saved_pos)
+        if (
+            defer_if_streaming
+            and self._file_list.verticalScrollBar().value() < saved_pos
+        ):
+            self._pending_scroll_restore = (key, saved_pos)
+        else:
+            self._pending_scroll_restore = None
+        return True
+
+    def _complete_pending_scroll_restore(self, path: str) -> None:
+        """渐进流式收尾后补齐挂起的滚动位置恢复。"""
+        if self._pending_locate_path:
+            self._pending_scroll_restore = None
+            return
+        pending = self._pending_scroll_restore
+        self._pending_scroll_restore = None
+        if pending is None:
+            return
+        pending_key, saved_pos = pending
+        if pending_key != self._scroll_cache_key(path) or saved_pos <= 0:
+            return
+        self._stop_smooth_scrolling()
+        self._file_list.flush_pending_layout()
+        self._apply_scroll_value(saved_pos)
 
     # ── 卡片缩放（Ctrl+滚轮）──────────────────────────────────────────────
 
@@ -3716,8 +4028,12 @@ class FileSelectorLayout(QWidget):
             return
         self._card_scale = new_scale
         self._card_delegate.set_card_scale(new_scale)
-        self._file_model.set_icon_size(resolve_icon_size_tier(new_scale))
+        old_tier = self._file_model._icon_size
+        new_tier = resolve_icon_size_tier(new_scale)
+        self._file_model.set_icon_size(new_tier)
         self._update_grid_size()
+        if new_tier > old_tier and getattr(self, "_system_thumb_cache_enabled", False):
+            self._start_system_thumbnail_preheat()
 
     def _invalidate_file_rows(self, rows) -> None:
         """按行矩形局部失效文件列表 viewport（A4 局部重绘纪律）。
@@ -4112,7 +4428,7 @@ class FileSelectorLayout(QWidget):
         Returns:
             int: 大于等于 1 的列数。
         """
-        if self._view_mode == "list":
+        if self._is_list_view_mode():
             return 1
         return max(1, int(self._grid_cols or 0) or 1)
 
@@ -4296,7 +4612,7 @@ class FileSelectorLayout(QWidget):
         elif direction == "col":
             # 左右方向：离散点按 = 每次前进一个条目（含文件夹、环绕）
             target = self._scan_file_row(base, step)
-        elif self._view_mode == "list":
+        elif self._is_list_view_mode():
             target = self._scan_file_row(base, step)
         else:
             # 卡片模式：优先按模型行网格上下步进（保持列对齐）；目标格
@@ -4916,7 +5232,7 @@ class FileSelectorLayout(QWidget):
             self._updating_grid = False
 
     def _do_update_grid_size(self) -> None:
-        if self._view_mode == "list":
+        if self._is_list_view_mode():
             self._update_list_grid()
             return
 
@@ -5049,7 +5365,14 @@ class FileSelectorLayout(QWidget):
         # 保证 ctrl+滚轮缩放时卡片列表距视口左右的距离始终不变。
         edge_padding = int(10 * dpi)
         card_width = max(200, file_list_width)
-        _, card_height = FileCardDelegate._calc_list_size(LIST_CONFIG, self._card_scale)
+        if self._view_mode == "list_detail":
+            _, card_height = FileCardDelegate._calc_list_detail_size(
+                LIST_CONFIG, self._card_scale
+            )
+        else:
+            _, card_height = FileCardDelegate._calc_list_size(
+                LIST_CONFIG, self._card_scale
+            )
         gap = int(5 * self._card_scale)
         if self._file_list.batchSize() != _BASE_LAYOUT_BATCH_SIZE:
             self._file_list.setBatchSize(_BASE_LAYOUT_BATCH_SIZE)
@@ -5140,6 +5463,83 @@ class FileSelectorLayout(QWidget):
         else:
             self._reload_directory()
 
+    def _is_list_view_mode(self) -> bool:
+        """当前是否处于条形列表模式（普通条形或详细条形变体）。"""
+        return self._view_mode in ("list", "list_detail")
+
+    def _cancel_folder_size_tasks(self, *, clear_cache: bool = False) -> None:
+        """取消在途的文件夹体积计算任务，可选清空当前目录体积缓存。"""
+        self._folder_size_token += 1
+        cancel_event = self._folder_size_cancel_event
+        if cancel_event is not None:
+            cancel_event.set()
+            self._folder_size_cancel_event = None
+        self._folder_size_pending.clear()
+        if clear_cache:
+            self._folder_size_results.clear()
+            self._folder_size_cache_dir = ""
+
+    def _sync_folder_size_tasks(self, target_path: Optional[str] = None) -> None:
+        """同步当前目录下文件夹的体积展示与后台计算任务（仅 list_detail 启用）。"""
+        if self._view_mode != "list_detail":
+            self._cancel_folder_size_tasks(clear_cache=False)
+            return
+        current_path = target_path if target_path is not None else self._current_path
+        if not current_path or current_path == "All":
+            self._cancel_folder_size_tasks(clear_cache=False)
+            return
+
+        dir_key = os.path.normcase(os.path.normpath(current_path))
+        if self._folder_size_cache_dir != dir_key:
+            self._cancel_folder_size_tasks(clear_cache=True)
+            self._folder_size_cache_dir = dir_key
+
+        model = self._file_model
+        to_submit: List[str] = []
+        for row in range(model.rowCount()):
+            idx = model.index(row, 0)
+            if not bool(model.data(idx, IsDirRole)) or bool(model.data(idx, IsDriveRole)):
+                continue
+            folder_path = str(model.data(idx, FilePathRole) or "")
+            if not folder_path:
+                continue
+            norm_key = os.path.normcase(os.path.normpath(folder_path))
+            if norm_key in self._folder_size_results:
+                model.set_folder_size(
+                    folder_path,
+                    self._folder_size_results[norm_key],
+                    calculating=False,
+                )
+            else:
+                model.set_folder_size(folder_path, None, calculating=True)
+                if norm_key not in self._folder_size_pending:
+                    self._folder_size_pending.add(norm_key)
+                    to_submit.append(folder_path)
+
+        if not to_submit:
+            return
+        if self._folder_size_cancel_event is None or self._folder_size_cancel_event.is_set():
+            self._folder_size_cancel_event = threading.Event()
+        thread_pools.pool("background").start(
+            _FolderSizeBatchRunnable(
+                self,
+                to_submit,
+                self._folder_size_token,
+                self._folder_size_cancel_event,
+            )
+        )
+
+    def _on_folder_size_ready(self, folder_path: str, size: object, token: int) -> None:
+        """主线程槽：应用后台算出的文件夹体积（忽略过期 token）。"""
+        if token != self._folder_size_token:
+            return
+        norm_key = os.path.normcase(os.path.normpath(folder_path))
+        self._folder_size_pending.discard(norm_key)
+        final_size = None if size is None else max(0, int(size))
+        self._folder_size_results[norm_key] = final_size
+        if self._view_mode == "list_detail":
+            self._file_model.set_folder_size(folder_path, final_size, calculating=False)
+
     def _toggle_view_mode(self) -> None:
         icons_dir = get_icons_dir()
         if self._view_mode == "card":
@@ -5148,8 +5548,18 @@ class FileSelectorLayout(QWidget):
             self._file_list.setViewMode(QListView.IconMode)
             self._file_list.setFlow(QListView.TopToBottom)
             self._file_list.setWrapping(False)
+            self._card_btn.set_svg_icon(str(icons_dir / "list_detail.svg"))
+            self._card_btn.setToolTip("切换为详细列表视图")
+            self._cancel_folder_size_tasks(clear_cache=False)
+        elif self._view_mode == "list":
+            self._view_mode = "list_detail"
+            self._card_delegate.set_list_detail_mode()
+            self._file_list.setViewMode(QListView.IconMode)
+            self._file_list.setFlow(QListView.TopToBottom)
+            self._file_list.setWrapping(False)
             self._card_btn.set_svg_icon(str(icons_dir / "card.svg"))
             self._card_btn.setToolTip("切换为卡片视图")
+            self._sync_folder_size_tasks()
         else:
             self._view_mode = "card"
             self._card_delegate.set_card_mode()
@@ -5158,6 +5568,7 @@ class FileSelectorLayout(QWidget):
             self._file_list.setWrapping(True)
             self._card_btn.set_svg_icon(str(icons_dir / "list.svg"))
             self._card_btn.setToolTip("切换为列表视图")
+            self._cancel_folder_size_tasks(clear_cache=False)
         QTimer.singleShot(0, self._update_grid_size)
 
     def set_section_styles(

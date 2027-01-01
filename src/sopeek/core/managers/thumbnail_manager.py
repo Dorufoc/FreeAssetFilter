@@ -387,6 +387,9 @@ class ThumbnailManager:
         self._thumbnail_create_counter = 0
         self._thumbnail_create_check_threshold = 50
 
+        # 是否优先使用 Windows 系统缩略图缓存（与 general.system_thumbnail_cache 同步）
+        self._system_thumbnail_cache_enabled: bool = self._load_system_thumb_setting()
+
         # 前一批缩略图的线程池引用，确保新批次前旧池已关闭
         self._prev_batch_executor: ThreadPoolExecutor | None = None
 
@@ -395,6 +398,25 @@ class ThumbnailManager:
             f"img_workers={self._native_batch_workers_image}, "
             f"video_workers={self._native_batch_workers_video}"
         )
+
+    @staticmethod
+    def _load_system_thumb_setting() -> bool:
+        """读取 general.system_thumbnail_cache（默认 True，失败按开启处理）。"""
+        try:
+            from sopeek.core.managers.settings_manager_v2 import SettingsManagerV2
+
+            val = SettingsManagerV2().get("general.system_thumbnail_cache", True)
+            return val if isinstance(val, bool) else True
+        except Exception:  # noqa: BLE001
+            return True
+
+    def set_system_thumbnail_cache_enabled(self, enabled: bool) -> None:
+        """同步「优先使用系统缩略图缓存」开关状态。"""
+        self._system_thumbnail_cache_enabled = bool(enabled)
+
+    def is_system_thumbnail_cache_enabled(self) -> bool:
+        """返回当前是否优先使用系统缩略图缓存。"""
+        return bool(getattr(self, "_system_thumbnail_cache_enabled", True))
 
     def _ensure_rust_bridge(self):
         """延迟加载 Rust 原生引擎，首次实际使用时才初始化"""
@@ -1145,6 +1167,89 @@ class ThumbnailManager:
         except Exception as e:  # noqa: BLE001  # broad catch intentional at thumbnail pipeline
             warning(f"检查缓存限制失败: {e}")
 
+    def _create_system_thumbnail(
+        self,
+        file_path: str,
+        thumbnail_path: str,
+        legacy_thumbnail_path: str,
+        *,
+        force: bool = False,
+    ) -> str | None:
+        """优先通过 Windows ``IThumbnailCache`` 获取或生成缩略图并落盘。
+
+        相比为每个视频拉起独立 Python + FFmpeg 子进程，或对网络盘大图执行
+        全量 ``fs::read``，系统通道直接复用 ``thumbcache_*.db`` 与系统代理进程
+        （``dllhost.exe``），实测 1080p MP4 提取仅 ~170–300ms、命中缓存 <5ms。
+
+        Returns:
+            成功落盘的缩略图路径；不可用、未命中或失败返回 ``None``（调用方回退内置引擎）。
+        """
+        if not self.is_system_thumbnail_cache_enabled():
+            return None
+        try:
+            from sopeek.core.native.bridges import win_thumbnail_cache as win_tc
+        except Exception:  # noqa: BLE001
+            return None
+        if not win_tc.is_supported_platform():
+            return None
+        suffix = os.path.splitext(file_path)[1].lower()
+        if not win_tc.is_system_thumbnail_suffix(suffix):
+            return None
+        if not _ensure_pil():
+            return None
+
+        target_max = max(int(self.BASE_SIZE * self.dpi_scale), 256)
+        bucket = win_tc.select_thumbnail_bucket(target_max)
+        result = win_tc.get_thumbnail(
+            file_path,
+            bucket,
+            mode="force" if force else "extract",
+            allow_slow_reclaim=True,
+            scale_to_requested=True,
+        )
+        if result is None:
+            return None
+
+        from PIL import Image
+        import io as _io
+
+        img = None
+        try:
+            img = Image.frombuffer(
+                "RGBA",
+                (int(result.width), int(result.height)),
+                result.bgra_bytes,
+                "raw",
+                "BGRA",
+                0,
+                1,
+            ).copy()
+            if max(img.size) > target_max:
+                img.thumbnail((target_max, target_max), Image.Resampling.LANCZOS)
+
+            if result.has_alpha and self._alpha_is_used(img):
+                saved = self._save_alpha_thumbnail(img, file_path)
+                if saved:
+                    increment_perf_counter("thumbnail.create_system_thumbnail", "alpha_png")
+                    return saved
+
+            rgb = img.convert("RGB")
+            try:
+                buf = _io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=self.QUALITY)
+                self._write_bytes_atomic(thumbnail_path, buf.getvalue())
+                self._discard_thumbnail_file(legacy_thumbnail_path)
+                self._set_cached_path_exists(thumbnail_path, True)
+                increment_perf_counter("thumbnail.create_system_thumbnail", "jpg")
+                return thumbnail_path
+            finally:
+                self._close_pil_image_quietly(rgb)
+        except Exception as exc:  # noqa: BLE001
+            debug(f"系统缩略图落盘失败，回退内置引擎: {file_path}, {exc}")
+            return None
+        finally:
+            self._close_pil_image_quietly(img)
+
     def create_thumbnail(self, file_path: str, force_regenerate: bool = False) -> str | None:
         """
         为文件创建缩略图
@@ -1193,12 +1298,21 @@ class ThumbnailManager:
                 suffix = os.path.splitext(file_path)[1].lower()
                 use_python_dedicated = suffix in self.PYTHON_DEDICATED_FORMATS
 
-                # 优先使用 Rust 原生引擎（RAW/SVG 保留 Python 专用链路；PSD 走原生解码器）。
+                # 优先走 Windows 系统缩略图缓存（常见图片与视频极速出图并落盘）
+                result = None
+                if not use_python_dedicated:
+                    result = self._create_system_thumbnail(
+                        file_path,
+                        thumbnail_path,
+                        legacy_thumbnail_path,
+                        force=force_regenerate,
+                    )
+
+                # 次选使用 Rust 原生引擎（RAW/SVG 保留 Python 专用链路；PSD 走原生解码器）。
                 # 经由 _create_native_thumbnail 旧名进入（兼容既有 spy/patch 打点，
                 # 其内部即 with_status 实现）；成功路径在此短路。
-                result = None
                 python_fallback_allowed = True
-                if not use_python_dedicated:
+                if result is None and not use_python_dedicated:
                     result = self._create_native_thumbnail(file_path, thumbnail_path, legacy_thumbnail_path)
                     if result is None:
                         # 失败路径补状态判定：仅 TOO_LARGE(-7) 跳过 Python 解码重试
@@ -1277,25 +1391,59 @@ class ThumbnailManager:
         if native_stats_enabled:
             self._rust_bridge.reset_decode_stats()
 
+        # 读取当前性能档位（启动/设置提交已同步至 platform_timing；环境变量显式存在时可覆写）。
+        try:
+            from sopeek.core.native.platform_timing import (
+                get_active_profile,
+                get_profile_worker_factor,
+            )
+
+            _decode_thread_profile = (
+                os.environ.get("SPK_PERF_PROFILE") or get_active_profile()
+            )
+            _worker_factor = get_profile_worker_factor(_decode_thread_profile)
+        except Exception:  # noqa: BLE001
+            _decode_thread_profile = os.environ.get("SPK_PERF_PROFILE", "balanced")
+            _worker_factor = 1.0
+
+        def _scaled_workers(base: int) -> int:
+            return max(1, int(round(max(1, int(base)) * _worker_factor)))
+
+        try:
+            from sopeek.core.native.bridges import win_thumbnail_cache as win_tc
+
+            system_cache_available = (
+                self.is_system_thumbnail_cache_enabled()
+                and win_tc.is_supported_platform()
+            )
+        except Exception:  # noqa: BLE001
+            win_tc = None
+            system_cache_available = False
+
         queue_limits = {
-            "native_image": self._native_batch_workers_image,
+            # Windows 系统缩略图通道（零子进程，直接复用 thumbcache_*.db + 代理进程）
+            "system_cache": _scaled_workers(max(2, min(8, self._get_cpu_count_safe() // 2))),
+            "native_image": _scaled_workers(self._native_batch_workers_image),
             # 视频任务并发基于已探测到的可用硬解后端数量做启发式估算，
             # 并同步下发到 Rust 原生层的硬解槽位限制中，避免过度保守。
-            "native_video": self._native_batch_workers_video,
-            "python_image": max(1, min(2, self._get_cpu_count_safe() // 2 or 1)),
+            "native_video": _scaled_workers(self._native_batch_workers_video),
+            "python_image": _scaled_workers(max(1, min(2, self._get_cpu_count_safe() // 2 or 1))),
             # 软解并发按 CPU 核心数 - 1，为 UI / 主线程保留一个核心。
-            "python_video": self._python_batch_workers_video,
+            "python_video": _scaled_workers(self._python_batch_workers_video),
         }
         queue_batch_sizes = {
+            # 系统通道保持单文件粒度，每张完成立即回调刷新 UI
+            "system_cache": 1,
             "native_image": max(4, self.NATIVE_BATCH_SIZE_IMAGE),
             # 视频任务保持单文件粒度，确保单个坏文件可被独立超时并跳过。
             "native_video": 1,
             "python_image": 1,
             "python_video": 1,
         }
-        queue_order = ["native_video", "python_video", "python_image", "native_image"]
+        queue_order = ["system_cache", "native_video", "python_video", "python_image", "native_image"]
 
         task_queues = {
+            "system_cache": deque(),
             "native_image": deque(),
             "native_video": deque(),
             "python_image": deque(),
@@ -1303,6 +1451,7 @@ class ThumbnailManager:
         }
         queue_active_counts = {name: 0 for name in task_queues}
         queue_avg_duration = {
+            "system_cache": 0.08,
             "native_image": 0.35,
             "native_video": 1.8,
             "python_image": 0.35,
@@ -1318,7 +1467,29 @@ class ThumbnailManager:
             success = False
 
             try:
-                if queue_name == "native_image":
+                if queue_name == "system_cache":
+                    result_path = self._create_system_thumbnail(
+                        file_path, thumbnail_path, legacy_thumbnail_path
+                    )
+                    if result_path is None:
+                        # 系统缓存/代理提取失败，无缝回退 Sopeek 内置管线
+                        if self.is_video_file(file_path):
+                            result_path = self._create_video_thumbnail_batch_safe(
+                                file_path,
+                                thumbnail_path,
+                                legacy_thumbnail_path,
+                                prefer_native=self._is_native_available(),
+                            )
+                        else:
+                            item_status = STATUS_BRIDGE_UNAVAILABLE
+                            result_path, item_status = self._create_native_thumbnail_with_status(
+                                file_path, thumbnail_path, legacy_thumbnail_path
+                            )
+                            if result_path is None and item_status != STATUS_TOO_LARGE:
+                                result_path = self._create_image_thumbnail(
+                                    file_path, legacy_thumbnail_path
+                                )
+                elif queue_name == "native_image":
                     item_status: int = STATUS_BRIDGE_UNAVAILABLE
                     result_path, item_status = self._create_native_thumbnail_with_status(
                         file_path, thumbnail_path, legacy_thumbnail_path
@@ -1473,10 +1644,8 @@ class ThumbnailManager:
 
         # W2/W3/W4/W8 工作线程入口钩子（platform_threads，调用线程内生效）：
         # 包裹提交给 ThreadPoolExecutor 的任务体，MMCSS 注册/恢复在工作线程
-        # 内成对（worker_thread_scope 的 try/finally）。档位来自环境变量
-        # SPK_PERF_PROFILE（performance|balanced|powersave，默认 powersave
-        # 即不动；todo 14 接 SettingsManagerV2 后替换此处取值）。
-        _decode_thread_profile = os.environ.get("SPK_PERF_PROFILE", "powersave")
+        # 内成对（worker_thread_scope 的 try/finally）。档位已于上方与
+        # platform_timing / SettingsManagerV2 同步。
 
         def _run_single_task_scoped(queue_name: str, item: dict):
             from sopeek.core.native.platform_threads import worker_thread_scope
@@ -1539,7 +1708,15 @@ class ThumbnailManager:
                     "legacy_thumbnail_path": legacy_thumbnail_path,
                 }
 
-                if is_video_file:
+                if (
+                    system_cache_available
+                    and win_tc is not None
+                    and not use_python_dedicated
+                    and win_tc.is_system_thumbnail_suffix(suffix)
+                ):
+                    increment_perf_counter("thumbnail.create_thumbnails_batch", "queue_system_cache")
+                    task_queues["system_cache"].append(item)
+                elif is_video_file:
                     increment_perf_counter("thumbnail.create_thumbnails_batch", "video_submitted")
                     video_decode_submitted_count += 1
                     if self._is_native_available():
@@ -1682,7 +1859,8 @@ class ThumbnailManager:
             return batch_items
 
         info(
-            f"队列统计: native_video={len(task_queues['native_video'])}, "
+            f"队列统计: system_cache={len(task_queues['system_cache'])}, "
+            f"native_video={len(task_queues['native_video'])}, "
             f"python_video={len(task_queues['python_video'])}, "
             f"native_image={len(task_queues['native_image'])}, "
             f"python_image={len(task_queues['python_image'])}"
@@ -1748,6 +1926,17 @@ class ThumbnailManager:
                         break
 
                     batch_size = max(1, queue_batch_sizes.get(queue_name, 1))
+                    # 网络盘图像按单文件粒度派发，防止单张慢图拖死整批 16 张的回调显示
+                    if queue_name == "native_image" and task_queues[queue_name]:
+                        try:
+                            from sopeek.core.native.bridges.win_thumbnail_cache import (
+                                is_network_path,
+                            )
+
+                            if is_network_path(task_queues[queue_name][0]["file_path"]):
+                                batch_size = 1
+                        except Exception:  # noqa: BLE001
+                            pass
                     batch_items = _pop_batch_items_for_queue(queue_name, batch_size)
 
                     if not batch_items:

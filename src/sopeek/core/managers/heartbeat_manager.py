@@ -1027,14 +1027,21 @@ class HeartbeatManager(QObject):
             warning("Heartbeat: release_high_rate failed")
 
     def _highres_timer_allowed(self) -> bool:
-        """W5 挂接门控：显式 opt-in 且非省电档才允许自动持有。
+        """W5 挂接门控：由性能档位统一控制（环境变量可显式覆写）。
 
-        默认关闭，保证基准/阻塞测试与 CI 永不开启系统全局
-        timeBeginPeriod；todo 14 三档开关落地后由档位统一控制。
+        - 若显式设置 ``SPK_HIGHRES_TIMER=0``：强制关闭（供 CI/基准测试隔离）；
+        - 若显式设置 ``SPK_HIGHRES_TIMER=1``：非 ``powersave`` 档即允许；
+        - 未设置（常规用户运行）：仅 ``performance`` 档在动画窗口期启用
+          ``timeBeginPeriod(1)``，``balanced`` / ``powersave`` 不抬高全局分辨率。
         """
-        if not highres_timer_enabled_by_env():
-            return False
-        return get_active_profile() != "powersave"
+        import os
+
+        raw_env = os.environ.get("SPK_HIGHRES_TIMER")
+        if raw_env is not None:
+            if raw_env != "1":
+                return False
+            return get_active_profile() != "powersave"
+        return get_active_profile() == "performance"
 
     def _acquire_highres_timer(self) -> None:
         """动画窗口开启时持有一次高精度定时（幂等，引用计数在模块侧）。"""

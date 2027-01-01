@@ -42,6 +42,7 @@ CardWidthRole: int = Qt.ItemDataRole.UserRole + 11
 GridOffsetRole: int = Qt.ItemDataRole.UserRole + 12
 IsDriveRole: int = Qt.ItemDataRole.UserRole + 13
 DriveUsageRole: int = Qt.ItemDataRole.UserRole + 14
+SizeCalculatingRole: int = Qt.ItemDataRole.UserRole + 15
 
 
 DEFAULT_ICON_SIZE: int = 48
@@ -80,6 +81,7 @@ class FileListModel(QAbstractListModel):
         GridOffsetRole (int):   卡片网格水平偏移量（用于居中）
         IsDriveRole (bool):     是否为 All 视图中的盘符条目
         DriveUsageRole (float | None): 盘符空间占用率，未知时为 None
+        SizeCalculatingRole (bool):    文件夹体积是否正在异步计算中
     """
 
     def __init__(self, parent: Optional[object] = None) -> None:
@@ -96,6 +98,7 @@ class FileListModel(QAbstractListModel):
         self._grid_offset_x: int = 0
         self._icon_size: int = DEFAULT_ICON_SIZE
         FileIconManager().system_icon_loaded.connect(self._on_system_icon_loaded)
+        FileIconManager().thumbnail_loaded.connect(self._on_thumbnail_loaded)
 
     # ── 公共方法 ────────────────────────────────────────────────────────────
 
@@ -264,6 +267,39 @@ class FileListModel(QAbstractListModel):
             bottom = self.index(max_row, 0)
             self.dataChanged.emit(top, bottom, [IsSelectedRole])
 
+    def set_folder_size(
+        self,
+        file_path: str,
+        size: Optional[int],
+        calculating: bool = False,
+    ) -> bool:
+        """更新指定文件夹的体积与计算中状态（仅失效该行相关角色）。
+
+        Args:
+            file_path: 文件夹完整路径。
+            size: 计算得到的字节数；``None`` 表示未知或计算失败/尚未得出。
+            calculating: 是否仍处于计算中状态。
+
+        Returns:
+            找到对应行返回 True，否则返回 False。
+        """
+        row = self.get_row(file_path)
+        if row < 0:
+            return False
+        entry = self._files[row]
+        new_calc = bool(calculating)
+        changed_roles: List[int] = []
+        if entry.get("size") != size:
+            entry["size"] = size
+            changed_roles.append(FileSizeRole)
+        if bool(entry.get("size_calculating", False)) != new_calc:
+            entry["size_calculating"] = new_calc
+            changed_roles.append(SizeCalculatingRole)
+        if changed_roles:
+            idx = self.index(row, 0)
+            self.dataChanged.emit(idx, idx, changed_roles)
+        return True
+
     def clear(self) -> None:
         """清空文件列表和路径索引。"""
         self.beginResetModel()
@@ -373,6 +409,7 @@ class FileListModel(QAbstractListModel):
             "card_width": self._card_width,
             "is_drive": self._files[index.row()].get("is_drive", False),
             "usage_ratio": self._files[index.row()].get("usage_ratio"),
+            "size_calculating": bool(self._files[index.row()].get("size_calculating", False)),
         }
 
     # ── QAbstractListModel 接口 ────────────────────────────────────────────
@@ -455,6 +492,8 @@ class FileListModel(QAbstractListModel):
             return file_info.get("is_drive", False)
         if role == DriveUsageRole:
             return file_info.get("usage_ratio")
+        if role == SizeCalculatingRole:
+            return bool(file_info.get("size_calculating", False))
 
         return None
 
@@ -523,6 +562,7 @@ class FileListModel(QAbstractListModel):
             "suffix": info.get("suffix", "").lower(),
             "is_drive": bool(info.get("is_drive", False)),
             "usage_ratio": info.get("usage_ratio"),
+            "size_calculating": bool(info.get("size_calculating", False)),
             "is_selected": False,
             "is_previewing": False,
         }
@@ -595,6 +635,14 @@ class FileListModel(QAbstractListModel):
         Args:
             file_path: 已加载系统图标的文件路径。
         """
+        row = self.get_row(file_path)
+        if row < 0:
+            return
+        idx = self.index(row, 0)
+        self.dataChanged.emit(idx, idx, [IconPixmapRole])
+
+    def _on_thumbnail_loaded(self, file_path: str) -> None:
+        """分层缩略图（系统缓存 / 快抽 / 高清升级）就绪回调。"""
         row = self.get_row(file_path)
         if row < 0:
             return

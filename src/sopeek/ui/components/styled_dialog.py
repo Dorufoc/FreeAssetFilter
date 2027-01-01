@@ -613,11 +613,11 @@ class StyledDialog(QWidget):
     def eventFilter(self, obj: QObject, event) -> bool:  # noqa: N802
         """应用级按键拦截：让弹窗的空间焦点导航与焦点按钮优先。
 
-        ``QLineEdit`` 默认把 ``↑↓←→`` 当作光标移动 / 历史导航，导致「按 ↓
-        到下方按钮」失效；同时按钮获得焦点后，Enter 也不能再绕过它去触发
-        默认主按钮。这里在应用级抢先处理：只要焦点在本弹窗内，就按「焦点
-        按钮 → 默认按钮」的顺序派发 Enter，方向键交给
-        :mod:`spatial_focus_nav`。
+        ``QLineEdit`` 默认把 ``↑↓`` 当作历史导航，可能阻止「按 ↓ 到下方
+        按钮」；同时按钮获得焦点后，Enter 也不能再绕过它去触发默认主按钮。
+        这里在应用级抢先处理：只要焦点在本弹窗内，就按「焦点按钮 → 默认按钮」
+        的顺序派发 Enter，方向键交给 :mod:`spatial_focus_nav`（其中单行
+        输入框的 ``←→`` 会原样放行以移动插入光标）。
 
         Args:
             obj: 事件目标对象。

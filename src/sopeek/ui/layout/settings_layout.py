@@ -907,7 +907,7 @@ class AppearanceSettingsPage(QWidget):
         self._perf_updating: bool = False  # 编程式切换性能分段控件的守卫标志
         self._perf_segmented: StyledSegmented | None = None
         # 使用硬件加速（独显启动器）开关状态（初值在 _build_ui 中从暂存缓存覆盖）
-        self._hw_accel: bool = False
+        self._hw_accel: bool = True
         self._hw_toggle: StyledToggle | None = None
         self._hw_row: SettingsRow | None = None
         self._build_ui()
@@ -1184,9 +1184,12 @@ class AppearanceSettingsPage(QWidget):
         perf_group.setContentsMargins(0, 0, 0, 0)
         perf_group.setSpacing(SETTINGS_ROW_GAP)
 
-        self._perf_row = SettingsRow(title="性能档位")
-        self._perf_label = self._perf_row.title_label
         self._perf_profile = self._resolve_staged_perf_profile()
+        self._perf_row = SettingsRow(
+            title="性能档位",
+            description=self._perf_profile_description(),
+        )
+        self._perf_label = self._perf_row.title_label
 
         self._perf_segmented = StyledSegmented(variant="pill", size="sm")
         for label in self.PROFILE_LABELS:
@@ -1207,12 +1210,12 @@ class AppearanceSettingsPage(QWidget):
 
         # 使用硬件加速（独显启动器）：仅暂存，点击确定后落盘，下次启动生效。
         staged_hw = self._staging_cache.get(
-            "performance.hardware_acceleration", False
+            "performance.hardware_acceleration", True
         )
-        self._hw_accel = staged_hw if isinstance(staged_hw, bool) else False
+        self._hw_accel = staged_hw if isinstance(staged_hw, bool) else True
         self._hw_row = SettingsRow(
             title="使用硬件加速",
-            description="下次启动优先使用独立显卡",
+            description="默认开启；下次启动优先使用独立显卡进行合成与渲染",
         )
         self._hw_toggle = StyledToggle(checked=self._hw_accel, size="default")
         self._hw_toggle.toggled.connect(self._on_hw_accel_toggled)
@@ -1608,6 +1611,18 @@ class AppearanceSettingsPage(QWidget):
         finally:
             self._theme_updating = False
 
+    _PERF_DESCRIPTIONS: dict[str, str] = {
+        "performance": "关闭进程节流、动画启用高精度定时、播放线程钉 P 核提权、解码线程满速",
+        "balanced": "关闭进程节流并注册媒体调度，不钉核不提权、不抬高全局定时器，后台并发约 75%",
+        "powersave": "恢复系统自动电源节流、禁用高精度定时与媒体调度，后台并发减半以降低功耗",
+    }
+
+    def _perf_profile_description(self) -> str:
+        """返回当前性能档位对应的真实效果说明。"""
+        return self._PERF_DESCRIPTIONS.get(
+            self._perf_profile, self._PERF_DESCRIPTIONS["balanced"]
+        )
+
     def _resolve_staged_perf_profile(self) -> str:
         """从暂存缓存解析性能档位。
 
@@ -1658,7 +1673,7 @@ class AppearanceSettingsPage(QWidget):
         self.staged_changed.emit()
 
     def _sync_perf_segment(self) -> None:
-        """按当前档位同步性能分段控件选中项（守卫内切换，不触发处理器）。"""
+        """按当前档位同步性能分段控件选中项与说明文字（守卫内切换，不触发处理器）。"""
         if self._perf_segmented is None:
             return
         target = self.PROFILE_INDEX.get(self._perf_profile, 1)
@@ -1667,6 +1682,10 @@ class AppearanceSettingsPage(QWidget):
             self._perf_segmented.set_current_index(target, animate=False)
         finally:
             self._perf_updating = False
+        if self._perf_row is not None:
+            desc = getattr(self._perf_row, "desc_label", None)
+            if desc is not None:
+                desc.setText(self._perf_profile_description())
 
     def _on_hw_accel_toggled(self, checked: bool) -> None:
         """使用硬件加速开关：仅写入暂存，点击确定后才落盘。
@@ -2013,9 +2032,9 @@ class AppearanceSettingsPage(QWidget):
 
         # 使用硬件加速：从暂存恢复开关展示（守卫内切换，不触发处理器）。
         staged_hw = self._staging_cache.get(
-            "performance.hardware_acceleration", False
+            "performance.hardware_acceleration", True
         )
-        self._hw_accel = staged_hw if isinstance(staged_hw, bool) else False
+        self._hw_accel = staged_hw if isinstance(staged_hw, bool) else True
         if self._hw_toggle is not None:
             try:
                 self._hw_toggle.toggled.disconnect(self._on_hw_accel_toggled)
@@ -2188,6 +2207,10 @@ class GeneralSettingsPage(QWidget):
         self._office_preview_updating: bool = False  # 编程式切换的守卫标志
         self._office_preview_row: SettingsRow | None = None
         self._office_preview_segmented: StyledSegmented | None = None
+        # 优先使用系统缩略图缓存与自动预热（默认开启）
+        self._system_thumb_cache: bool = True
+        self._system_thumb_row: SettingsRow | None = None
+        self._system_thumb_toggle: StyledToggle | None = None
         self._drives_row: SettingsRow | None = None
         self._drives_toggle: StyledToggle | None = None
         self._blank_back_row: SettingsRow | None = None
@@ -2261,6 +2284,18 @@ class GeneralSettingsPage(QWidget):
         )
         self._office_preview_row.set_control(self._office_preview_segmented)
         layout.addWidget(self._office_preview_row)
+
+        # ── 优先使用系统缩略图缓存（默认开启）──
+        # 暂存隔离铁律：开关只写入 SettingsStagingCache
+        # （general.system_thumbnail_cache），点击「确定」才下发并落盘。
+        self._system_thumb_row = SettingsRow(
+            title="优先使用系统缩略图缓存",
+            description="进入目录时自动读取 Windows 缩略图缓存并分层加载，加速网络磁盘浏览；不支持的格式自动回退内置引擎",
+        )
+        self._system_thumb_toggle = StyledToggle(checked=True, size="default")
+        self._system_thumb_toggle.toggled.connect(self._on_system_thumb_cache_toggled)
+        self._system_thumb_row.set_control(self._system_thumb_toggle)
+        layout.addWidget(self._system_thumb_row)
 
         # ── 网络/映射盘与光驱（默认关闭）──
         self._drives_row = SettingsRow(title="显示网络盘与光驱")
@@ -2434,6 +2469,16 @@ class GeneralSettingsPage(QWidget):
         finally:
             self._office_preview_updating = False
 
+    def _on_system_thumb_cache_toggled(self, checked: bool) -> None:
+        """系统缩略图缓存开关：只写入暂存缓存，点击「确定」才生效。"""
+        if self._general_updating:
+            return
+        self._system_thumb_cache = bool(checked)
+        self._staging_cache.set(
+            "general.system_thumbnail_cache", self._system_thumb_cache
+        )
+        self.staged_changed.emit()
+
     def _on_remote_drives_toggled(self, checked: bool) -> None:
         """网络盘/光驱开关：只写入暂存缓存，点击「确定」才生效。"""
         if self._general_updating:
@@ -2555,6 +2600,8 @@ class GeneralSettingsPage(QWidget):
         try:
             if self._ai_toggle is not None:
                 self._ai_toggle.checked = self._ai_entry
+            if self._system_thumb_toggle is not None:
+                self._system_thumb_toggle.checked = self._system_thumb_cache
             if self._drives_toggle is not None:
                 self._drives_toggle.checked = self._include_remote_drives
             if self._blank_back_toggle is not None:
@@ -2748,6 +2795,14 @@ class GeneralSettingsPage(QWidget):
             else "native"
         )
         self._sync_office_preview_segment()
+        # 系统缩略图缓存默认开启：缺键/非法值一律回退 True（与 V2 默认树一致）。
+        saved_sys_thumb = self._staging_cache.get(
+            "general.system_thumbnail_cache", True
+        )
+        self._system_thumb_cache = (
+            saved_sys_thumb if isinstance(saved_sys_thumb, bool) else True
+        )
+        self._sync_general_toggles()
 
     def refresh_theme(self) -> None:
         """主题切换时刷新页面内文字样式（按统一 token 重注册）。"""
@@ -2755,6 +2810,7 @@ class GeneralSettingsPage(QWidget):
             self._layout_row,
             self._ai_row,
             self._office_preview_row,
+            self._system_thumb_row,
             self._drives_row,
             self._hidden_row,
             self._system_row,
@@ -5701,6 +5757,15 @@ class SettingsLayout(QWidget):
             office_preview_mode = "native"
         if office_preview_mode not in ("pdf", "native"):
             office_preview_mode = "native"
+        # 系统缩略图缓存与自动分层预热：布尔白名单键，缺失/非法回退 True。
+        if isinstance(staged_general, dict):
+            system_thumb_cache = staged_general.get(
+                "system_thumbnail_cache", True
+            )
+        else:
+            system_thumb_cache = True
+        if not isinstance(system_thumb_cache, bool):
+            system_thumb_cache = True
         # 启动时检查更新：仅接受真实 bool（缺失/非法一律回退 True，与
         # V2 合并口径一致）；本键只落盘，不触发网络或更新服务。
         if isinstance(staged_general, dict):
@@ -5722,18 +5787,18 @@ class SettingsLayout(QWidget):
             update_source = DEFAULT_UPDATE_SOURCE
 
         # 性能档位：只接受三档合法值，缺失/非法回退 balanced（与 V2 合并口径一致）。
-        # 使用硬件加速：布尔白名单键，非布尔值回退 False。
+        # 使用硬件加速：布尔白名单键，非布尔值回退 True。
         staged_perf = staged.get("performance", {}) if isinstance(staged, dict) else {}
         if isinstance(staged_perf, dict):
             perf_profile = staged_perf.get("profile", "balanced")
-            hw_accel = staged_perf.get("hardware_acceleration", False)
+            hw_accel = staged_perf.get("hardware_acceleration", True)
         else:
             perf_profile = "balanced"
-            hw_accel = False
+            hw_accel = True
         if perf_profile not in ("performance", "balanced", "powersave"):
             perf_profile = "balanced"
         if not isinstance(hw_accel, bool):
-            hw_accel = False
+            hw_accel = True
 
         saved_accent = accent if isinstance(accent, str) and accent else "#007AFF"
         if saved_accent.strip().lower() == "auto":
@@ -5750,6 +5815,7 @@ class SettingsLayout(QWidget):
         prev_check_updates_on_startup: object = _unset_value
         prev_update_source: object = _unset_value
         prev_office_preview_mode: object = _unset_value
+        prev_system_thumb_cache: object = _unset_value
 
         # 设置窗口过渡：与实时预览同款整窗交叉淡入淡出（单实例去重）；
         # 遮罩创建失败仅告警，不阻塞提交本身。
@@ -5806,6 +5872,7 @@ class SettingsLayout(QWidget):
                 floating_pool_snap,
                 close_action,
                 office_preview_mode,
+                system_thumb_cache,
             )
 
             # 性能档位应用（仅提交路径调用；顺序：定时器档位 → 进程电源策略
@@ -5834,6 +5901,11 @@ class SettingsLayout(QWidget):
             )
             if prev_office_preview_mode not in ("pdf", "native"):
                 prev_office_preview_mode = "native"
+            prev_system_thumb_cache = v2.get(
+                "general.system_thumbnail_cache", True
+            )
+            if not isinstance(prev_system_thumb_cache, bool):
+                prev_system_thumb_cache = True
             v2.set("appearance.theme_mode", theme_mode)
             v2.set("appearance.theme", theme)
             v2.set("appearance.accent_color", saved_accent)
@@ -5857,6 +5929,7 @@ class SettingsLayout(QWidget):
             v2.set("general.floating_pool_snap_enabled", floating_pool_snap)
             v2.set("general.close_action", close_action)
             v2.set("general.office_preview_mode", office_preview_mode)
+            v2.set("general.system_thumbnail_cache", system_thumb_cache)
             v2.set(
                 "general.check_updates_on_startup", check_updates_on_startup
             )
@@ -5873,6 +5946,8 @@ class SettingsLayout(QWidget):
                 debug(f"回滚主题设置失败：{rollback_exc}")
             try:
                 _set_timing_active_profile(prev_perf_profile)
+                os.environ["SPK_PERF_PROFILE"] = prev_perf_profile
+                apply_process_power_policy(prev_perf_profile)  # type: ignore[arg-type]
             except Exception as rollback_exc:
                 debug(f"回滚性能档位失败：{rollback_exc}")
             if (
@@ -5914,6 +5989,29 @@ class SettingsLayout(QWidget):
                         office_mode_setter(prev_office_preview_mode)
                 except Exception as rollback_exc:
                     debug(f"回滚 Office 预览方式失败：{rollback_exc}")
+            if (
+                v2 is not None
+                and prev_system_thumb_cache is not _unset_value
+            ):
+                try:
+                    v2.set(
+                        "general.system_thumbnail_cache",
+                        prev_system_thumb_cache,
+                    )
+                    rollback_mw = self._appearance_page.find_main_window()
+                    sys_thumb_setter = (
+                        getattr(
+                            rollback_mw,
+                            "set_system_thumbnail_cache_enabled",
+                            None,
+                        )
+                        if rollback_mw is not None
+                        else None
+                    )
+                    if callable(sys_thumb_setter):
+                        sys_thumb_setter(prev_system_thumb_cache)
+                except Exception as rollback_exc:
+                    debug(f"回滚系统缩略图缓存设置失败：{rollback_exc}")
             self._notify_save_failure(exc)
             return False
 
@@ -6116,6 +6214,7 @@ class SettingsLayout(QWidget):
         floating_pool_snap: bool,
         close_action: str,
         office_preview_mode: str,
+        system_thumbnail_cache: bool = True,
     ) -> None:
         """将暂存的通用页开关应用到主窗口（仅提交路径调用）。
 
@@ -6173,6 +6272,11 @@ class SettingsLayout(QWidget):
             office_mode_setter = getattr(mw, "set_office_preview_mode", None)
             if office_mode_setter is not None:
                 office_mode_setter(office_preview_mode)
+            sys_thumb_setter = getattr(
+                mw, "set_system_thumbnail_cache_enabled", None
+            )
+            if sys_thumb_setter is not None:
+                sys_thumb_setter(system_thumbnail_cache)
         except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻断提交
             from sopeek.utils.app_logger import warning
 
@@ -6207,6 +6311,7 @@ class SettingsLayout(QWidget):
         from sopeek.utils.app_logger import debug, warning
 
         _set_timing_active_profile(profile)
+        os.environ["SPK_PERF_PROFILE"] = profile
         try:
             power_ok = apply_process_power_policy(profile)  # type: ignore[arg-type]
         except Exception:

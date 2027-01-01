@@ -96,6 +96,7 @@ _EDGE_BORDER = 8
 _WM_NCCALCSIZE = 0x0083
 _WM_NCHITTEST = 0x0084
 _WM_ERASEBKGND = 0x0014
+_WM_DWMCOMPOSITIONCHANGED = 0x031E
 
 # HWND_MESSAGE = (HWND)-3。绝不能用 0xFFFFFFFF：那是 0x00000000FFFFFFFF 的
 # 正数句柄，SetParent 会以 ERROR_INVALID_WINDOW_HANDLE(1400) 失败。
@@ -457,6 +458,10 @@ class FramelessMainWindow(QMainWindow):
         #: 由子类通过 :meth:`set_erase_background_color` 在普通代码路径写入，
         #: 原生消息处理中直接读这个值，避免回调 Qt 造成重入。
         self._erase_colorref = None
+        #: 亚克力等原生透明背景模式开启时为 True：收到 ``WM_ERASEBKGND`` 直接
+        #: 返回 ``(True, 1)`` 吞掉系统默认擦除，既不画不透明 GDI 色块，也不让
+        #: ``DefWindowProc`` 用白色画刷覆盖底层 DWM 亚克力。
+        self._transparent_erase_background = False
         flags = Qt.Window
         self._expanded_client_area = hasattr(Qt, "ExpandedClientAreaHint")
         if self._expanded_client_area:
@@ -504,7 +509,20 @@ class FramelessMainWindow(QMainWindow):
         if e.type() == QEvent.Type.WinIdChange:
             self._log_win_id_change()
             self.reapply_native_window_effects()
+            self._on_native_window_recreated()
         return super().event(e)
+
+    def _on_native_window_recreated(self) -> None:
+        """HWND 创建或重建后的子类钩子（默认空实现）。
+
+        供需要持久化窗口级 DWM / WCA 状态（如 Win10 亚克力）的子类覆写。
+        """
+
+    def _on_dwm_composition_changed(self) -> None:
+        """收到 ``WM_DWMCOMPOSITIONCHANGED`` 后的子类钩子（默认空实现）。
+
+        系统 DWM 合成器重启或切换时，供子类重新下发原生亚克力/降级状态。
+        """
 
     def _log_win_id_change(self) -> None:
         """记录顶层 HWND 重建诊断，用于定位触发重建的代码路径。
@@ -567,11 +585,17 @@ class FramelessMainWindow(QMainWindow):
             return self._handle_nchittest(msg)
 
         if msg.message == _WM_ERASEBKGND:
+            if getattr(self, "_transparent_erase_background", False):
+                return True, 1
             try:
                 if self._paint_erase_background(msg):
                     return True, 1
             except Exception:  # noqa: BLE001 - 原生路径绝不抛出
                 pass
+            return super().nativeEvent(eventType, message)
+
+        if msg.message == _WM_DWMCOMPOSITIONCHANGED:
+            QTimer.singleShot(0, self._on_dwm_composition_changed)
             return super().nativeEvent(eventType, message)
 
         return super().nativeEvent(eventType, message)
@@ -625,6 +649,15 @@ class FramelessMainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 - 原生绘制失败时退回系统默认
             return False
         return True
+
+    def set_transparent_erase_background(self, enabled: bool) -> None:
+        """切换 ``WM_ERASEBKGND`` 透明吞消息模式（原生亚克力模式专用）。
+
+        Args:
+            enabled: True 时吞掉 ``WM_ERASEBKGND`` 不执行 GDI 不透明填充；
+                False 时恢复 :meth:`set_erase_background_color` 缓存的主题色擦除。
+        """
+        self._transparent_erase_background = bool(enabled)
 
     def set_erase_background_color(self, color) -> None:
         """缓存 ``WM_ERASEBKGND`` 使用的背景色（在普通代码路径调用）。

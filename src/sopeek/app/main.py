@@ -314,6 +314,20 @@ def _init_settings_manager(app) -> None:
     settings_manager = SettingsManagerV2()
     settings_manager.load()
     app.settings_manager = settings_manager
+    # 启动即应用已保存的性能档位（此前仅在设置页点击「保存」时生效）
+    try:
+        from sopeek.core.native.platform_threads import apply_process_power_policy
+        from sopeek.core.native.platform_timing import set_active_profile
+
+        profile = settings_manager.get("performance.profile", "balanced")
+        if profile not in ("performance", "balanced", "powersave"):
+            profile = "balanced"
+        set_active_profile(profile)
+        os.environ.setdefault("SPK_PERF_PROFILE", profile)
+        apply_process_power_policy(profile)  # type: ignore[arg-type]
+        info(f"[启动] 性能档位已应用: {profile}")
+    except Exception as exc:  # noqa: BLE001 - 策略应用失败不阻塞启动
+        warning(f"[启动] 应用性能档位失败（按默认降级继续）: {exc}")
     info("[启动] SettingsManagerV2 初始化完成")
 
 
@@ -610,7 +624,7 @@ def _hardware_acceleration_enabled() -> bool:
     """读取 V2 设置中的「使用硬件加速」开关。
 
     Returns:
-        bool: True 表示下次/本次启动请求独占显卡；设置不可读时按关闭处理。
+        bool: True 表示下次/本次启动请求独占显卡；缺键默认开启，设置不可读时按关闭处理。
     """
     try:
         from sopeek.core.managers.settings_manager_v2 import SettingsManagerV2
@@ -618,8 +632,9 @@ def _hardware_acceleration_enabled() -> bool:
         settings = SettingsManagerV2().load()
         performance = settings.get("performance", {})
         if not isinstance(performance, dict):
-            return False
-        return performance.get("hardware_acceleration", False) is True
+            return True
+        val = performance.get("hardware_acceleration", True)
+        return val if isinstance(val, bool) else True
     except Exception as exc:  # noqa: BLE001 - 设置不可读时按关闭处理
         debug(f"[硬件加速] 读取设置失败，按关闭处理：{exc}")
         return False
@@ -658,6 +673,10 @@ def _maybe_relaunch_with_gpu_launcher(argv: list[str]) -> bool:
     """
     if os.environ.get(_GPU_LAUNCHED_ENV) == "1":
         return False
+    # 开发/源码运行态默认不经 SPK-Launcher.exe 重启，避免脱离 IDE 调试器与控制台日志；
+    # 仅打包冻结态（Sopeek.exe）自动启用，或开发调试时显式设置 SPK_DEV_GPU_LAUNCHER=1。
+    if not getattr(sys, "frozen", False) and os.environ.get("SPK_DEV_GPU_LAUNCHER") != "1":
+        return False
     if not _hardware_acceleration_enabled():
         return False
     if not _gpu_launcher_ready():
@@ -669,12 +688,23 @@ def _maybe_relaunch_with_gpu_launcher(argv: list[str]) -> bool:
     env = os.environ.copy()
     env[_GPU_LAUNCHED_ENV] = "1"
     env[_GPU_PARENT_PID_ENV] = str(os.getpid())
+    is_frozen = bool(getattr(sys, "frozen", False))
+    src_root = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    if not is_frozen:
+        # 源码态下 SPK-Launcher.exe 以仓库根为 work_dir 拉起 `python -m sopeek.app.main`；
+        # 必须显式把 src/ 置于 PYTHONPATH 首位，否则会命中仓库根遗留的空 sopeek/ 目录
+        # 而报 No module named sopeek.app.main 并被 CREATE_NO_WINDOW 静默吞掉。
+        existing_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            f"{src_root}{os.pathsep}{existing_py}" if existing_py else src_root
+        )
+        env.setdefault("SPK_PYTHON", sys.executable)
     cwd = (
         os.path.dirname(os.path.abspath(sys.executable))
-        if getattr(sys, "frozen", False)
-        else os.path.dirname(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        )
+        if is_frozen
+        else src_root
     )
     try:
         subprocess.Popen(

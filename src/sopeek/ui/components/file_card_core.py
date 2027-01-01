@@ -546,6 +546,33 @@ def clear_card_text_caches() -> None:
     _TITLE_LAYOUT_CACHE.clear()
 
 
+def format_file_size(size_bytes: Any) -> str:
+    """将字节数格式化为可读的文件大小字符串（与储存池口径一致）。
+
+    Args:
+        size_bytes: 文件大小（字节），可为 int、float 或 None。
+
+    Returns:
+        格式化后的大小字符串，如 ``"512 B"`` / ``"1.50 MB"``；输入无效或为负时返回空字符串。
+    """
+    if size_bytes is None or isinstance(size_bytes, bool):
+        return ""
+    try:
+        size_value = float(size_bytes)
+    except (TypeError, ValueError):
+        return ""
+    if size_value < 0:
+        return ""
+    units = ("B", "KB", "MB", "GB", "TB")
+    unit_index = 0
+    while size_value >= 1024 and unit_index < len(units) - 1:
+        size_value /= 1024.0
+        unit_index += 1
+    if unit_index == 0:
+        return f"{int(size_value)} {units[unit_index]}"
+    return f"{size_value:.2f} {units[unit_index]}"
+
+
 def format_card_tooltip(*parts: object) -> str:
     """将文件信息卡片上的所有非空文本字段规范化为统一的 hover tooltip 文案。
 

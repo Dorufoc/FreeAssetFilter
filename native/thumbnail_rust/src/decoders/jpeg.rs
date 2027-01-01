@@ -63,6 +63,142 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), i32> {
     Ok(apply_exif_orientation(rgba.into_raw(), w, h, orientation))
 }
 
+/// 仅从 JPEG 头部字节（如前 64KB）提取 EXIF IFD1 内嵌缩略图。
+///
+/// 在高延迟/低带宽网络盘上，相机与手机 JPEG（5–20MB）通常在文件头前 64KB
+/// 内携带一张 160×120 左右的内嵌 JPEG 缩略图。提取成功可直接返回 RGBA8，
+/// 彻底跳过对完整原文件的网络下载与全分辨率解码。
+pub fn try_extract_exif_thumbnail(
+    header: &[u8],
+    target_max: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if header.len() < 16 || &header[0..2] != SOI_MARKER {
+        return None;
+    }
+    let mut pos: usize = 2;
+    while pos + 4 <= header.len() {
+        if header[pos] != 0xFF {
+            return None;
+        }
+        while pos < header.len() && header[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= header.len() {
+            return None;
+        }
+        let marker = header[pos];
+        pos += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > header.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([header[pos], header[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > header.len() {
+            return None;
+        }
+        if marker == 0xE1 && seg_len >= 16 && &header[pos + 2..pos + 8] == b"Exif\0\0" {
+            let tiff = &header[pos + 8..pos + seg_len];
+            return extract_exif_ifd1_jpeg(tiff, target_max);
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+fn extract_exif_ifd1_jpeg(tiff: &[u8], target_max: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = tiff.get(off..off + 2)?;
+        Some(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = tiff.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    if read_u16(2)? != 0x002A {
+        return None;
+    }
+    let ifd0 = read_u32(4)? as usize;
+    let ifd0_count = read_u16(ifd0)? as usize;
+    if ifd0_count > 512 {
+        return None;
+    }
+    let mut orientation: u16 = 1;
+    for i in 0..ifd0_count {
+        let entry = ifd0.checked_add(2 + i * 12)?;
+        if entry + 12 > tiff.len() {
+            return None;
+        }
+        if read_u16(entry)? == 0x0112 {
+            let val = read_u16(entry + 8)?;
+            if (1..=8).contains(&val) {
+                orientation = val;
+            }
+        }
+    }
+    let next_ifd_off = ifd0.checked_add(2 + ifd0_count * 12)?;
+    let ifd1 = read_u32(next_ifd_off)? as usize;
+    if ifd1 == 0 {
+        return None;
+    }
+    let ifd1_count = read_u16(ifd1)? as usize;
+    if ifd1_count > 512 {
+        return None;
+    }
+    let mut thumb_offset: Option<usize> = None;
+    let mut thumb_len: Option<usize> = None;
+    for i in 0..ifd1_count {
+        let entry = ifd1.checked_add(2 + i * 12)?;
+        if entry + 12 > tiff.len() {
+            return None;
+        }
+        match read_u16(entry)? {
+            0x0201 => thumb_offset = Some(read_u32(entry + 8)? as usize),
+            0x0202 => thumb_len = Some(read_u32(entry + 8)? as usize),
+            _ => {}
+        }
+    }
+    let off = thumb_offset?;
+    let len = thumb_len?;
+    if len < 64 || len > 1024 * 1024 {
+        return None;
+    }
+    let end = off.checked_add(len)?;
+    let thumb_bytes = tiff.get(off..end)?;
+    if thumb_bytes.len() < 2 || &thumb_bytes[0..2] != SOI_MARKER {
+        return None;
+    }
+    let img = image::load_from_memory(thumb_bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let w = rgba.width();
+    let h = rgba.height();
+    let min_accept = target_max.min(64);
+    if w.max(h) < min_accept {
+        return None;
+    }
+    Some(apply_exif_orientation(rgba.into_raw(), w, h, orientation))
+}
+
 /// 解析 JPEG APP1(EXIF) 中的 Orientation 标签（1..=8），缺失或畸形返回 None。
 fn read_exif_orientation(bytes: &[u8]) -> Option<u16> {
     let mut pos: usize = 2;

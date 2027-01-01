@@ -47,7 +47,7 @@ PerfProfile = Literal["performance", "balanced", "powersave"]
 
 IS_WINDOWS: bool = sys.platform == "win32"
 
-DEFAULT_PROFILE: PerfProfile = "powersave"
+DEFAULT_PROFILE: PerfProfile = "balanced"
 
 # ---------------------------------------------------------------------------
 # 常量（来源：winnt.h / processthreadsapi.h / avrt.h / winbase.h）
@@ -117,10 +117,11 @@ def _log_warning(message: str) -> None:
 
 _kernel32: Any = None
 _avrt: Any = None
+_BINDINGS_LOCK = threading.Lock()
 
 
 def _ensure_bindings() -> bool:
-    """惰性绑定 kernel32/avrt，返回 False 表示不可用（非 Windows/DLL 缺失）。
+    """惰性绑定 kernel32/avrt（线程安全），返回 False 表示不可用。
 
     Returns:
         是否可用。不可用时调用方应静默降级。
@@ -130,79 +131,83 @@ def _ensure_bindings() -> bool:
         return False
     if _kernel32 is not None:
         return True
-    try:
-        _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        _kernel32.SetProcessInformation.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-        ]
-        _kernel32.SetProcessInformation.restype = wintypes.BOOL
-        _kernel32.SetThreadInformation.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.LPVOID,
-            wintypes.ULONG,
-        ]
-        _kernel32.SetThreadInformation.restype = wintypes.BOOL
-        _kernel32.GetThreadInformation.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.LPVOID,
-            wintypes.ULONG,
-        ]
-        _kernel32.GetThreadInformation.restype = wintypes.BOOL
-        # 关键顺序：(Thread, CpuSetIds, Count)——数组在前、Count 在后。
-        _kernel32.SetThreadSelectedCpuSets.argtypes = [
-            wintypes.HANDLE,
-            ctypes.POINTER(wintypes.ULONG),
-            wintypes.ULONG,
-        ]
-        _kernel32.SetThreadSelectedCpuSets.restype = wintypes.BOOL
-        _kernel32.GetThreadSelectedCpuSets.argtypes = [
-            wintypes.HANDLE,
-            ctypes.POINTER(wintypes.ULONG),
-            wintypes.ULONG,
-            ctypes.POINTER(wintypes.ULONG),
-        ]
-        _kernel32.GetThreadSelectedCpuSets.restype = wintypes.BOOL
-        _kernel32.GetSystemCpuSetInformation.argtypes = [
-            wintypes.LPVOID,
-            wintypes.ULONG,
-            ctypes.POINTER(wintypes.ULONG),
-            wintypes.HANDLE,
-            wintypes.ULONG,
-        ]
-        _kernel32.GetSystemCpuSetInformation.restype = wintypes.BOOL
-        _kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
-        _kernel32.SetThreadPriority.restype = wintypes.BOOL
-        _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-        _kernel32.GetCurrentThread.restype = wintypes.HANDLE
-        # 跨线程句柄：OpenThread 打开的真实句柄必须显式 CloseHandle 释放，
-        # 否则句柄泄漏（修复此前模块只提供 open 而无 close 的问题）。
-        _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
-        _kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        _kernel32.OpenThread.restype = wintypes.HANDLE
-        _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        _kernel32.CloseHandle.restype = wintypes.BOOL
-    except Exception as exc:  # noqa: BLE001  # 绑定失败即整体不可用
-        _kernel32 = None
-        _log_warning(f"platform_threads: kernel32 绑定失败，电源/亲和控制降级: {exc}")
-        return False
-    try:
-        _avrt = ctypes.WinDLL("avrt", use_last_error=True)
-        _avrt.AvSetMmThreadCharacteristicsW.argtypes = [
-            wintypes.LPCWSTR,
-            ctypes.POINTER(wintypes.DWORD),
-        ]
-        _avrt.AvSetMmThreadCharacteristicsW.restype = wintypes.HANDLE
-        _avrt.AvRevertMmThreadCharacteristics.argtypes = [wintypes.HANDLE]
-        _avrt.AvRevertMmThreadCharacteristics.restype = wintypes.BOOL
-    except Exception as exc:  # noqa: BLE001  # 无 MMCSS 服务时仅该分支降级
-        _avrt = None
-        _log_warning(f"platform_threads: avrt 绑定失败，MMCSS 降级: {exc}")
-    return True
+    with _BINDINGS_LOCK:
+        if _kernel32 is not None:
+            return True
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.SetProcessInformation.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+            ]
+            k32.SetProcessInformation.restype = wintypes.BOOL
+            k32.SetThreadInformation.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                wintypes.LPVOID,
+                wintypes.ULONG,
+            ]
+            k32.SetThreadInformation.restype = wintypes.BOOL
+            k32.GetThreadInformation.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                wintypes.LPVOID,
+                wintypes.ULONG,
+            ]
+            k32.GetThreadInformation.restype = wintypes.BOOL
+            # 关键顺序：(Thread, CpuSetIds, Count)——数组在前、Count 在后。
+            k32.SetThreadSelectedCpuSets.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.ULONG),
+                wintypes.ULONG,
+            ]
+            k32.SetThreadSelectedCpuSets.restype = wintypes.BOOL
+            k32.GetThreadSelectedCpuSets.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.ULONG),
+                wintypes.ULONG,
+                ctypes.POINTER(wintypes.ULONG),
+            ]
+            k32.GetThreadSelectedCpuSets.restype = wintypes.BOOL
+            k32.GetSystemCpuSetInformation.argtypes = [
+                wintypes.LPVOID,
+                wintypes.ULONG,
+                ctypes.POINTER(wintypes.ULONG),
+                wintypes.HANDLE,
+                wintypes.ULONG,
+            ]
+            k32.GetSystemCpuSetInformation.restype = wintypes.BOOL
+            k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+            k32.SetThreadPriority.restype = wintypes.BOOL
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.GetCurrentThread.restype = wintypes.HANDLE
+            k32.GetCurrentThreadId.restype = wintypes.DWORD
+            k32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenThread.restype = wintypes.HANDLE
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+        except Exception as exc:  # noqa: BLE001  # 绑定失败即整体不可用
+            _kernel32 = None
+            _log_warning(f"platform_threads: kernel32 绑定失败，电源/亲和控制降级: {exc}")
+            return False
+        try:
+            av = ctypes.WinDLL("avrt", use_last_error=True)
+            av.AvSetMmThreadCharacteristicsW.argtypes = [
+                wintypes.LPCWSTR,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            av.AvSetMmThreadCharacteristicsW.restype = wintypes.HANDLE
+            av.AvRevertMmThreadCharacteristics.argtypes = [wintypes.HANDLE]
+            av.AvRevertMmThreadCharacteristics.restype = wintypes.BOOL
+            _avrt = av
+        except Exception as exc:  # noqa: BLE001  # 无 MMCSS 服务时仅该分支降级
+            _avrt = None
+            _log_warning(f"platform_threads: avrt 绑定失败，MMCSS 降级: {exc}")
+        # 所有 argtypes/restype 声明完成后再发布全局 _kernel32，防止并发线程读到半初始化对象
+        _kernel32 = k32
+        return True
 
 
 def is_power_available() -> bool:
@@ -274,27 +279,32 @@ def apply_process_power_policy(mode: PerfProfile = DEFAULT_PROFILE) -> bool:
 
     performance/balanced：``SetProcessInformation(ProcessPowerThrottling,
     {Version=1, ControlMask=EXECUTION_SPEED|IGNORE_TIMER_RESOLUTION,
-    StateMask=0})`` 关闭进程级节流；powersave：不动，直接返回 True。
+    StateMask=0})`` 关闭进程级节流；
+    powersave：``ControlMask=0, StateMask=0`` 恢复交回系统默认电源节流，
+    避免从性能/均衡切回省电后仍永久停留在关闭节流状态。
 
     Args:
         mode: 三档之一。
 
     Returns:
-        生效（或 powersave 下无需生效）返回 True；无权限/不可用返回 False。
+        生效返回 True；无权限/不可用返回 False。
     """
-    if mode == "powersave":
-        return True
     if not _ensure_bindings():
         _log_warning("platform_threads: 电源控制不可用，进程节流策略降级跳过")
         return False
     try:
         state = PROCESS_POWER_THROTTLING_STATE()
         state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION
-        state.ControlMask = (
-            POWER_THROTTLING_PROCESS_EXECUTION_SPEED
-            | POWER_THROTTLING_PROCESS_IGNORE_TIMER_RESOLUTION
-        )
-        state.StateMask = 0  # 0 = 关闭上述节流机制
+        if mode == "powersave":
+            # 交回系统默认电源管理（撤销此前显式关闭节流的覆写）。
+            state.ControlMask = 0
+            state.StateMask = 0
+        else:
+            state.ControlMask = (
+                POWER_THROTTLING_PROCESS_EXECUTION_SPEED
+                | POWER_THROTTLING_PROCESS_IGNORE_TIMER_RESOLUTION
+            )
+            state.StateMask = 0  # 0 = 关闭上述节流机制
         ok = bool(
             _kernel32.SetProcessInformation(
                 _kernel32.GetCurrentProcess(),
@@ -307,7 +317,7 @@ def apply_process_power_policy(mode: PerfProfile = DEFAULT_PROFILE) -> bool:
         _log_warning(f"platform_threads: SetProcessInformation 失败（可能无权限）: {exc}")
         return False
     if not ok:
-        _log_warning("platform_threads: SetProcessInformation 返回 FALSE，进程节流未关闭")
+        _log_warning("platform_threads: SetProcessInformation 返回 FALSE，进程节流策略未应用")
     return ok
 
 

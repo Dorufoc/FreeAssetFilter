@@ -331,16 +331,19 @@ class MPVManager(QObject):
 
         W2/W3/W4/W8 线程钩子经 :func:`worker_thread_scope` 在**调用线程内**
         生效（role="playback"：P 核 + Playback + 提权；balanced 及以下不钉核
-        不提权）。档位来自 ``SPK_PERF_PROFILE``（默认 powersave 即不动；
-        todo 14 接 SettingsManagerV2 后替换此处取值）。
+        不提权）。档位读取 ``platform_timing.get_active_profile()``（启动与
+        设置提交时已与 SettingsManagerV2 同步；环境变量 ``SPK_PERF_PROFILE``
+        显式存在时可覆写）。
         """
         import os as _os
 
         from sopeek.core.native.platform_threads import worker_thread_scope
+        from sopeek.core.native.platform_timing import get_active_profile
 
+        _profile = _os.environ.get("SPK_PERF_PROFILE") or get_active_profile()
         with worker_thread_scope(
             role="playback",
-            mode=_os.environ.get("SPK_PERF_PROFILE", "powersave"),  # type: ignore[arg-type]
+            mode=_profile,  # type: ignore[arg-type]
         ):
             self._process_operations_loop()
 

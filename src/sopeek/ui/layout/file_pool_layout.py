@@ -594,6 +594,14 @@ class FilePoolLayout(QWidget):
         if app is not None:
             app.focusChanged.connect(self._on_app_focus_changed)
 
+        # 监听分层缩略图就绪信号（与文件选择器、悬浮池共享 FileIconManager）
+        try:
+            from sopeek.services.file_icon_manager import FileIconManager
+
+            FileIconManager().thumbnail_loaded.connect(self._on_thumbnail_loaded)
+        except Exception as exc:  # noqa: BLE001
+            debug(f"连接缩略图就绪信号失败：{exc}")
+
     # ═════════════════════════════════════════════════════════════════════
     #  底栏（骨架保留部分）
     # ═════════════════════════════════════════════════════════════════════
@@ -790,6 +798,28 @@ class FilePoolLayout(QWidget):
             except (RuntimeError, AttributeError) as exc:
                 # 卡片已销毁（移除动画与主题刷新交错）：跳过该卡片。
                 debug(f"刷新储存池卡片图标失败（已销毁）：{exc}")
+
+    def _on_thumbnail_loaded(self, file_path: str) -> None:
+        """分层缩略图就绪槽：仅刷新池内匹配的卡片（不清空缓存）。"""
+        if not file_path or not self._card_widgets:
+            return
+        norm_target = os.path.normpath(file_path)
+        card = self._card_widgets.get(norm_target)
+        if card is None:
+            return
+        info = None
+        for file_info in self.items or ():
+            if os.path.normpath(file_info.get("path", "")) == norm_target:
+                info = file_info
+                break
+        if info is None:
+            return
+        try:
+            pixmap = self._get_file_icon_pixmap(info)
+            if pixmap and not pixmap.isNull():
+                card.set_media_pixmap(pixmap)
+        except (RuntimeError, AttributeError):
+            pass
 
     def refresh_thumbnails(self, paths: list) -> None:
         """指定路径的缩略图已重新生成 / 被清除：清缓存并重绘对应卡片。

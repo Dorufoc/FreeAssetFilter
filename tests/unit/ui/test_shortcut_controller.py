@@ -303,6 +303,12 @@ def test_input_gate_does_not_steal_editing_keys(host: _Host) -> None:
     host._path_input.setText("ab")
     host._path_input.setFocus()
     host._path_input.setCursorPosition(2)
+    QTest.keyClick(host._path_input, Qt.Key.Key_Left)
+    assert QApplication.focusWidget() is host._path_input
+    assert host._path_input.cursorPosition() == 1
+    QTest.keyClick(host._path_input, Qt.Key.Key_Right)
+    assert QApplication.focusWidget() is host._path_input
+    assert host._path_input.cursorPosition() == 2
     QTest.keyClick(host._path_input, Qt.Key.Key_Up)
     QTest.keyClick(host._path_input, Qt.Key.Key_A)
     assert host._path_input.text() != "ab"

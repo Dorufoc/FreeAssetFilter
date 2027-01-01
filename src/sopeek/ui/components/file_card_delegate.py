@@ -62,6 +62,7 @@ from components.file_list_model import (
     CardWidthRole,
     IsDriveRole,
     DriveUsageRole,
+    SizeCalculatingRole,
 )
 from sopeek.ui.components.styled_progress_circle import StyledProgressCircle
 from components.file_card_core import (
@@ -84,6 +85,7 @@ from components.file_card_core import (
     PreviewEffectRenderer,
     build_preview_palette,
     clear_card_text_caches,
+    format_file_size,
     get_card_font,
     get_card_font_metrics,
     layout_card_title,
@@ -273,6 +275,38 @@ def _get_file_type_display(suffix: str, is_dir: bool = False) -> str:
     return f"{suffix_lower.upper()} 文件"
 
 
+def _format_detail_meta(file_info: Dict[str, Any]) -> str:
+    """构建详细条形卡片第二行辅助文本：日期 · 文件体积 · 格式。
+
+    Args:
+        file_info: 卡片文件信息字典。
+
+    Returns:
+        用 ``"  ·  "`` 拼接的非空辅助信息文本。
+    """
+    is_drive = bool(file_info.get("is_drive", False))
+    is_dir = bool(file_info.get("is_dir", False))
+    suffix = str(file_info.get("suffix") or "")
+    modified = str(file_info.get("modified") or "").strip()
+
+    size_text = ""
+    if is_drive:
+        size_text = ""
+    elif is_dir:
+        if bool(file_info.get("size_calculating", False)):
+            size_text = "计算中"
+        else:
+            raw_size = file_info.get("size")
+            if raw_size is not None:
+                size_text = format_file_size(raw_size)
+    else:
+        size_text = format_file_size(file_info.get("size"))
+
+    type_text = "本地磁盘" if is_drive else _get_file_type_display(suffix, is_dir=is_dir)
+    parts = [part for part in (modified, size_text, type_text) if part]
+    return "  ·  ".join(parts)
+
+
 #: 行级 pixmap 缓存条数上限（每条约 200×180 逻辑像素 ≈ 100KB，512 条约 50MB；
 #: 超限时按插入序淘汰较早的一半，避免整块清空导致的重新光栅化尖峰）。
 _ROW_PIXMAP_LIMIT = 512
@@ -296,9 +330,10 @@ tm.colors_updated.connect(_clear_colors_cache)
 _SCALED_CONFIG_CACHE: Dict[tuple, Dict[str, Any]] = {}
 
 # 卡片/列表尺寸缓存：(id(config), scale) → (width, height)
-# _calc_card_size 与 _calc_list_size 分开缓存，避免同构 key 串值。
+# _calc_card_size / _calc_list_size / _calc_list_detail_size 分开缓存，避免同构 key 串值。
 _CARD_SIZE_CACHE: Dict[tuple, tuple] = {}
 _LIST_SIZE_CACHE: Dict[tuple, tuple] = {}
+_LIST_DETAIL_SIZE_CACHE: Dict[tuple, tuple] = {}
 
 # QFont / QFontMetrics / 文本断行缓存由 components.file_card_core 统一持有，
 # 与储存池 StyledInfoCard 共用同一算法与有界 LRU。
@@ -833,6 +868,9 @@ class FileCardDelegate(QStyledItemDelegate):
         if self._layout_mode == "card":
             config = self._get_scaled_config(CARD_CONFIG)
             width, height = self._calc_card_size(CARD_CONFIG, self._card_scale)
+        elif self._layout_mode == "list_detail":
+            config = self._get_scaled_config(LIST_CONFIG)
+            width, height = self._calc_list_detail_size(LIST_CONFIG, self._card_scale)
         else:
             config = self._get_scaled_config(LIST_CONFIG)
             width, height = self._calc_list_size(LIST_CONFIG, self._card_scale)
@@ -1690,6 +1728,10 @@ class FileCardDelegate(QStyledItemDelegate):
         self._layout_mode = "list"
         self._precache_preview_paths()
 
+    def set_list_detail_mode(self) -> None:
+        self._layout_mode = "list_detail"
+        self._precache_preview_paths()
+
     def set_card_scale(self, scale: float) -> None:
         if abs(self._card_scale - scale) < 1e-9:
             return
@@ -1766,11 +1808,14 @@ class FileCardDelegate(QStyledItemDelegate):
         model = index.model()
         if not model:
             return {}
+        raw_size = model.data(index, FileSizeRole)
+        size_val = None if raw_size is None else int(raw_size)
         return {
             "name": model.data(index, FileNameRole) or "",
             "path": model.data(index, FilePathRole) or "",
             "is_dir": bool(model.data(index, IsDirRole)),
-            "size": int(model.data(index, FileSizeRole) or 0),
+            "size": size_val,
+            "size_calculating": bool(model.data(index, SizeCalculatingRole)),
             "modified": model.data(index, ModifiedRole) or "",
             "suffix": (model.data(index, SuffixRole) or "").lower(),
             "is_selected": bool(model.data(index, IsSelectedRole)),
@@ -1818,6 +1863,29 @@ class FileCardDelegate(QStyledItemDelegate):
         _LIST_SIZE_CACHE[key] = result
         return result
 
+    @staticmethod
+    def _calc_list_detail_size(config: Dict[str, Any], scale: float = 1.0) -> tuple:
+        """根据配置计算详细条形模式默认宽度和高度（文件名 + 辅助信息双行）。"""
+        key = (id(config), scale)
+        cached = _LIST_DETAIL_SIZE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        padding = int(config["padding"] * scale)
+        media_size = int(config["media_size"] * scale)
+        title_fm = get_card_font_metrics(
+            "Microsoft YaHei UI", config["title_size"], config["title_weight"]
+        )
+        sub_fm = get_card_font_metrics(
+            "Microsoft YaHei UI", config["subtitle_size"], config["subtitle_weight"]
+        )
+        line_gap = 3
+        text_height = title_fm.height() + line_gap + sub_fm.height() + 4
+        width = 200
+        height = padding * 2 + max(media_size, text_height)
+        result = (width, height)
+        _LIST_DETAIL_SIZE_CACHE[key] = result
+        return result
+
     def sizeHint(
         self,
         option: Optional[QStyleOptionViewItem],
@@ -1862,6 +1930,17 @@ class FileCardDelegate(QStyledItemDelegate):
                         _, height = self._calc_card_size(config, self._card_scale)
                         return QSize(int(card_width), height)
             width, height = self._calc_card_size(config, self._card_scale)
+            return QSize(width, height)
+        elif self._layout_mode == "list_detail":
+            config = LIST_CONFIG
+            if index is not None and index.isValid():
+                model = index.model()
+                if model is not None:
+                    card_width = model.data(index, CardWidthRole)
+                    if card_width is not None and int(card_width) > 0:
+                        _, height = self._calc_list_detail_size(config, self._card_scale)
+                        return QSize(int(card_width), height)
+            width, height = self._calc_list_detail_size(config, self._card_scale)
             return QSize(width, height)
         else:
             config = LIST_CONFIG
@@ -2071,6 +2150,7 @@ class FileCardDelegate(QStyledItemDelegate):
                 is_in_pool=is_in_pool, transition=transition,
                 hover_overlay_progress=hover_overlay_progress,
                 preview_opacity=preview_opacity,
+                show_details=(self._layout_mode == "list_detail"),
             )
 
         painter.restore()
@@ -2204,6 +2284,7 @@ class FileCardDelegate(QStyledItemDelegate):
             hover_q,
             id(_get_colors()),
             self._layout_mode,
+            bool(file_info.get("size_calculating", False)),
         )
         pixmap = self._row_pixmaps.get(key)
         if pixmap is None:
@@ -2231,6 +2312,7 @@ class FileCardDelegate(QStyledItemDelegate):
                         row_painter, row_rect, file_info, is_hovered, is_selected,
                         is_previewing, is_in_pool=is_in_pool, transition=None,
                         hover_overlay_progress=hover_q,
+                        show_details=(self._layout_mode == "list_detail"),
                     )
             finally:
                 row_painter.end()
@@ -2411,6 +2493,7 @@ class FileCardDelegate(QStyledItemDelegate):
         transition: Optional[_StateTransition] = None,
         hover_overlay_progress: float = 1.0,
         preview_opacity: float = 0.0,
+        show_details: bool = False,
     ) -> None:
         colors = _get_colors()
         config = self._get_scaled_config(LIST_CONFIG)
@@ -2474,11 +2557,79 @@ class FileCardDelegate(QStyledItemDelegate):
         text_y = ry
         text_w = w - padding * 2 - media_size - gap
         text_h = h
-        self._draw_text(painter, QRectF(text_x, text_y, text_w, text_h), config, file_info)
+        text_rect = QRectF(text_x, text_y, text_w, text_h)
+        if show_details:
+            self._draw_list_detail_text(painter, text_rect, config, file_info)
+        else:
+            self._draw_text(painter, text_rect, config, file_info)
         if preview_opacity > 0.002:
             self._paint_preview_effects(painter, card_rect, radius, preview_opacity)
 
     # ── 文字绘制 ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _draw_list_detail_text(
+        painter: QPainter,
+        rect: QRectF,
+        config: Dict[str, Any],
+        file_info: Dict[str, Any],
+    ) -> None:
+        """绘制详细条形卡片的双行文本：第一行文件名，第二行日期 · 体积 · 格式。
+
+        两行均为单行左对齐并按可用宽度右侧省略，整体垂直居中。
+        """
+        max_w = int(rect.width())
+        if max_w <= 0:
+            return
+        colors = _get_colors()
+        name = str(file_info.get("name") or "")
+        meta_text = _format_detail_meta(file_info)
+
+        title_font = get_card_font(
+            "Microsoft YaHei UI", config["title_size"], config["title_weight"]
+        )
+        title_fm = get_card_font_metrics(
+            "Microsoft YaHei UI", config["title_size"], config["title_weight"]
+        )
+        title_h = title_fm.height()
+
+        if not meta_text:
+            block_y = rect.y() + max(0.0, (rect.height() - title_h) / 2.0)
+            painter.setFont(title_font)
+            painter.setPen(colors["title"])
+            painter.drawText(
+                QRectF(rect.x(), block_y, max_w, title_h),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                title_fm.elidedText(name, Qt.ElideRight, max_w),
+            )
+            return
+
+        sub_font = get_card_font(
+            "Microsoft YaHei UI", config["subtitle_size"], config["subtitle_weight"]
+        )
+        sub_fm = get_card_font_metrics(
+            "Microsoft YaHei UI", config["subtitle_size"], config["subtitle_weight"]
+        )
+        sub_h = sub_fm.height()
+        line_gap = 3
+        block_h = title_h + line_gap + sub_h
+        block_y = rect.y() + max(0.0, (rect.height() - block_h) / 2.0)
+
+        painter.setFont(title_font)
+        painter.setPen(colors["title"])
+        painter.drawText(
+            QRectF(rect.x(), block_y, max_w, title_h),
+            Qt.AlignLeft | Qt.AlignTop,
+            title_fm.elidedText(name, Qt.ElideRight, max_w),
+        )
+
+        painter.setFont(sub_font)
+        painter.setPen(colors["subtitle"])
+        painter.drawText(
+            QRectF(rect.x(), block_y + title_h + line_gap, max_w, sub_h),
+            Qt.AlignLeft | Qt.AlignTop,
+            sub_fm.elidedText(meta_text, Qt.ElideRight, max_w),
+        )
 
     @staticmethod
     def _draw_text(

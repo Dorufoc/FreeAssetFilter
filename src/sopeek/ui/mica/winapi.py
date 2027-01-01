@@ -1249,9 +1249,10 @@ def registry_background_color() -> Optional[Tuple[int, int, int]]:
 #: ``DwmSetWindowAttribute`` 的 ``dwAttribute`` 取值：系统背景类型（Win11+）。
 DWMWA_SYSTEMBACKDROP_TYPE: int = 38
 
-#: ``DwmSetWindowAttribute`` 的 ``dwAttribute`` 取值：窗口深浅色模式
-#: （Win10 1809+；早期 build 为 19，这里按公开文档的 20 处理，旧系统上
-#: ``E_INVALIDARG`` 静默失败即可）。
+#: ``DwmSetWindowAttribute`` 的 ``dwAttribute`` 取值：窗口深浅色模式。
+#: Windows 10 1809–1909（Build 17763–18984）为 19；
+#: Windows 10 20H1+（Build >= 18985）与 Windows 11 为 20。
+DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: int = 19
 DWMWA_USE_IMMERSIVE_DARK_MODE: int = 20
 
 #: ``DWMSBT_*`` 背景类型枚举（``DwmSetWindowAttribute`` 的 ``pvAttribute`` 值）。
@@ -1328,9 +1329,10 @@ def dwm_set_system_backdrop(hwnd: int, backdrop_type: int) -> bool:
 def dwm_use_dark_mode(hwnd: int, dark: bool) -> bool:
     """``DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE, ...)`` 薄封装。
 
-    原生云母开启时用它对齐 DWM 绘制的系统背景与当前应用主题：深色模式传
-    ``dark=True``，DWM 以深色调云母呈现；浅色传 ``False``。确保深浅两种
-    模式下原生云母都有正确观感。
+    按微软 Windows 10 / 11 版本规范自动选择属性 ID：
+    * Build >= 18985（Win10 20H1+ / Win11）：优先使用 ``20``，失败时回退 ``19``；
+    * 17763 <= Build < 18985（Win10 1809–1909）：使用 ``19``；
+    * Build < 17763（更早 Win10）：不支持，直接返回 ``False``。
 
     Args:
         hwnd: 窗口句柄。
@@ -1349,14 +1351,49 @@ def dwm_use_dark_mode(hwnd: int, dark: bool) -> bool:
         return False
     fn.argtypes = [wintypes.HWND, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
     fn.restype = _HRESULT
-    value = ctypes.c_uint(1 if dark else 0)
-    hr = fn(
-        int(hwnd),
-        ctypes.c_uint(DWMWA_USE_IMMERSIVE_DARK_MODE),
-        ctypes.byref(value),
-        ctypes.c_uint(ctypes.sizeof(value)),
+    build = windows_build_number()
+    if 0 < build < 17763:
+        return False
+    attrs = (
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1)
+        if (build == 0 or build >= 18985)
+        else (DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,)
     )
-    return succeeded(hr)
+    value = ctypes.c_uint(1 if dark else 0)
+    for attr in attrs:
+        hr = fn(
+            int(hwnd),
+            ctypes.c_uint(attr),
+            ctypes.byref(value),
+            ctypes.c_uint(ctypes.sizeof(value)),
+        )
+        if succeeded(hr):
+            return True
+    return False
+
+
+def is_dwm_composition_enabled() -> bool:
+    """查询桌面窗口管理器（DWM）合成是否已启用（``DwmIsCompositionEnabled``）。
+
+    Windows 8/10/11 正常桌面环境下返回 ``True``；若处于禁用 DWM 合成的
+    远程会话或异常图形环境则返回 ``False``。
+    """
+    if not IS_WINDOWS:
+        return False
+    lib = _get_dwmapi()
+    if lib is None:
+        return False
+    fn = getattr(lib, "DwmIsCompositionEnabled", None)
+    if fn is None:
+        return False
+    try:
+        fn.argtypes = [ctypes.POINTER(wintypes.BOOL)]
+        fn.restype = _HRESULT
+        enabled = wintypes.BOOL(0)
+        hr = fn(ctypes.byref(enabled))
+        return succeeded(hr) and bool(enabled.value)
+    except OSError:
+        return False
 
 
 def dwm_extend_frame_into_client_area(hwnd: int, extend: bool) -> bool:
@@ -1428,6 +1465,32 @@ ACCENT_DISABLED: int = 0
 ACCENT_ENABLE_BLURBEHIND: int = 3
 ACCENT_ENABLE_ACRYLICBLURBEHIND: int = 4
 
+GWL_EXSTYLE: int = -20
+WS_EX_LAYERED: int = 0x00080000
+
+
+def is_window_layered(hwnd: int) -> bool:
+    """检测目标窗口是否设置了 ``WS_EX_LAYERED`` 扩展样式。
+
+    在 Windows 10 上，采用 ``UpdateLayeredWindow`` 的 ``WS_EX_LAYERED``
+    分层窗口与 ``ACCENT_ENABLE_ACRYLICBLURBEHIND`` 互斥（DWM 会跳过其
+    Accent 模糊通道），需改由无 ``WS_EX_LAYERED`` 的伴生底层窗口承载。
+    """
+    if not IS_WINDOWS or not hwnd or _user32 is None:
+        return False
+    fn = getattr(_user32, "GetWindowLongPtrW", None) or getattr(
+        _user32, "GetWindowLongW", None
+    )
+    if fn is None:
+        return False
+    try:
+        fn.argtypes = [wintypes.HWND, ctypes.c_int]
+        fn.restype = ctypes.c_ssize_t
+        ex_style = int(fn(int(hwnd), GWL_EXSTYLE))
+        return bool(ex_style & WS_EX_LAYERED)
+    except (OSError, TypeError, ValueError):
+        return False
+
 
 class _ACCENT_POLICY(ctypes.Structure):
     """``SetWindowCompositionAttribute`` 的 ``ACCENT_POLICY`` 结构。"""
@@ -1491,16 +1554,21 @@ def is_battery_saver_enabled() -> bool:
     return False
 
 
-def acrylic_environment_diagnostics() -> dict:
+def acrylic_environment_diagnostics(hwnd: int = 0) -> dict:
     """返回当前系统的亚克力环境诊断信息，便于排查跨机不生效原因。"""
     build = windows_build_number()
-    return {
+    info = {
         "build": build,
+        "dwm_composition": is_dwm_composition_enabled(),
         "transparency_enabled": is_system_transparency_enabled(),
         "battery_saver": is_battery_saver_enabled(),
         "supports_system_backdrop": build >= 22621,
         "supports_host_backdrop": build >= 22000,
+        "supports_wca_acrylic": build >= 17134,
     }
+    if hwnd:
+        info["is_layered"] = is_window_layered(hwnd)
+    return info
 
 
 def is_system_transparency_enabled() -> bool:
@@ -1593,27 +1661,47 @@ def set_window_acrylic(
         except OSError:
             return False
 
+    if not is_dwm_composition_enabled():
+        debug("[winapi] DWM 合成未启用，跳过 WCA 亚克力设置")
+        return False
+
+    build = windows_build_number()
+    # Windows 10 上，WS_EX_LAYERED（UpdateLayeredWindow）分层窗口与
+    # ACCENT_ENABLE_ACRYLICBLURBEHIND 互斥：DWM 会忽略其模糊通道，但 API
+    # 仍可能返回 TRUE 误导调用方。此处主动拒绝并返回 False，由上层使用
+    # 伴生底层窗口或降级渲染。
+    if 0 < build < 22000 and is_window_layered(hwnd):
+        debug(
+            f"[winapi] Win10 (Build {build}) 上目标窗口 0x{int(hwnd):X} 带有 "
+            "WS_EX_LAYERED，拒绝直接施加 WCA 亚克力以避免失效"
+        )
+        return False
+
     r, g, b, a = tint_rgba
-    # Win11 下 GradientColor 的 alpha=0 会使 ACCENT_ENABLE_ACRYLICBLURBEHIND
-    # 失效变为全透明，因此开启时至少保留 1；AccentFlags=2 是 Win10 1803–22H2
-    # 启用亚克力渐变染色与模糊的关键标志位。
-    gradient_color = rgba_to_abgr(r, g, b, max(1, int(a)))
-    policy = _ACCENT_POLICY(ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, gradient_color, 0)
-    data = _WINDOWCOMPOSITIONATTRIBDATA(
-        WCA_ACCENT_POLICY,
-        ctypes.addressof(policy),
-        ctypes.sizeof(policy),
-    )
-    try:
-        if bool(fn(int(hwnd), ctypes.byref(data))):
-            return True
-    except OSError:
-        pass
+    # ACCENT_ENABLE_ACRYLICBLURBEHIND 始于 Windows 10 1803 (Build 17134)；
+    # Build 10240–16299（1507–1709）不支持状态 4，直接走 ACCENT_ENABLE_BLURBEHIND。
+    if build == 0 or build >= 17134:
+        # Win11 下 GradientColor 的 alpha=0 会使 ACCENT_ENABLE_ACRYLICBLURBEHIND
+        # 失效变为全透明，因此开启时至少保留 1；AccentFlags=2 是 Win10 1803–22H2
+        # 启用亚克力渐变染色与模糊的关键标志位。
+        gradient_color = rgba_to_abgr(r, g, b, max(1, int(a)))
+        policy = _ACCENT_POLICY(ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, gradient_color, 0)
+        data = _WINDOWCOMPOSITIONATTRIBDATA(
+            WCA_ACCENT_POLICY,
+            ctypes.addressof(policy),
+            ctypes.sizeof(policy),
+        )
+        try:
+            if bool(fn(int(hwnd), ctypes.byref(data))):
+                return True
+        except OSError:
+            pass
 
     if not fallback_blur:
         return False
 
-    blur_policy = _ACCENT_POLICY(ACCENT_ENABLE_BLURBEHIND, 2, gradient_color, 0)
+    # ACCENT_ENABLE_BLURBEHIND (3) 的标准规范参数为 AccentFlags=0, GradientColor=0
+    blur_policy = _ACCENT_POLICY(ACCENT_ENABLE_BLURBEHIND, 0, 0, 0)
     blur_data = _WINDOWCOMPOSITIONATTRIBDATA(
         WCA_ACCENT_POLICY,
         ctypes.addressof(blur_policy),
@@ -1712,6 +1800,53 @@ def clear_window_region(hwnd: int) -> bool:
         return False
 
 
+def clear_window_gdi_surface(hwnd: int) -> bool:
+    """将窗口 GDI 重定向表面清空为全零（透明黑色 RGBA=0）。
+
+    主窗口因 ``prewarm_top_level_rhi()`` 运行在 D3D11 ``Direct3DSurface`` 上，
+    若建窗或从非亚克力模式切回时 GDI 表面曾被 ``WM_ERASEBKGND`` 填为不透明
+    底色，切换后吞掉 ``WM_ERASEBKGND`` 会导致旧尺寸的不透明 GDI 矩形残留，
+    缩小时被裁剪、放大时新区域露出正常亚克力。此处用 ``PatBlt(BLACKNESS)``
+    一次性清零整个客户区 GDI 位图（不影响 DirectComposition / QRhi 视觉层）。
+    """
+    if not IS_WINDOWS or not hwnd or _user32 is None or _gdi32 is None:
+        return False
+    try:
+        _user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        _user32.GetClientRect.restype = wintypes.BOOL
+        _user32.GetDC.argtypes = [wintypes.HWND]
+        _user32.GetDC.restype = wintypes.HDC
+        _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        _user32.ReleaseDC.restype = ctypes.c_int
+        _gdi32.PatBlt.argtypes = [
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.DWORD,
+        ]
+        _gdi32.PatBlt.restype = wintypes.BOOL
+
+        rect = wintypes.RECT()
+        if not _user32.GetClientRect(int(hwnd), ctypes.byref(rect)):
+            return False
+        w = int(rect.right - rect.left)
+        h = int(rect.bottom - rect.top)
+        if w <= 0 or h <= 0:
+            return False
+        hdc = _user32.GetDC(int(hwnd))
+        if not hdc:
+            return False
+        try:
+            # BLACKNESS (0x00000042) 将 RGB 与 Alpha 全部清零。
+            return bool(_gdi32.PatBlt(hdc, 0, 0, w, h, 0x00000042))
+        finally:
+            _user32.ReleaseDC(int(hwnd), hdc)
+    except OSError:
+        return False
+
+
 def set_native_acrylic(
     hwnd: int,
     enabled: bool,
@@ -1735,6 +1870,9 @@ def set_native_acrylic(
         ok_sb = dwm_set_system_backdrop(hwnd, DWMSBT_DISABLED)
         ok_wca = set_window_acrylic(hwnd, False)
         return ok_sb or ok_wca
+
+    if not is_dwm_composition_enabled():
+        return False
 
     if dwm_supports_system_backdrop():
         dwm_extend_frame_into_client_area(hwnd, True)

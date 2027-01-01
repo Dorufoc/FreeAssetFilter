@@ -205,7 +205,9 @@ def move_focus(root: QWidget, direction: str) -> bool:
 def _consumes_direction_natively(widget: Optional[QWidget], direction: str) -> bool:
     """控件是否本来就用该方向键做「自己的事」。
 
-    列表 / 树 / 表格内部用 ``↑↓`` 移动选中行，下拉框用 ``↑↓`` 切值，
+    单行输入框用 ``←→`` 移动插入光标（``↑↓`` 仍让给空间导航以支持
+    「搜索框按 ↓ 到结果列表 / 按钮」），多行文本编辑器用全部方向键移动
+    光标，列表 / 树 / 表格内部用 ``↑↓`` 移动选中行，下拉框用 ``↑↓`` 切值，
     微调框 / 滑块用 ``↑↓←→`` 调值。这些场景若被空间导航抢走，控件就废了。
     列表仅在第一行按 ``↑`` / 最后一行按 ``↓`` 时才让出焦点（回到搜索框）。
 
@@ -224,6 +226,8 @@ def _consumes_direction_natively(widget: Optional[QWidget], direction: str) -> b
         return True
     if isinstance(widget, (QTextEdit, QPlainTextEdit)):
         return True
+    if isinstance(widget, QLineEdit):
+        return direction in ("left", "right")
     if isinstance(widget, QAbstractItemView):
         if direction not in ("up", "down"):
             return True

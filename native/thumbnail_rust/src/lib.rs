@@ -451,31 +451,56 @@ fn decode_via_t1(
     width: u32,
     height: u32,
 ) -> Option<Result<(Vec<u8>, u32, u32), i32>> {
-    use infra::registry::{sniff_format, FormatId};
+    use infra::registry::{sniff_format_and_header, FormatId};
 
     const MAX_T1_FILE_BYTES: u64 = 256 * 1024 * 1024;
-    let fmt = sniff_format(path)?;
-    let file_len = fs::metadata(path).ok()?.len();
+    let (fmt, file_len, header) = sniff_format_and_header(path)?;
     if file_len == 0 || file_len > MAX_T1_FILE_BYTES {
         return Some(Err(STATUS_DECODE_FAILED));
     }
-    let bytes = fs::read(path).ok()?;
 
-    let t1 = match fmt {
-        FormatId::Pnm => decoders::pnm::decode_pnm(&bytes),
-        FormatId::Qoi => decoders::qoi::decode_qoi(&bytes),
-        FormatId::Bmp => decoders::bmp::decode_bmp(&bytes),
-        FormatId::Tga => decoders::tga::decode_tga(&bytes),
-        FormatId::Ico => decoders::ico::decode_ico(&bytes),
-        FormatId::Gif => decoders::gif::decode_gif(&bytes),
-        FormatId::Png => decoders::png::decode_png(&bytes),
-        FormatId::Jpeg => decoders::jpeg::decode_jpeg(&bytes),
-        FormatId::Tiff => decoders::tiff::decode_tiff(&bytes),
-        FormatId::Webp => decoders::webp::decode_webp(&bytes),
-        FormatId::Vp8 => decoders::vp8::decode_vp8(&bytes),
-        FormatId::Psd => decoders::psd::decode_psd(&bytes),
-        FormatId::Dds => decoders::dds::decode_dds(&bytes),
-        FormatId::Icns => decoders::icns::decode_icns(&bytes),
+    // 小尺寸缩略图快路径：JPEG 优先从已读取的 64KB 头部提取 EXIF 内嵌缩略图，
+    // 跳过对数 MB 原文件的完整下载与全分辨率解码。
+    let t1 = if fmt == FormatId::Jpeg && width.max(height) <= 256 {
+        if let Some(exif_thumb) =
+            decoders::jpeg::try_extract_exif_thumbnail(&header, width.max(height))
+        {
+            Ok(exif_thumb)
+        } else {
+            let owned;
+            let bytes = if file_len <= header.len() as u64 {
+                header.as_slice()
+            } else {
+                owned = fs::read(path).ok()?;
+                owned.as_slice()
+            };
+            decoders::jpeg::decode_jpeg(bytes)
+        }
+    } else {
+        // 文件完整内容已落在 64KB 头部内时直接复用，避免二次 open/read。
+        let owned;
+        let bytes = if file_len <= header.len() as u64 {
+            header.as_slice()
+        } else {
+            owned = fs::read(path).ok()?;
+            owned.as_slice()
+        };
+        match fmt {
+            FormatId::Pnm => decoders::pnm::decode_pnm(bytes),
+            FormatId::Qoi => decoders::qoi::decode_qoi(bytes),
+            FormatId::Bmp => decoders::bmp::decode_bmp(bytes),
+            FormatId::Tga => decoders::tga::decode_tga(bytes),
+            FormatId::Ico => decoders::ico::decode_ico(bytes),
+            FormatId::Gif => decoders::gif::decode_gif(bytes),
+            FormatId::Png => decoders::png::decode_png(bytes),
+            FormatId::Jpeg => decoders::jpeg::decode_jpeg(bytes),
+            FormatId::Tiff => decoders::tiff::decode_tiff(bytes),
+            FormatId::Webp => decoders::webp::decode_webp(bytes),
+            FormatId::Vp8 => decoders::vp8::decode_vp8(bytes),
+            FormatId::Psd => decoders::psd::decode_psd(bytes),
+            FormatId::Dds => decoders::dds::decode_dds(bytes),
+            FormatId::Icns => decoders::icns::decode_icns(bytes),
+        }
     };
 
     Some(match t1 {

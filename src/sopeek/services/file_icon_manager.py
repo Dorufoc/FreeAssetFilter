@@ -67,6 +67,12 @@ class FileIconManager(QObject):
     _ICON_CACHE_FAMILY_BUDGET: int = 256
 
     system_icon_loaded = Signal(str)  # 系统图标异步加载完成通知
+    thumbnail_loaded = Signal(str)  # 分层缩略图（系统缓存/快抽/高清升级）就绪通知
+
+    # 缩略图质量等级（仅允许向上覆盖，防止低清图覆盖已就绪高清图）
+    THUMB_QUALITY_NONE: int = 0
+    THUMB_QUALITY_LOW: int = 1
+    THUMB_QUALITY_HIGH: int = 2
 
     # 文件后缀常量集合（与 ThumbnailManager 全格式矩阵对齐，避免已生成缩略图不显示）
     _PHOTO_SUFFIXES = frozenset({
@@ -103,6 +109,8 @@ class FileIconManager(QObject):
             # 预算侧把它标为 pending，由这里在实例化时自己读档位。
             self._apply_budget_limits()
             self._icon_cache: OrderedDict = OrderedDict()
+            # 缩略图键 -> 质量等级（LOW=1 / HIGH=2），与 _icon_cache 同锁保护
+            self._thumb_quality: dict[tuple, int] = {}
             # 统一使用同一把 RLock 保护三套内存缓存，彻底消除跨缓存锁顺序反转
             # （AB-BA 死锁）及 _trim_cache_family 无锁修改 _icon_cache 的竞态。
             shared_cache_lock = threading.RLock()
@@ -310,6 +318,7 @@ class FileIconManager(QObject):
         with self._cache_lock:
             if file_path is None:
                 self._icon_cache.clear()
+                self._thumb_quality.clear()
                 with self._system_icon_cache_lock:
                     self._system_icon_cache.clear()
                 with self._system_icon_placeholder_lock:
@@ -329,7 +338,136 @@ class FileIconManager(QObject):
                 ]
                 for key in stale_keys:
                     self._icon_cache.pop(key, None)
+                    self._thumb_quality.pop(key, None)
                     QPixmapCache.remove(f"spk_fim_thumb_{hash(key)}")
+                stale_q_keys = [
+                    key
+                    for key in self._thumb_quality
+                    if isinstance(key, tuple)
+                    and len(key) >= 2
+                    and key[0] == "thumb"
+                    and key[1] == norm_path
+                ]
+                for key in stale_q_keys:
+                    self._thumb_quality.pop(key, None)
+
+    def get_thumbnail_quality(
+        self, file_path: str, icon_size: int, dpr: float
+    ) -> int:
+        """返回指定文件当前内存缓存中的缩略图质量等级（0=无 / 1=低清 / 2=高清）。"""
+        if not file_path:
+            return self.THUMB_QUALITY_NONE
+        thumb_key = ("thumb", os.path.normcase(file_path), icon_size, dpr)
+        with self._cache_lock:
+            if thumb_key not in self._icon_cache:
+                return self.THUMB_QUALITY_NONE
+            return int(self._thumb_quality.get(thumb_key, self.THUMB_QUALITY_HIGH))
+
+    def has_high_quality_thumbnail(
+        self, file_path: str, icon_size: int, dpr: float
+    ) -> bool:
+        """指定路径在当前尺寸/DPR 下是否已有高清内存缩略图。"""
+        return (
+            self.get_thumbnail_quality(file_path, icon_size, dpr)
+            >= self.THUMB_QUALITY_HIGH
+        )
+
+    def store_thumbnail_pixmap(
+        self,
+        file_path: str,
+        pixmap: QPixmap,
+        icon_size: int,
+        dpr: float,
+        quality: int = THUMB_QUALITY_HIGH,
+    ) -> bool:
+        """写入分层缩略图（严格单调升级，禁止低清覆盖高清）。
+
+        Args:
+            file_path: 源文件路径。
+            pixmap: 已在 UI 线程构造的非空 QPixmap。
+            icon_size: 图标逻辑尺寸。
+            dpr: 设备像素比。
+            quality: 质量等级（``THUMB_QUALITY_LOW`` 或 ``THUMB_QUALITY_HIGH``）。
+
+        Returns:
+            bool: 实际写入并通知刷新返回 ``True``；无效或被更高质量拦截返回 ``False``。
+        """
+        if not file_path or pixmap is None or pixmap.isNull():
+            return False
+        norm_path = os.path.normcase(file_path)
+        target_quality = max(self.THUMB_QUALITY_LOW, int(quality))
+        thumb_key = ("thumb", norm_path, icon_size, dpr)
+        thumb_qp_key = f"spk_fim_thumb_{hash(thumb_key)}"
+        with self._cache_lock:
+            existing_quality = (
+                int(self._thumb_quality.get(thumb_key, self.THUMB_QUALITY_NONE))
+                if thumb_key in self._icon_cache
+                else self.THUMB_QUALITY_NONE
+            )
+            if existing_quality >= target_quality and existing_quality != self.THUMB_QUALITY_NONE:
+                self._icon_cache.move_to_end(thumb_key)
+                return False
+            self._icon_cache[thumb_key] = pixmap
+            self._icon_cache.move_to_end(thumb_key)
+            self._thumb_quality[thumb_key] = target_quality
+            # 同步更新其他已有尺寸桶的同路径低清条目？不主动跨档覆盖，避免误缩放。
+            self._trim_cache()
+        QPixmapCache.insert(thumb_qp_key, pixmap)
+        self.thumbnail_loaded.emit(file_path)
+        return True
+
+    def store_thumbnail_pixmap_any_tier(
+        self,
+        file_path: str,
+        pixmap: QPixmap,
+        icon_size: int,
+        dpr: float,
+        quality: int = THUMB_QUALITY_HIGH,
+    ) -> bool:
+        """写入缩略图并同时升级当前路径在任意尺寸档位的较低质量缓存。
+
+        适用于文件选择器切换了缩放档位、或储存池（固定 48px）/ 悬浮池
+        （固定 40px）与选择器（48px/96px）共用同一份系统缩略图的场景。
+        """
+        if not file_path or pixmap is None or pixmap.isNull():
+            return False
+        norm_path = os.path.normcase(file_path)
+        target_quality = max(self.THUMB_QUALITY_LOW, int(quality))
+        updated = False
+        thumb_key = ("thumb", norm_path, icon_size, dpr)
+        thumb_qp_key = f"spk_fim_thumb_{hash(thumb_key)}"
+        with self._cache_lock:
+            existing_q = (
+                int(self._thumb_quality.get(thumb_key, self.THUMB_QUALITY_NONE))
+                if thumb_key in self._icon_cache
+                else self.THUMB_QUALITY_NONE
+            )
+            if existing_q < target_quality:
+                self._icon_cache[thumb_key] = pixmap
+                self._icon_cache.move_to_end(thumb_key)
+                self._thumb_quality[thumb_key] = target_quality
+                QPixmapCache.insert(thumb_qp_key, pixmap)
+                updated = True
+            # 若储存池/悬浮池已缓存同路径但质量更低的条目，一并升级。
+            for key in list(self._icon_cache.keys()):
+                if (
+                    key != thumb_key
+                    and isinstance(key, tuple)
+                    and len(key) == 4
+                    and key[0] == "thumb"
+                    and key[1] == norm_path
+                ):
+                    old_q = int(self._thumb_quality.get(key, self.THUMB_QUALITY_NONE))
+                    if old_q < target_quality:
+                        self._icon_cache[key] = pixmap
+                        self._icon_cache.move_to_end(key)
+                        self._thumb_quality[key] = target_quality
+                        QPixmapCache.insert(f"spk_fim_thumb_{hash(key)}", pixmap)
+                        updated = True
+            self._trim_cache()
+        if updated:
+            self.thumbnail_loaded.emit(file_path)
+        return updated
 
     def preload_icons(self, file_infos: list, icon_size: int, dpr: float) -> None:
         """预加载图标到缓存。
@@ -433,6 +571,7 @@ class FileIconManager(QObject):
                 with self._cache_lock:
                     self._icon_cache[thumb_key] = pixmap
                     self._icon_cache.move_to_end(thumb_key)
+                    self._thumb_quality[thumb_key] = self.THUMB_QUALITY_HIGH
                     self._trim_cache()
                 QPixmapCache.insert(thumb_qp_key, pixmap)
                 return pixmap
@@ -633,7 +772,8 @@ class FileIconManager(QObject):
     def _trim_cache(self) -> None:
         """裁剪 L1 缓存至最大条目数（LRU 淘汰），并收敛家族总预算。"""
         while len(self._icon_cache) > self._ICON_CACHE_MAX_ENTRIES:
-            self._icon_cache.popitem(last=False)
+            evicted_key, _ = self._icon_cache.popitem(last=False)
+            self._thumb_quality.pop(evicted_key, None)
         self._trim_cache_family()
 
     def _trim_cache_family(self) -> None:
@@ -653,7 +793,8 @@ class FileIconManager(QObject):
         if extra <= 0:
             return
         while extra > 0 and self._icon_cache:
-            self._icon_cache.popitem(last=False)
+            evicted_key, _ = self._icon_cache.popitem(last=False)
+            self._thumb_quality.pop(evicted_key, None)
             extra -= 1
         if extra <= 0:
             return

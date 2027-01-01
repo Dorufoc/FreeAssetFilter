@@ -96,12 +96,23 @@ impl FormatId {
 /// 魔数嗅探文件头并返回格式；读取失败/魔数未命中且扩展名兜底也未命中返回 `None`。
 /// 供 `lib.rs::decode_via_t1` 的 T1 分发入口与上层路由使用。
 pub fn sniff_format(path: &str) -> Option<FormatId> {
-    let header = read_header(path)?;
-    // 空文件（0 字节）永不可解码：即使扩展名在注册表内也不视为已支持。
-    if header.is_empty() {
+    sniff_format_and_header(path).map(|(fmt, _, _)| fmt)
+}
+
+/// 单次打开文件同时获取格式、文件长度与头部字节（≤64KB），减少网络盘重复 open/stat。
+pub fn sniff_format_and_header(path: &str) -> Option<(FormatId, u64, Vec<u8>)> {
+    let file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 {
         return None;
     }
-    sniff_bytes(&header).or_else(|| ext_to_format(path))
+    let mut buf = Vec::new();
+    file.take(HEADER_READ_LIMIT).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    let fmt = sniff_bytes(&buf).or_else(|| ext_to_format(path))?;
+    Some((fmt, file_len, buf))
 }
 
 /// 路径是否命中注册表（魔数或扩展名兜底任一命中即 true）。
@@ -123,6 +134,7 @@ pub fn supported_formats_json() -> String {
 }
 
 /// 打开路径并读取文件头（≤64KB）。返回 `None` 表示文件不存在/不可读/读取失败。
+#[allow(dead_code)]
 fn read_header(path: &str) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     File::open(path)
