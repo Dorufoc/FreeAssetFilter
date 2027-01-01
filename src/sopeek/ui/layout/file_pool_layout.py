@@ -40,7 +40,6 @@ from PySide6.QtWidgets import (
     QAbstractButton,
     QScrollArea,
     QFileDialog,
-    QProgressDialog,
     QSpacerItem,
     QLayout,
     QLayoutItem,
@@ -64,6 +63,7 @@ from components.styled_dialog import (
     ask_custom_dialog,
     create_basic_dialog,
     create_input_dialog,
+    create_progress_dialog,
 )
 from sopeek._paths import icons_dir, staging_pool_file
 from sopeek.services.staging_pool_service import StagingPoolService
@@ -3641,11 +3641,17 @@ class FilePoolLayout(QWidget):
             target_dir: 目标目录。
             mode: 0=平铺, 1=分类。
         """
-        # 创建进度对话框
-        progress = QProgressDialog("正在导出文件…", "取消", 0, len(files), self)
-        progress.setWindowTitle("导出进度")
-        progress.setMinimumDuration(0)
-        progress.setValue(0)
+        # 创建统一 Styled 进度弹窗
+        progress = create_progress_dialog(
+            title="导出进度",
+            label="正在导出文件…",
+            cancel_text="取消",
+            minimum=0,
+            maximum=len(files),
+            parent=self,
+            modal=True,
+            show_close=False,
+        )
 
         # 连接进度信号
         self.update_progress.connect(progress.setValue)
@@ -3663,7 +3669,7 @@ class FilePoolLayout(QWidget):
                 self._export_finished.disconnect(_on_finish)
             except (TypeError, RuntimeError):
                 pass
-            progress.close()
+            progress.finish()
 
             if failed == 0:
                 _show_custom_dialog(

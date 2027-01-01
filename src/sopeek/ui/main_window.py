@@ -856,6 +856,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         self._tray_suspended = False
         self._tray_preview_file = None
         self._tray_info_file = None
+        self._tray_playback_state = None
         # 启动加载覆盖层：唯一加载动画，铺满整个客户区并垫在标题栏之下，
         # 三栏就绪后淡出（见 _setup_startup_overlay / _dismiss_startup_overlay）
         self._startup_overlay = None
@@ -946,6 +947,8 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         # Office 文档预览方式（general.office_preview_mode；"pdf" | "native"）：
         # 启动时读取，提交时经 set_office_preview_mode 即时生效。
         self._office_preview_mode: str = self._load_office_preview_mode()
+        # 视频静帧信息栏偏好策略（general.video_frame_pref_mode；"remember" | "reset"）。
+        self._video_frame_pref_mode: str = self._load_video_frame_pref_mode()
         # 系统缩略图缓存与自动分层预热开关（默认开启）
         self._system_thumbnail_cache_enabled: bool = (
             self._load_system_thumbnail_cache_enabled()
@@ -1264,6 +1267,27 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             debug(f"读取 Office 预览方式失败（按默认值处理）：{exc}")
             mode = "native"
         return mode if mode in ("pdf", "native") else "native"
+
+    @staticmethod
+    def _load_video_frame_pref_mode() -> str:
+        """启动时读取视频静帧信息栏偏好策略（``general.video_frame_pref_mode``）。
+
+        Returns:
+            str: ``"remember"``（记住上次选择，默认）或 ``"reset"``（每次重置）。
+        """
+        try:
+            app = QApplication.instance()
+            v2 = getattr(app, "settings_manager", None)
+            if v2 is None:
+                from sopeek.core.managers.settings_manager_v2 import SettingsManagerV2
+
+                v2 = SettingsManagerV2()
+                v2.load()
+            mode = v2.get("general.video_frame_pref_mode", "remember")
+        except Exception as exc:  # noqa: BLE001 - 读取失败按默认值处理
+            debug(f"读取视频静帧偏好策略失败（按默认值处理）：{exc}")
+            mode = "remember"
+        return mode if mode in ("remember", "reset") else "remember"
 
     @staticmethod
     def _load_system_thumbnail_cache_enabled() -> bool:
@@ -2226,6 +2250,13 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                     self._previewer.set_office_preview_mode(self._office_preview_mode)
                 except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻塞构建
                     warning(f"Office 预览方式下发失败: {exc}")
+                # 视频静帧信息栏偏好策略下发（媒体预览器消费；默认记住上次选择）
+                try:
+                    self._previewer.set_video_frame_pref_mode(
+                        self._video_frame_pref_mode
+                    )
+                except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻塞构建
+                    warning(f"视频静帧偏好策略下发失败: {exc}")
                 # 统一操作按钮承载方式：New 布局走预览器顶栏（经典走底部栏）
                 self._previewer.set_actions_mode(self._layout_mode == "workspace")
                 # 经典布局：底部操作栏挂到右列槽位（信息面板下方，整列最底部）
@@ -6595,6 +6626,22 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         except Exception as exc:  # noqa: BLE001 - 下发失败不抛给调用方
             warning(f"Office 预览方式应用失败: {exc}")
 
+    def set_video_frame_pref_mode(self, mode: str) -> None:
+        """运行时更新视频静帧信息栏偏好策略（设置提交路径调用；幂等）。
+
+        Args:
+            mode: ``"remember"``（记住上次选择）或 ``"reset"``（每次重置）。
+        """
+        normalized = mode if mode in ("remember", "reset") else "remember"
+        self._video_frame_pref_mode = normalized
+        previewer = self._previewer
+        if previewer is None:
+            return
+        try:
+            previewer.set_video_frame_pref_mode(self._video_frame_pref_mode)
+        except Exception as exc:  # noqa: BLE001 - 下发失败不抛给调用方
+            warning(f"视频静帧偏好策略应用失败: {exc}")
+
     def set_system_thumbnail_cache_enabled(self, enabled: bool) -> None:
         """运行时更新系统缩略图缓存与自动分层预热开关（设置提交路径调用）。"""
         flag = bool(enabled)
@@ -6833,6 +6880,17 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             self._read_current_file_info(previewer) if previewer is not None else None
         )
         self._tray_preview_file = preview_info
+        playback_state = None
+        if previewer is not None:
+            capture = getattr(previewer, "capture_playback_state", None)
+            if callable(capture):
+                try:
+                    raw_state = capture()
+                    if isinstance(raw_state, dict):
+                        playback_state = dict(raw_state)
+                except (RuntimeError, AttributeError, TypeError):
+                    playback_state = None
+        self._tray_playback_state = playback_state
 
         # 信息面板没有独立的“当前文件”接口，沿用预览文件快照；若未来提供
         # 同形态读取入口则优先使用其自身值。
@@ -6900,8 +6958,16 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             debug(f"从托盘恢复背景渲染失败：{exc}")
 
         preview_info = getattr(self, "_tray_preview_file", None)
+        playback_state = getattr(self, "_tray_playback_state", None)
         previewer = getattr(self, "_previewer", None)
         if preview_info is not None and previewer is not None:
+            if playback_state is not None:
+                preparer = getattr(previewer, "prepare_resume_playback", None)
+                if callable(preparer):
+                    try:
+                        preparer(playback_state)
+                    except (RuntimeError, AttributeError, TypeError):
+                        pass
             try:
                 previewer.set_file(preview_info)
             except (RuntimeError, AttributeError) as exc:
@@ -6916,6 +6982,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
 
         self._tray_preview_file = None
         self._tray_info_file = None
+        self._tray_playback_state = None
         self._tray_suspended = False
 
     def restore_main_window(self) -> None:

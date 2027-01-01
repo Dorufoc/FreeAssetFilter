@@ -87,6 +87,7 @@ class MPVOperationType(Enum):
     GET_AUDIO_STATE = "get_audio_state"
     GET_AUDIO_TRACKS = "get_audio_tracks"
     SET_AUDIO_TRACK = "set_audio_track"
+    TAKE_SCREENSHOT = "take_screenshot"
 
 
 @dataclass
@@ -508,6 +509,8 @@ class MPVManager(QObject):
                 result = self._do_get_audio_tracks()
             elif operation_type == MPVOperationType.SET_AUDIO_TRACK:
                 result = self._do_set_audio_track(*args, **kwargs)
+            elif operation_type == MPVOperationType.TAKE_SCREENSHOT:
+                result = self._do_take_screenshot(*args, **kwargs)
             else:
                 raise ValueError(f"未知操作类型: {operation_type}")
 
@@ -887,6 +890,27 @@ class MPVManager(QObject):
             return (0, 0)
 
         return self._mpv_core.get_video_size()
+
+    def _do_take_screenshot(
+        self,
+        file_path: str,
+        include_subtitles: bool = True,
+    ) -> bool:
+        """执行截取当前视频帧操作。
+
+        Args:
+            file_path: 截图输出文件路径。
+            include_subtitles: 是否包含当前显示的字幕。
+
+        Returns:
+            bool: 截取是否成功。
+        """
+        if self._mpv_core is None:
+            warning("MPV未初始化，无法截取静帧")
+            return False
+        if not file_path:
+            return False
+        return bool(self._mpv_core.take_screenshot(file_path, include_subtitles))
 
     def _do_load_lut(self, lut_file_path: str) -> bool:
         """
@@ -2115,6 +2139,42 @@ class MPVManager(QObject):
         if self._mpv_core is None:
             return (0, 0)
         return self._mpv_core.get_video_size()
+
+    def take_screenshot(
+        self,
+        file_path: str,
+        include_subtitles: bool = True,
+        component_id: str = "unknown",
+        timeout: float = 8.0,
+    ) -> bool:
+        """通过操作队列线程安全地截取当前视频帧。
+
+        Args:
+            file_path: 截图保存路径（扩展名决定编码格式，建议 PNG）。
+            include_subtitles: 是否包含字幕。
+            component_id: 发起请求的组件标识。
+            timeout: 队列等待超时时间（秒）。
+
+        Returns:
+            bool: 截图是否成功。
+        """
+        if not file_path:
+            return False
+        try:
+            future = self._submit_operation(
+                MPVOperationType.TAKE_SCREENSHOT,
+                file_path,
+                include_subtitles,
+                component_id=component_id,
+                priority=2,
+            )
+            return bool(future.result(timeout=timeout))
+        except FutureTimeoutError:
+            error(f"截取静帧超时: {file_path}")
+            return False
+        except RuntimeError as e:
+            error(f"截取静帧失败: {e}")
+            return False
 
     def load_lut(self, lut_file_path: str, component_id: str = "unknown", timeout: float = 5.0) -> bool:
         """

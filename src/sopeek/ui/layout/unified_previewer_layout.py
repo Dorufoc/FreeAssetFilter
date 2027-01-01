@@ -100,6 +100,8 @@ class UnifiedPreviewerLayout(QWidget):
         self._current_preview_widget: Optional[QWidget] = None
         self._current_preview_type: Optional[type] = None
         self._current_file_info: Optional[dict] = None
+        # 托盘挂起恢复时一次性透传给新建预览器的播放状态快照
+        self._pending_playback_state: Optional[dict] = None
         # AI 功能入口开关（由主窗口下发；仅 PDF/文本预览器消费，默认关闭）
         self._ai_entry_enabled: bool = False
         # 显示隐藏/系统文件开关（由主窗口下发；文件夹预览器消费，默认关闭）
@@ -111,6 +113,8 @@ class UnifiedPreviewerLayout(QWidget):
         self._audio_background_fps: str = "auto"
         # Office 预览方式（由主窗口下发；Office 预览器消费，默认 Office 原生）
         self._office_preview_mode: str = "native"
+        # 视频静帧信息栏偏好策略（由主窗口下发；媒体预览器消费，默认记住上次选择）
+        self._video_frame_pref_mode: str = "remember"
         self._placeholder_label: Optional[QLabel] = None
         self._content_layout: Optional[QVBoxLayout] = None
 
@@ -575,10 +579,29 @@ class UnifiedPreviewerLayout(QWidget):
     
     def clear_preview(self) -> None:
         """清空预览区并显示占位符（文件信息面板的清理由持有方负责）。"""
+        self._pending_playback_state = None
         self._cleanup_current_preview()
         self._current_file_info = None
         self._update_bottom_buttons()
         self._show_placeholder()
+
+    def capture_playback_state(self) -> Optional[dict]:
+        """采集当前内层预览器的播放状态快照（不支持则返回 None）。"""
+        widget = self._current_preview_widget
+        if widget is None:
+            return None
+        getter = getattr(widget, "capture_playback_state", None)
+        if not callable(getter):
+            return None
+        try:
+            state = getter()
+        except (RuntimeError, AttributeError, TypeError):
+            return None
+        return dict(state) if isinstance(state, dict) else None
+
+    def prepare_resume_playback(self, state: Optional[dict]) -> None:
+        """登记下一次 ``set_file`` 时一次性透传给内层预览器的播放状态快照。"""
+        self._pending_playback_state = dict(state) if isinstance(state, dict) else None
 
     # ── 焦点 / 全局动作转发 ────────────────────────────────────────────
 
@@ -783,6 +806,19 @@ class UnifiedPreviewerLayout(QWidget):
         if self._current_preview_widget is not None:
             self._apply_office_preview_mode(self._current_preview_widget)
 
+    def set_video_frame_pref_mode(self, mode: str) -> None:
+        """运行时切换视频静帧信息栏偏好策略（幂等；主窗口启动/设置提交路径调用）。
+
+        Args:
+            mode: ``"remember"``（记住上次选择）或 ``"reset"``（每次重置）。
+        """
+        normalized = str(mode or "").strip().lower()
+        if normalized not in ("remember", "reset"):
+            normalized = "remember"
+        self._video_frame_pref_mode = normalized
+        if self._current_preview_widget is not None:
+            self._apply_video_frame_pref_mode(self._current_preview_widget)
+
     def current_file_info(self) -> Optional[dict]:
         """返回当前预览文件信息（无预览时为 None；信息面板联动用）。"""
         return self._current_file_info
@@ -818,6 +854,16 @@ class UnifiedPreviewerLayout(QWidget):
             setter(self._office_preview_mode)
         except Exception as exc:  # noqa: BLE001 - 开关下发失败不影响预览
             warning(f"Office 预览方式下发失败: {exc}")
+
+    def _apply_video_frame_pref_mode(self, widget: QWidget) -> None:
+        """将视频静帧信息栏偏好策略下发给支持的预览器（不支持则静默跳过）。"""
+        setter = getattr(widget, "set_video_frame_pref_mode", None)
+        if not callable(setter):
+            return
+        try:
+            setter(self._video_frame_pref_mode)
+        except Exception as exc:  # noqa: BLE001 - 下发失败不影响预览
+            warning(f"视频静帧偏好策略下发失败: {exc}")
 
     def _apply_ai_entry_flag(self, widget: QWidget) -> None:
         """将 AI 入口开关下发给支持的预览器（不支持则静默跳过）。"""
@@ -994,6 +1040,8 @@ class UnifiedPreviewerLayout(QWidget):
                 self._apply_ai_entry_flag(self._current_preview_widget)
                 # Office 预览方式下发（Office 预览器消费；默认 PDF 转换）
                 self._apply_office_preview_mode(self._current_preview_widget)
+                # 视频静帧偏好策略下发（媒体预览器消费；默认记住上次选择）
+                self._apply_video_frame_pref_mode(self._current_preview_widget)
                 # 音频背景效果与帧率下发（媒体预览器消费；默认流体背景 / 跟随屏幕刷新率）
                 self._apply_audio_background_effect(self._current_preview_widget)
                 self._apply_audio_background_fps(self._current_preview_widget)
@@ -1039,6 +1087,24 @@ class UnifiedPreviewerLayout(QWidget):
             if self._content_layout is not None:
                 self._content_layout.removeWidget(self._placeholder_label)
         
+        # 托盘恢复透传播放状态快照（一次性；仅当路径匹配时生效）
+        pending_playback = self._pending_playback_state
+        self._pending_playback_state = None
+        if pending_playback is not None and self._current_preview_widget is not None:
+            preparer = getattr(
+                self._current_preview_widget, "prepare_resume_playback", None
+            )
+            if callable(preparer):
+                try:
+                    pending_path = pending_playback.get("file") or ""
+                    if pending_path and file_path:
+                        if os.path.normcase(
+                            os.path.abspath(pending_path)
+                        ) == os.path.normcase(os.path.abspath(file_path)):
+                            preparer(pending_playback)
+                except (RuntimeError, AttributeError, TypeError):
+                    pass
+
         # 调用预览器的 set_file 方法
         try:
             # 判断是否为音频文件

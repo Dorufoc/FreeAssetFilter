@@ -34,6 +34,7 @@ from theme import tm
 
 from components.styled_button import StyledButton
 from components.styled_icon_button import StyledIconButton
+from components.styled_progress import StyledProgress
 from components.paint_utils import render_soft_shadow, shadow_padding
 from components.modal_guard import get_modal_guard
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
@@ -925,20 +926,35 @@ class StyledDialog(QWidget):
         """Show the dialog using the shared centered/fixed-size helper."""
         _show_dialog(self)
 
-    def remeasure(self) -> None:
+    def remeasure(self, *, anchor_top: bool = False) -> None:
         """Recompute the window size after the body content changed.
 
         Dialogs are sized once by :func:`_show_dialog` and then kept at a
         fixed size, so a runtime state switch (for example a progress view
         replaced by a details view) must explicitly re-run the measurement.
-        The window center is preserved so the dialog does not jump.
+
+        Args:
+            anchor_top: When True, keep the dialog top-left position fixed
+                (clamped to the current screen's bottom edge) so expanding or
+                collapsing controls never shifts the header/preview vertically.
+                When False (default), preserve the window center.
         """
+        old_pos = self.pos()
         center = self.frameGeometry().center()
         _measure_and_apply(self)
-        self.move(
-            center.x() - self.width() // 2,
-            center.y() - self.height() // 2,
-        )
+        if anchor_top:
+            nx, ny = old_pos.x(), old_pos.y()
+            screen = QApplication.screenAt(center) or QApplication.primaryScreen()
+            if screen is not None:
+                sg = screen.availableGeometry()
+                if ny + self.height() > sg.bottom():
+                    ny = max(sg.top(), sg.bottom() - self.height())
+            self.move(nx, ny)
+        else:
+            self.move(
+                center.x() - self.width() // 2,
+                center.y() - self.height() // 2,
+            )
 
     def _on_finished(self, result: int):
         self.finished.emit(result)
@@ -1298,6 +1314,20 @@ def _make_body_label(text: str) -> QWidget:
     return w
 
 
+def _invalidate_layout_tree(widget: QWidget) -> None:
+    """Recursively invalidate and activate nested layouts bottom-up."""
+    layout = widget.layout()
+    if layout is None:
+        return
+    for i in range(layout.count()):
+        item = layout.itemAt(i)
+        child = item.widget()
+        if child is not None and child.layout() is not None:
+            _invalidate_layout_tree(child)
+    layout.invalidate()
+    layout.activate()
+
+
 def _measure_and_apply(dialog: StyledDialog) -> tuple[int, int]:
     """Measure the dialog content and apply the resulting fixed size.
 
@@ -1312,10 +1342,11 @@ def _measure_and_apply(dialog: StyledDialog) -> tuple[int, int]:
     # Set content widget fixed width so layout can compute height properly
     dialog._content_widget.setFixedWidth(content_width)
 
-    # Force layout calculation before measuring
+    # Force bottom-up layout calculation before measuring (handles deeply
+    # nested panels such as collapsible option grids inside body widgets).
     dialog._content_widget.ensurePolished()
+    _invalidate_layout_tree(dialog._content_widget)
     content_layout = dialog._content_widget.layout()
-    content_layout.activate()
 
     # Calculate content height by summing all layout items
     content_height = 0
@@ -1325,12 +1356,7 @@ def _measure_and_apply(dialog: StyledDialog) -> tuple[int, int]:
     for i in range(content_layout.count()):
         item = content_layout.itemAt(i)
         if item.widget():
-            # Nested containers cache their sizeHint; a runtime body swap
-            # changes the inner layout, so force it to recompute first.
-            child_layout = item.widget().layout()
-            if child_layout is not None:
-                child_layout.invalidate()
-                child_layout.activate()
+            _invalidate_layout_tree(item.widget())
             content_height += item.widget().sizeHint().height()
         elif item.layout():
             content_height += item.layout().totalSizeHint().height()
@@ -1348,6 +1374,13 @@ def _measure_and_apply(dialog: StyledDialog) -> tuple[int, int]:
         # 底部额外预留阴影下沉量，避免 +OFFSET_Y 后的位图被窗口底边裁掉。
         content_height + dialog.SHADOW_MARGIN * 2 + dialog.SHADOW_OFFSET_Y,
     )
+    dialog._content_widget.setGeometry(
+        dialog.SHADOW_MARGIN,
+        dialog.SHADOW_MARGIN,
+        content_width,
+        content_height,
+    )
+    content_layout.activate()
     return content_width, content_height
 
 
@@ -1788,5 +1821,227 @@ def create_input_dialog(
 
 
 # ── Progress dialogs ───────────────────────────────────────────────
+
+
+class StyledProgressDialog(StyledDialog):
+    """基于统一 Styled 组件的无边框进度弹窗（替代原生 ``QProgressDialog``）。
+
+    复用 :class:`StyledDialog`、:class:`StyledProgress` 与
+    :class:`StyledButton`，保持与项目其余弹窗一致的阴影、圆角、主题配色、
+    模态守卫与快捷键行为。
+    """
+
+    canceled = Signal()
+
+    def __init__(
+        self,
+        title: str = "处理进度",
+        label: str = "正在处理…",
+        cancel_text: str = "取消",
+        minimum: int = 0,
+        maximum: int = 100,
+        animate: bool = True,
+        parent: Optional[QWidget] = None,
+        modal: bool = True,
+        show_close: bool = False,
+    ) -> None:
+        self._label_text = str(label)
+        self._minimum = int(minimum)
+        self._maximum = int(maximum)
+        self._value = self._minimum
+        self._canceled = False
+        self._completed = False
+        self._exec_loop: Optional[QEventLoop] = None
+
+        body = QWidget()
+        register_widget_qss(body, "background: transparent;")
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+
+        is_indeterminate = self._maximum <= self._minimum
+        initial_value_label = (
+            "" if is_indeterminate else f"{self._minimum} / {self._maximum}"
+        )
+        self._progress = StyledProgress(
+            value=1.0 if is_indeterminate else 0.0,
+            size="default",
+            striped=is_indeterminate,
+            label_title=self._label_text,
+            label_value=initial_value_label,
+            label_inline=not is_indeterminate,
+        )
+        body_layout.addWidget(self._progress)
+
+        super().__init__(
+            size="default",
+            dialog_type="default",
+            title=title,
+            body_widget=body,
+            footer_type=FOOTER_RIGHT if cancel_text else FOOTER_NONE,
+            show_close=show_close,
+            animate=animate,
+            parent=parent,
+            modal=modal,
+        )
+
+        self._cancel_button: Optional[StyledButton] = None
+        if cancel_text:
+            self._cancel_button = self.add_footer_button(
+                cancel_text, variant="ghost"
+            )
+            self._cancel_button.clicked.connect(lambda: self.close_dialog(0))
+
+    @property
+    def progress_bar(self) -> StyledProgress:
+        """返回内部 ``StyledProgress`` 控件。"""
+        return self._progress
+
+    @property
+    def cancel_button(self) -> Optional[StyledButton]:
+        """返回取消按钮（无取消按钮时为 ``None``）。"""
+        return self._cancel_button
+
+    def was_canceled(self) -> bool:
+        """返回用户是否取消了该进度弹窗。"""
+        return self._canceled
+
+    def minimum(self) -> int:
+        """返回进度最小值。"""
+        return self._minimum
+
+    def maximum(self) -> int:
+        """返回进度最大值。"""
+        return self._maximum
+
+    def value(self) -> int:
+        """返回当前整数进度值。"""
+        return self._value
+
+    def setValue(self, value: int) -> None:  # noqa: N802 - 兼容 Qt 进度弹窗命名
+        """更新当前进度值与显示文案。
+
+        Args:
+            value: 新的整数进度值（会被钳制到 ``[minimum, maximum]``）。
+        """
+        if self._maximum <= self._minimum:
+            return
+        clamped = max(self._minimum, min(self._maximum, int(value)))
+        self._value = clamped
+        ratio = (clamped - self._minimum) / (self._maximum - self._minimum)
+        self._progress.value = ratio
+        self._progress.set_label(
+            self._label_text, f"{clamped} / {self._maximum}"
+        )
+
+    def set_label_text(self, text: str) -> None:
+        """更新进度条上方左侧提示文案。
+
+        Args:
+            text: 新的提示文案。
+        """
+        self._label_text = str(text)
+        value_text = (
+            ""
+            if self._maximum <= self._minimum
+            else f"{self._value} / {self._maximum}"
+        )
+        self._progress.set_label(self._label_text, value_text)
+
+    def close_dialog(self, result: int = 0) -> None:
+        """关闭弹窗；若尚未完成且 ``result == 0``，触发一次 ``canceled``。
+
+        Args:
+            result: 结束码（``0`` 表示取消/关闭，非 ``0`` 表示完成）。
+        """
+        if result == 0 and not self._completed and not self._canceled:
+            self._canceled = True
+            self.canceled.emit()
+        super().close_dialog(result)
+
+    def finish(self) -> None:
+        """任务结束时立即关闭进度弹窗（不触发 ``canceled``、不播放退场动画）。"""
+        if self._completed:
+            return
+        self._completed = True
+        try:
+            self._animate = False
+            if self._is_closing or self.isVisible():
+                super().close_dialog(1)
+        except RuntimeError:
+            pass
+        self._quit_exec_loop()
+
+    def _quit_exec_loop(self) -> None:
+        """退出 ``exec()`` 创建的局部事件循环（幂等）。"""
+        loop = self._exec_loop
+        if loop is not None and loop.isRunning():
+            loop.quit()
+
+    def exec(self) -> int:
+        """以局部事件循环阻塞至用户取消或任务调用 :meth:`finish`。
+
+        Returns:
+            int: ``0`` 表示取消，``1`` 表示完成。
+        """
+        if self._completed:
+            return 1
+        if self._canceled:
+            return 0
+        if not self.isVisible() and not self._is_closing:
+            self.show_dialog()
+        loop = QEventLoop(self)
+        self._exec_loop = loop
+        self.closing.connect(self._quit_exec_loop)
+        self.finished.connect(self._quit_exec_loop)
+        self.destroyed.connect(self._quit_exec_loop)
+        try:
+            loop.exec()
+        finally:
+            self._exec_loop = None
+        return 1 if self._completed else 0
+
+
+def create_progress_dialog(
+    title: str = "处理进度",
+    label: str = "正在处理…",
+    cancel_text: str = "取消",
+    minimum: int = 0,
+    maximum: int = 100,
+    animate: bool = True,
+    parent: Optional[QWidget] = None,
+    modal: bool = True,
+    show_close: bool = False,
+) -> StyledProgressDialog:
+    """创建并显示统一的 Styled 进度弹窗。
+
+    Args:
+        title: 弹窗标题。
+        label: 进度条上方提示文案。
+        cancel_text: 取消按钮文案（空串表示不显示取消按钮）。
+        minimum: 进度最小值。
+        maximum: 进度最大值（``<= minimum`` 时显示不确定态条纹）。
+        animate: 是否启用入场/退场动画。
+        parent: 宿主控件（owned 顶层窗口，随宿主销毁）。
+        modal: True 时以自定义模态遮挡宿主窗口（标题栏 ✕ 仍可关闭宿主）。
+        show_close: 是否显示标题栏右上角关闭按钮。
+
+    Returns:
+        StyledProgressDialog: 已居中显示的进度弹窗实例。
+    """
+    dialog = StyledProgressDialog(
+        title=title,
+        label=label,
+        cancel_text=cancel_text,
+        minimum=minimum,
+        maximum=maximum,
+        animate=animate,
+        parent=parent,
+        modal=modal,
+        show_close=show_close,
+    )
+    _show_dialog(dialog)
+    return dialog
+
 
 # ── Button-layout variants ─────────────────────────────────────────

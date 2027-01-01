@@ -2158,6 +2158,11 @@ class GeneralSettingsPage(QWidget):
     OFFICE_PREVIEW_MODES: tuple[str, ...] = ("native", "pdf")
     OFFICE_PREVIEW_LABELS: tuple[str, ...] = ("Office 原生", "转换为 PDF")
 
+    #: 视频静帧信息栏偏好策略（general.video_frame_pref_mode）：
+    #: "remember" 记住上次开关与勾选项选择（默认）；"reset" 每次截取重置为默认开启并全选。
+    VIDEO_FRAME_PREF_MODES: tuple[str, ...] = ("remember", "reset")
+    VIDEO_FRAME_PREF_LABELS: tuple[str, ...] = ("记住上次选择", "每次重置")
+
     #: 通用页任一设置项发生用户改动时发出，宿主据此刷新「有更改未保存」提示。
     #: 通用页设置属「非外观项」，不实时生效、只能经「保存」按钮提交。
     staged_changed = Signal()
@@ -2207,6 +2212,11 @@ class GeneralSettingsPage(QWidget):
         self._office_preview_updating: bool = False  # 编程式切换的守卫标志
         self._office_preview_row: SettingsRow | None = None
         self._office_preview_segmented: StyledSegmented | None = None
+        # 视频静帧信息栏偏好策略（默认 "remember"；初值由 refresh_from_staging 读取）
+        self._video_frame_pref_mode: str = "remember"
+        self._video_frame_pref_updating: bool = False
+        self._video_frame_pref_row: SettingsRow | None = None
+        self._video_frame_pref_segmented: StyledSegmented | None = None
         # 优先使用系统缩略图缓存与自动预热（默认开启）
         self._system_thumb_cache: bool = True
         self._system_thumb_row: SettingsRow | None = None
@@ -2284,6 +2294,22 @@ class GeneralSettingsPage(QWidget):
         )
         self._office_preview_row.set_control(self._office_preview_segmented)
         layout.addWidget(self._office_preview_row)
+
+        # ── 视频静帧信息栏偏好（默认「记住上次选择」）──
+        # 暂存隔离铁律：分段控件只写入 SettingsStagingCache
+        # （general.video_frame_pref_mode），点击「确定」才下发并落盘。
+        self._video_frame_pref_row = SettingsRow(
+            title="视频静帧信息栏偏好",
+            description="控制视频静帧提取弹窗的开关与元信息勾选项是记住上次选择还是每次重置为默认开启并全选",
+        )
+        self._video_frame_pref_segmented = StyledSegmented(variant="pill", size="sm")
+        for label in self.VIDEO_FRAME_PREF_LABELS:
+            self._video_frame_pref_segmented.add_segment(label)
+        self._video_frame_pref_segmented.current_changed.connect(
+            self._on_video_frame_pref_changed
+        )
+        self._video_frame_pref_row.set_control(self._video_frame_pref_segmented)
+        layout.addWidget(self._video_frame_pref_row)
 
         # ── 优先使用系统缩略图缓存（默认开启）──
         # 暂存隔离铁律：开关只写入 SettingsStagingCache
@@ -2468,6 +2494,36 @@ class GeneralSettingsPage(QWidget):
             debug(f"同步 Office 预览方式分段控件失败: {exc}")
         finally:
             self._office_preview_updating = False
+
+    def _on_video_frame_pref_changed(self, index: int) -> None:
+        """视频静帧偏好策略切换：只写入暂存缓存，点击「确定」才生效。"""
+        if self._video_frame_pref_updating:
+            return
+        if not 0 <= index < len(self.VIDEO_FRAME_PREF_MODES):
+            return
+        mode = self.VIDEO_FRAME_PREF_MODES[index]
+        if mode == self._video_frame_pref_mode:
+            return
+        self._video_frame_pref_mode = mode
+        self._staging_cache.set("general.video_frame_pref_mode", mode)
+        self.staged_changed.emit()
+
+    def _sync_video_frame_pref_segment(self, animated: bool = False) -> None:
+        """把 ``_video_frame_pref_mode`` 回填到分段控件（守卫防止信号回环）。"""
+        segmented = self._video_frame_pref_segmented
+        if segmented is None:
+            return
+        try:
+            target = self.VIDEO_FRAME_PREF_MODES.index(self._video_frame_pref_mode)
+        except ValueError:
+            target = 0
+        self._video_frame_pref_updating = True
+        try:
+            segmented.set_current_index(target, animate=animated)
+        except Exception as exc:  # noqa: BLE001
+            debug(f"同步视频静帧偏好策略分段控件失败: {exc}")
+        finally:
+            self._video_frame_pref_updating = False
 
     def _on_system_thumb_cache_toggled(self, checked: bool) -> None:
         """系统缩略图缓存开关：只写入暂存缓存，点击「确定」才生效。"""
@@ -2795,6 +2851,16 @@ class GeneralSettingsPage(QWidget):
             else "native"
         )
         self._sync_office_preview_segment()
+        # 视频静帧偏好策略默认 "remember"：缺键/非法值回退 "remember"。
+        saved_vf_mode = self._staging_cache.get(
+            "general.video_frame_pref_mode", "remember"
+        )
+        self._video_frame_pref_mode = (
+            saved_vf_mode
+            if saved_vf_mode in self.VIDEO_FRAME_PREF_MODES
+            else "remember"
+        )
+        self._sync_video_frame_pref_segment()
         # 系统缩略图缓存默认开启：缺键/非法值一律回退 True（与 V2 默认树一致）。
         saved_sys_thumb = self._staging_cache.get(
             "general.system_thumbnail_cache", True
@@ -2810,6 +2876,7 @@ class GeneralSettingsPage(QWidget):
             self._layout_row,
             self._ai_row,
             self._office_preview_row,
+            self._video_frame_pref_row,
             self._system_thumb_row,
             self._drives_row,
             self._hidden_row,
@@ -5757,6 +5824,15 @@ class SettingsLayout(QWidget):
             office_preview_mode = "native"
         if office_preview_mode not in ("pdf", "native"):
             office_preview_mode = "native"
+        # 视频静帧信息栏偏好策略：白名单 ("remember", "reset")，缺失/非法回退 "remember"。
+        if isinstance(staged_general, dict):
+            video_frame_pref_mode = staged_general.get(
+                "video_frame_pref_mode", "remember"
+            )
+        else:
+            video_frame_pref_mode = "remember"
+        if video_frame_pref_mode not in ("remember", "reset"):
+            video_frame_pref_mode = "remember"
         # 系统缩略图缓存与自动分层预热：布尔白名单键，缺失/非法回退 True。
         if isinstance(staged_general, dict):
             system_thumb_cache = staged_general.get(
@@ -5815,6 +5891,7 @@ class SettingsLayout(QWidget):
         prev_check_updates_on_startup: object = _unset_value
         prev_update_source: object = _unset_value
         prev_office_preview_mode: object = _unset_value
+        prev_video_frame_pref_mode: object = _unset_value
         prev_system_thumb_cache: object = _unset_value
 
         # 设置窗口过渡：与实时预览同款整窗交叉淡入淡出（单实例去重）；
@@ -5873,6 +5950,7 @@ class SettingsLayout(QWidget):
                 close_action,
                 office_preview_mode,
                 system_thumb_cache,
+                video_frame_pref_mode,
             )
 
             # 性能档位应用（仅提交路径调用；顺序：定时器档位 → 进程电源策略
@@ -5901,6 +5979,11 @@ class SettingsLayout(QWidget):
             )
             if prev_office_preview_mode not in ("pdf", "native"):
                 prev_office_preview_mode = "native"
+            prev_video_frame_pref_mode = v2.get(
+                "general.video_frame_pref_mode", "remember"
+            )
+            if prev_video_frame_pref_mode not in ("remember", "reset"):
+                prev_video_frame_pref_mode = "remember"
             prev_system_thumb_cache = v2.get(
                 "general.system_thumbnail_cache", True
             )
@@ -5929,6 +6012,7 @@ class SettingsLayout(QWidget):
             v2.set("general.floating_pool_snap_enabled", floating_pool_snap)
             v2.set("general.close_action", close_action)
             v2.set("general.office_preview_mode", office_preview_mode)
+            v2.set("general.video_frame_pref_mode", video_frame_pref_mode)
             v2.set("general.system_thumbnail_cache", system_thumb_cache)
             v2.set(
                 "general.check_updates_on_startup", check_updates_on_startup
@@ -5989,6 +6073,29 @@ class SettingsLayout(QWidget):
                         office_mode_setter(prev_office_preview_mode)
                 except Exception as rollback_exc:
                     debug(f"回滚 Office 预览方式失败：{rollback_exc}")
+            if (
+                v2 is not None
+                and prev_video_frame_pref_mode is not _unset_value
+            ):
+                try:
+                    v2.set(
+                        "general.video_frame_pref_mode",
+                        prev_video_frame_pref_mode,
+                    )
+                    rollback_mw = self._appearance_page.find_main_window()
+                    vf_mode_setter = (
+                        getattr(
+                            rollback_mw,
+                            "set_video_frame_pref_mode",
+                            None,
+                        )
+                        if rollback_mw is not None
+                        else None
+                    )
+                    if callable(vf_mode_setter):
+                        vf_mode_setter(prev_video_frame_pref_mode)
+                except Exception as rollback_exc:
+                    debug(f"回滚视频静帧偏好策略失败：{rollback_exc}")
             if (
                 v2 is not None
                 and prev_system_thumb_cache is not _unset_value
@@ -6215,6 +6322,7 @@ class SettingsLayout(QWidget):
         close_action: str,
         office_preview_mode: str,
         system_thumbnail_cache: bool = True,
+        video_frame_pref_mode: str = "remember",
     ) -> None:
         """将暂存的通用页开关应用到主窗口（仅提交路径调用）。
 
@@ -6277,6 +6385,9 @@ class SettingsLayout(QWidget):
             )
             if sys_thumb_setter is not None:
                 sys_thumb_setter(system_thumbnail_cache)
+            vf_pref_setter = getattr(mw, "set_video_frame_pref_mode", None)
+            if vf_pref_setter is not None:
+                vf_pref_setter(video_frame_pref_mode)
         except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻断提交
             from sopeek.utils.app_logger import warning
 

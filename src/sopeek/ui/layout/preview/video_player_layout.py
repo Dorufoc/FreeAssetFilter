@@ -38,6 +38,7 @@ from sopeek.core import pools as thread_pools
 from PySide6.QtGui import QFont, QImage, QPixmap, QColor
 
 from theme import tm
+from components.styled_button import StyledButton
 from components.styled_player_bar import StyledPlayerBar
 from components.styled_fluid_background import (
     StyledFluidBackground,
@@ -48,6 +49,8 @@ from components.styled_cover_background import StyledCoverBackground
 from components.styled_loading import StyledLoading
 from components.styled_music_info_panel import StyledMusicInfoPanel
 from layout.preview.fullscreen_host import PreviewFullscreenHost
+from layout.preview.preview_toolbar import PreviewToolbarFrame
+from sopeek._paths import icons_dir
 from sopeek.core.managers.mpv_manager import MPVManager, MPVState
 
 #: 保存真实 MPVManager 类引用，避免单测 monkeypatch ``vpl.MPVManager`` 为工厂函数后 ``isinstance`` 失效。
@@ -217,6 +220,9 @@ class _MediaLoadTask(QRunnable):
         is_audio: bool,
         component_id: str,
         token: int,
+        *,
+        auto_play: bool = True,
+        wait_for_stop: Optional["_ManagerStopTask"] = None,
     ) -> None:
         super().__init__()
         self.setAutoDelete(True)
@@ -225,6 +231,8 @@ class _MediaLoadTask(QRunnable):
         self._is_audio = is_audio
         self._component_id = component_id
         self._token = token
+        self._auto_play = bool(auto_play)
+        self._wait_for_stop = wait_for_stop
         self._cancel_event = threading.Event()
         self._signals = _MediaLoadSignals()
 
@@ -242,7 +250,11 @@ class _MediaLoadTask(QRunnable):
         thread_pools.pool("interactive").start(self)
 
     def run(self) -> None:
-        """加载并起播；异常统一转成 ``done(False, error)``。"""
+        """加载并按需起播；异常统一转成 ``done(False, error)``。"""
+        if self._cancel_event.is_set():
+            return
+        if self._wait_for_stop is not None:
+            self._wait_for_stop.wait_if_started(timeout=1.0)
         if self._cancel_event.is_set():
             return
         ok = False
@@ -256,7 +268,10 @@ class _MediaLoadTask(QRunnable):
                 )
             )
             if ok and not self._cancel_event.is_set():
-                self._mpv_manager.play(component_id=self._component_id)
+                if self._auto_play:
+                    self._mpv_manager.play(component_id=self._component_id)
+                else:
+                    self._mpv_manager.pause(component_id=self._component_id)
         except Exception as exc:  # noqa: BLE001 — mpv/驱动任意异常不崩溃
             ok = False
             message = str(exc)
@@ -336,18 +351,42 @@ class _ManagerStopTask(QRunnable):
         self._mpv_manager = mpv_manager
         self._component_id = component_id
         self._unregister = unregister
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._started = False
+        self._done_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        """在 stop 尚未进入执行前取消任务，避免陈旧 stop 覆盖后续 load_file。"""
+        with self._lock:
+            self._cancelled = True
+
+    def wait_if_started(self, timeout: float = 1.0) -> None:
+        """若 stop 已进入执行则等待其完成；未开始执行则立即返回（防线程池死锁）。"""
+        with self._lock:
+            started = self._started
+        if started:
+            self._done_event.wait(timeout=timeout)
 
     def run(self) -> None:
         """停止播放；``unregister`` 为真时随后注销组件。"""
+        with self._lock:
+            if self._cancelled:
+                self._done_event.set()
+                return
+            self._started = True
         try:
-            self._mpv_manager.stop(component_id=self._component_id)
-        except Exception:  # noqa: BLE001 — 关闭路径尽力而为
-            pass
-        if self._unregister:
             try:
-                self._mpv_manager.unregister_component(self._component_id)
-            except Exception:  # noqa: BLE001
+                self._mpv_manager.stop(component_id=self._component_id)
+            except Exception:  # noqa: BLE001 — 关闭路径尽力而为
                 pass
+            if self._unregister:
+                try:
+                    self._mpv_manager.unregister_component(self._component_id)
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            self._done_event.set()
 
 
 class _MediaTracksSignals(QObject):
@@ -462,6 +501,71 @@ class _TempSpeed:
         self._active = False
 
 
+class _FrameCaptureSignals(QObject):
+    """视频静帧截取完成信号中转（task 持有，跨线程队列投递到 UI 线程）。"""
+
+    done = Signal(int, object, object, str)  # (token, image, metadata, error_msg)
+
+
+class _FrameCaptureTask(QRunnable):
+    """后台异步截取当前视频静帧并解析视频元信息。"""
+
+    def __init__(
+        self,
+        mpv_manager: Any,
+        file_path: str,
+        position_seconds: float,
+        duration_seconds: float,
+        component_id: str,
+        token: int,
+    ) -> None:
+        super().__init__()
+        self.setAutoDelete(True)
+        self._mpv_manager = mpv_manager
+        self._file_path = file_path
+        self._position_seconds = float(position_seconds or 0.0)
+        self._duration_seconds = float(duration_seconds or 0.0)
+        self._component_id = component_id
+        self._token = token
+        self._signals = _FrameCaptureSignals()
+
+    @property
+    def done(self):
+        """截取完成信号 ``(token, image, metadata, error_msg)``。"""
+        return self._signals.done
+
+    def start(self) -> None:
+        """投递到交互线程池执行。"""
+        thread_pools.pool("interactive").start(self)
+
+    def run(self) -> None:
+        from sopeek.services.video_frame_service import (
+            capture_video_frame_to_image,
+            extract_video_frame_metadata,
+        )
+
+        try:
+            image = capture_video_frame_to_image(
+                self._mpv_manager,
+                self._file_path,
+                self._position_seconds,
+                component_id=self._component_id,
+                include_subtitles=True,
+            )
+            if image is None or image.isNull():
+                self._signals.done.emit(self._token, None, None, "未能提取到当前视频画面")
+                return
+            meta = extract_video_frame_metadata(
+                self._file_path,
+                self._position_seconds,
+                self._duration_seconds,
+                frame_size=(image.width(), image.height()),
+            )
+            self._signals.done.emit(self._token, image, meta, "")
+        except Exception as exc:  # noqa: BLE001 — 任意异常不得拖垮主线程
+            self._signals.done.emit(self._token, None, None, f"截取静帧失败: {exc}")
+
+
 class VideoPlayerLayout(QWidget):
     """
     视频播放器布局
@@ -474,6 +578,8 @@ class VideoPlayerLayout(QWidget):
     """
 
     close_requested = Signal()
+    #: 统一操作按钮宿主变化信号（实现 unified_action_host 协议）
+    unified_action_host_changed = Signal()
 
     #: 音频起播后错峰拉起 GPU 动态背景的延迟（毫秒），确保音频先流畅出声、封面与文字先就位
     _AUDIO_BG_DEFER_MS: int = 400
@@ -591,12 +697,22 @@ class VideoPlayerLayout(QWidget):
         )
 
         # 切换文件：令牌递增使在途轨道/加载结果失效
+        # 新加载覆盖任何尚未消费的隐藏挂起快照（若来自恢复流程，调用方已先弹出）
+        self._hide_suspend_state = None
         self._tracks_token += 1
         self._media_load_token += 1
         token = self._media_load_token
         if self._media_load_task is not None:
             self._media_load_task.request_cancel()
             self._media_load_task = None
+        # 取消尚未开始执行的陈旧 stop，避免快速最小化→恢复或切文件时晚到的 stop 误杀新加载
+        pending_stop = self._pending_stop_task
+        self._pending_stop_task = None
+        if pending_stop is not None:
+            pending_stop.request_cancel()
+        auto_play = self._resolve_auto_play_for_file(file_path)
+        self._pending_load_auto_play = auto_play
+        self._pending_load_wait_stop = pending_stop
         self._media_ready = False
         self._is_buffering = False
         self._audio_hot_switching = is_audio_hot_switch
@@ -618,9 +734,14 @@ class VideoPlayerLayout(QWidget):
 
         # 切换文件时使仍在途的音频元数据任务失效，并取消延迟背景/频谱调度
         self._audio_meta_token += 1
+        self._capture_token += 1
+        self._capturing_frame = False
+        self._resume_after_capture = False
+        self._capture_file_snapshot = ""
         self._pending_init_load = None
         self._cancel_deferred_audio_background()
         self._cancel_and_release_spectrum()
+        self._sync_capture_button_state()
 
         if self._mpv_manager is None:
             self._audio_hot_switching = False
@@ -717,16 +838,36 @@ class VideoPlayerLayout(QWidget):
             self._show_loading("正在加载视频…")
         self._launch_media_load_task(file_path, is_audio, token)
 
+    def _resolve_auto_play_for_file(self, file_path: str) -> bool:
+        """根据待消费的恢复快照决定本次加载是否自动起播（不匹配则作废快照）。"""
+        pending = self._layout_switch_resume_pending
+        if not pending:
+            return True
+        try:
+            loaded = os.path.normcase(os.path.abspath(file_path or ""))
+        except Exception:  # noqa: BLE001
+            loaded = ""
+        if loaded != pending.get("file"):
+            self._layout_switch_resume_pending = None
+            return True
+        return bool(pending.get("was_playing"))
+
     def _launch_media_load_task(
         self, file_path: str, is_audio: bool, token: int
     ) -> None:
         """投递后台媒体加载与起播任务。"""
+        auto_play = self._pending_load_auto_play
+        wait_for_stop = self._pending_load_wait_stop
+        self._pending_load_auto_play = True
+        self._pending_load_wait_stop = None
         task = _MediaLoadTask(
             self._mpv_manager,
             file_path,
             bool(is_audio),
             self._component_id,
             token,
+            auto_play=auto_play,
+            wait_for_stop=wait_for_stop,
         )
         task.done.connect(self._on_media_load_done)
         self._media_load_task = task
@@ -752,6 +893,242 @@ class VideoPlayerLayout(QWidget):
     def is_audio_mode(self) -> bool:
         """当前是否处于音频预览模式"""
         return self._stack.currentIndex() == self._audio_surface_index
+
+    def unified_action_host(self) -> Optional[QWidget]:
+        """统一操作按钮宿主（``unified_action_host`` 协议，New 布局注入顶栏用）。"""
+        return self._top_bar
+
+    def set_video_frame_pref_mode(self, mode: str) -> None:
+        """设置视频静帧信息栏偏好策略（主窗口/统一预览器下发）。
+
+        Args:
+            mode: ``"remember"``（记住上次选择）或 ``"reset"``（每次重置）。
+        """
+        normalized = str(mode or "").strip().lower()
+        self._video_frame_pref_mode = (
+            normalized if normalized in ("remember", "reset") else "remember"
+        )
+
+    def _sync_capture_button_state(self) -> None:
+        """根据当前媒体类型、就绪状态与全屏态同步顶栏及静帧按钮状态。"""
+        btn = getattr(self, "_capture_frame_btn", None)
+        bar = getattr(self, "_top_bar", None)
+        if btn is None or bar is None:
+            return
+        is_video = not self._current_media_is_audio
+        btn.setVisible(is_video)
+        btn.setEnabled(is_video and self._media_ready and not self._capturing_frame)
+        if self._fullscreen:
+            bar.setVisible(False)
+            return
+        # 经典/独立模式下无外部注入按钮时，音频模式隐藏整条顶栏避免沉浸背景留白
+        has_injected = bool(bar._left_widgets or bar._right_widgets or bar._trail_widgets)
+        bar.setVisible(is_video or has_injected)
+        bar.request_reflow()
+
+    def _load_video_frame_dialog_prefs(self) -> tuple[str, Dict[str, Any]]:
+        """读取静帧导出弹窗使用的偏好策略与上次勾选项状态。"""
+        pref_mode = self._video_frame_pref_mode
+        last_prefs: Dict[str, Any] = {"show_info_bar": True, "unchecked_keys": []}
+        try:
+            app = QApplication.instance()
+            v2 = getattr(app, "settings_manager", None)
+            if v2 is None:
+                from sopeek.core.managers.settings_manager_v2 import SettingsManagerV2
+
+                v2 = SettingsManagerV2()
+                v2.load()
+            stored_mode = v2.get("general.video_frame_pref_mode", pref_mode)
+            if stored_mode in ("remember", "reset"):
+                pref_mode = stored_mode
+            stored_prefs = v2.get("general.video_frame_last_prefs", None)
+            if isinstance(stored_prefs, dict):
+                raw_show = stored_prefs.get("show_info_bar", True)
+                raw_unchecked = stored_prefs.get("unchecked_keys", [])
+                last_prefs = {
+                    "show_info_bar": raw_show if isinstance(raw_show, bool) else True,
+                    "unchecked_keys": (
+                        [str(k) for k in raw_unchecked if isinstance(k, str)]
+                        if isinstance(raw_unchecked, list)
+                        else []
+                    ),
+                }
+        except Exception as exc:  # noqa: BLE001
+            debug(f"读取静帧导出偏好失败（按默认值处理）: {exc}")
+        return pref_mode, last_prefs
+
+    def _save_video_frame_prefs(self, prefs: Dict[str, Any]) -> None:
+        """持久化静帧导出弹窗的开关与未勾选项偏好（仅 remember 模式调用）。"""
+        if not isinstance(prefs, dict):
+            return
+        clean = {
+            "show_info_bar": bool(prefs.get("show_info_bar", True)),
+            "unchecked_keys": [
+                str(k) for k in prefs.get("unchecked_keys", []) if isinstance(k, str)
+            ],
+        }
+        try:
+            app = QApplication.instance()
+            v2 = getattr(app, "settings_manager", None)
+            if v2 is None:
+                from sopeek.core.managers.settings_manager_v2 import SettingsManagerV2
+
+                v2 = SettingsManagerV2()
+                v2.load()
+            v2.set("general.video_frame_last_prefs", clean)
+            v2.save()
+        except Exception as exc:  # noqa: BLE001
+            warning(f"持久化静帧导出偏好失败: {exc}")
+
+    def capture_current_frame(self) -> bool:
+        """异步截取当前视频静帧并在完成后弹出导出对话框。
+
+        Returns:
+            bool: 已成功受理截取请求返回 True；不可用/正在截取返回 False。
+        """
+        if (
+            self._current_media_is_audio
+            or not self._media_ready
+            or not self._current_file
+            or self._capturing_frame
+        ):
+            return False
+
+        # 截取前若正在播放，先暂停等待，让用户确认实际截取的画面帧
+        was_playing = False
+        if self._mpv_manager is not None:
+            try:
+                was_playing = bool(self._mpv_manager.is_playing()) and not bool(
+                    self._mpv_manager.is_paused()
+                )
+            except Exception:  # noqa: BLE001
+                was_playing = False
+        if was_playing and self._mpv_manager is not None:
+            try:
+                self._mpv_manager.pause(component_id=self._component_id)
+                self._player_bar.set_playing(False)
+                self._player_bar.set_clock_paused(True)
+            except Exception:  # noqa: BLE001
+                was_playing = False
+
+        # 主线程快照当前定位点与总时长（暂停后位置更准确）
+        pos = float(self._current_position or 0.0)
+        dur = float(self._duration or 0.0)
+        if self._mpv_manager is not None:
+            try:
+                cached_pos = self._mpv_manager.get_position()
+                if cached_pos is not None and cached_pos >= 0.0:
+                    pos = float(cached_pos)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                cached_dur = self._mpv_manager.get_duration()
+                if cached_dur is not None and cached_dur > 0.0:
+                    dur = float(cached_dur)
+            except Exception:  # noqa: BLE001
+                pass
+
+        self._capture_token += 1
+        token = self._capture_token
+        self._capturing_frame = True
+        self._resume_after_capture = was_playing
+        self._capture_file_snapshot = self._current_file
+        self._sync_capture_button_state()
+        self._player_bar.show_osd("已暂停，正在截取静帧…" if was_playing else "正在截取静帧…")
+
+        task = _FrameCaptureTask(
+            self._mpv_manager,
+            self._current_file,
+            pos,
+            dur,
+            self._component_id,
+            token,
+        )
+        task.done.connect(self._on_frame_capture_done)
+        task.done.connect(lambda *_, tk=task: self._untrack_capture_task(tk))
+        self._capture_tasks.append(task)
+        task.start()
+        return True
+
+    def _untrack_capture_task(self, task: _FrameCaptureTask) -> None:
+        try:
+            if task in self._capture_tasks:
+                self._capture_tasks.remove(task)
+        except RuntimeError:
+            pass
+
+    def _on_frame_capture_done(
+        self,
+        token: int,
+        image: Any,
+        metadata: Any,
+        error_msg: str,
+    ) -> None:
+        """后台静帧截取完成回调（主线程，令牌守卫）。"""
+        from shiboken6 import isValid as _isValid
+
+        if not _isValid(self):
+            return
+        if token != self._capture_token:
+            return
+        self._capturing_frame = False
+        self._sync_capture_button_state()
+        # 立即收起「正在截取静帧…」OSD，避免叠压在即将弹出的导出弹窗之上
+        self._player_bar.hide_osd()
+
+        if error_msg or image is None or not isinstance(image, QImage) or image.isNull():
+            warning(f"截取静帧失败: {error_msg or '空图像'}")
+            self._player_bar.show_osd(error_msg or "截取静帧失败")
+            self._maybe_resume_after_capture()
+            return
+
+        from layout.preview.video_frame_dialog import VideoFrameExportDialog
+
+        pref_mode, last_prefs = self._load_video_frame_dialog_prefs()
+        dialog = VideoFrameExportDialog(
+            image,
+            metadata,
+            pref_mode=pref_mode,
+            initial_prefs=last_prefs,
+            on_prefs_changed=self._save_video_frame_prefs,
+            parent=self.window() if self.window() is not None else self,
+        )
+        dialog.copied_to_clipboard.connect(
+            lambda: self._player_bar.show_osd("静帧已复制到剪切板")
+        )
+        dialog.saved_to_file.connect(
+            lambda p: self._player_bar.show_osd(f"已保存：{Path(p).name}")
+        )
+        dialog.closing.connect(self._on_frame_dialog_closed)
+        dialog.finished.connect(dialog.deleteLater)
+        self._active_frame_dialog = dialog
+        dialog.show_dialog()
+
+    def _on_frame_dialog_closed(self, _result: int) -> None:
+        """静帧弹窗关闭后清除活动引用，并在截取前处于播放态时恢复播放。"""
+        self._active_frame_dialog = None
+        self._maybe_resume_after_capture()
+
+    def _maybe_resume_after_capture(self) -> None:
+        """若截取前视频在播放且仍停留在同一文件上，恢复播放。"""
+        should_resume = self._resume_after_capture
+        target_file = self._capture_file_snapshot
+        self._resume_after_capture = False
+        self._capture_file_snapshot = ""
+        if (
+            not should_resume
+            or not self._media_ready
+            or self._current_media_is_audio
+            or self._current_file != target_file
+            or self._mpv_manager is None
+        ):
+            return
+        try:
+            if self._mpv_manager.play(component_id=self._component_id):
+                self._player_bar.set_playing(True)
+                self._player_bar.set_clock_paused(False)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ── 音乐频谱数据接口（供音画同步等业务模块调用）───────────────────
 
@@ -1246,9 +1623,18 @@ class VideoPlayerLayout(QWidget):
         self._release_frame_caches(keep_path="")
         # 令牌 +1 使仍在途的音频元数据/媒体加载任务全部失效
         self._audio_meta_token += 1
+        self._capture_token += 1
+        self._capturing_frame = False
+        self._resume_after_capture = False
+        self._capture_file_snapshot = ""
         self._tracks_token += 1
         self._media_load_token += 1
         self._pending_init_load = None
+        self._pending_load_wait_stop = None
+        self._hide_suspend_state = None
+        self._layout_switch_suspend_state = None
+        self._layout_switch_resume_pending = None
+        self._pending_stop_task = None
         self._cancel_deferred_audio_background()
         # 频谱任务失效并释放结果（含 mmap 句柄）
         self._cancel_and_release_spectrum()
@@ -1348,25 +1734,54 @@ class VideoPlayerLayout(QWidget):
         debug("VideoPlayerLayout cleanup 完成")
 
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt 接口
-        """预览不可见时停止播放（P7.4）：释放 MPV 硬解表面与音频设备。
+        """预览不可见时挂起播放（P7.4）：快照后停止 MPV 释放硬解表面与音频设备。
 
-        布局切换已由 ``suspend_for_layout_switch`` 处理（快照后可恢复），
-        此处在未挂起时才动作，避免把待恢复的播放态误停成暂停。
+        窗口恢复显示时由 :meth:`showEvent` 按快照恢复原文件、进度与播放/暂停态。
+        布局切换已由 ``suspend_for_layout_switch`` 处理，此处在未挂起时才动作。
 
         Args:
             event: 隐藏事件。
         """
         super().hideEvent(event)
+        if getattr(self, "_cleaned_up", False):
+            return
         if self._suppress_hide_stop:
             return
         if self._layout_switch_suspend_state is not None:
             return
         if not self._current_file:
             return
+        if self._hide_suspend_state is None:
+            self._hide_suspend_state = self._capture_playback_snapshot()
         try:
             self.stop_playback()
         except (RuntimeError, TypeError):
             pass
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt 接口
+        """预览重新可见时恢复因最小化/隐藏挂起的视频或音频播放状态。
+
+        Args:
+            event: 显示事件。
+        """
+        super().showEvent(event)
+        if getattr(self, "_cleaned_up", False):
+            return
+        if self._suppress_hide_stop:
+            return
+        if self._layout_switch_suspend_state is not None:
+            return
+        state = self._hide_suspend_state
+        if state is None:
+            return
+        try:
+            top = self.window()
+            if top is not None and top.isMinimized():
+                return
+        except (RuntimeError, AttributeError):
+            pass
+        self._hide_suspend_state = None
+        self._restore_playback_snapshot(state)
 
     def stop_playback(self) -> None:
         """停止播放（异步提交，不阻塞 UI 线程）。"""
@@ -1375,7 +1790,12 @@ class VideoPlayerLayout(QWidget):
             self._volume_apply_timer.stop()
             self._flush_pending_volume()
         self._media_load_token += 1
+        self._capture_token += 1
+        self._capturing_frame = False
+        self._resume_after_capture = False
+        self._capture_file_snapshot = ""
         self._pending_init_load = None
+        self._pending_load_wait_stop = None
         self._cancel_deferred_audio_background()
         self._cancel_and_release_spectrum()
         if self._media_load_task is not None:
@@ -1390,66 +1810,63 @@ class VideoPlayerLayout(QWidget):
         self._last_seek_sent_pos = None
         self._seek_debounce_timer.stop()
         if self._mpv_manager:
-            thread_pools.pool("interactive").start(
-                _ManagerStopTask(self._mpv_manager, self._component_id)
-            )
+            stop_task = _ManagerStopTask(self._mpv_manager, self._component_id)
+            self._pending_stop_task = stop_task
+            thread_pools.pool("interactive").start(stop_task)
         self._loading_spinner.setVisible(False)
         self._player_bar.reset_playback()
         self._placeholder.setText("拖放视频文件或选择文件以播放")
         self._stack.setCurrentIndex(1)  # Show overlay
+        self._sync_capture_button_state()
 
-    def suspend_for_layout_switch(self) -> None:
-        """布局切换前挂起播放：记录快照后停止（防 MPV 子窗跨父级迁移闪烁）。
-
-        快照包含当前文件、音/视类别、播放进度与播放/暂停态；随后执行
-        ``stop_playback`` 停止渲染。切换完成后由
-        ``resume_after_layout_switch`` 原样恢复（切换失败回滚时同样恢复）。
-        过渡期间重复调用（恢复尚未执行）时复用首份快照直接返回。
-        """
+    def _capture_playback_snapshot(self) -> Optional[Dict[str, Any]]:
+        """采集当前播放快照（复用给最小化隐藏、布局切换与托盘挂起）。"""
+        if self._hide_suspend_state is not None:
+            return dict(self._hide_suspend_state)
         if self._layout_switch_suspend_state is not None:
-            # 已在挂起中（恢复尚未执行）：复用首份快照，避免重复停止把播放态误记为暂停
-            return
-        state: Optional[Dict[str, Any]] = None
-        if self._current_file:
-            position = float(self._current_position or 0.0)
-            was_playing = False
-            if self._mpv_manager is not None:
-                try:
-                    cached = float(self._mpv_manager.get_position() or 0.0)
-                    if cached > 0.0:
-                        position = cached
-                except Exception:  # noqa: BLE001 - 读取失败回退本地缓存
-                    pass
-                try:
-                    was_playing = bool(self._mpv_manager.is_playing()) and not bool(
-                        self._mpv_manager.is_paused()
-                    )
-                except Exception:  # noqa: BLE001 - 状态读取失败按暂停处理
-                    was_playing = False
-            state = {
-                "file": self._current_file,
-                "is_audio": bool(self._current_media_is_audio),
-                "position": max(0.0, position),
-                "was_playing": was_playing,
-            }
-        self._layout_switch_suspend_state = state
-        self.stop_playback()
+            return dict(self._layout_switch_suspend_state)
+        if not self._current_file:
+            return None
+        # 若既未就绪又无在途加载（如已停止/加载报错），不保存无效快照避免恢复时误重载
+        if not self._media_ready:
+            if self._media_load_task is not None or self._pending_init_load is not None:
+                return {
+                    "file": self._current_file,
+                    "is_audio": bool(self._current_media_is_audio),
+                    "position": 0.0,
+                    "was_playing": True,
+                }
+            return None
+        position = float(self._current_position or 0.0)
+        was_playing = False
+        if self._mpv_manager is not None:
+            try:
+                cached = float(self._mpv_manager.get_position() or 0.0)
+                if cached > 0.0:
+                    position = cached
+            except Exception:  # noqa: BLE001 - 读取失败回退本地缓存
+                pass
+            try:
+                was_playing = bool(self._mpv_manager.is_playing()) and not bool(
+                    self._mpv_manager.is_paused()
+                )
+            except Exception:  # noqa: BLE001 - 状态读取失败按暂停处理
+                was_playing = False
+        return {
+            "file": self._current_file,
+            "is_audio": bool(self._current_media_is_audio),
+            "position": max(0.0, position),
+            "was_playing": was_playing,
+        }
 
-    def resume_after_layout_switch(self) -> None:
-        """布局切换后恢复挂起的视频/音频预览（还原文件、进度与播放态）。
-
-        重新加载原文件，并在 ``fileLoaded`` 后按快照还原进度与暂停态；
-        恢复前兜底校正迁移后可能变化的视频面原生窗口绑定；无挂起快照
-        或文件已不存在时静默跳过。
-        """
-        state = self._layout_switch_suspend_state
-        self._layout_switch_suspend_state = None
+    def _restore_playback_snapshot(self, state: Optional[Dict[str, Any]]) -> bool:
+        """按快照恢复视频/音频预览（含文件、进度、播放/暂停态与句柄校正）。"""
         if not state:
-            return
+            return False
         file_path = state.get("file") or ""
         if not file_path or not os.path.exists(file_path):
-            return
-        # 迁移可能重建了视频面原生窗口：恢复前兜底校正 MPV 绑定
+            return False
+        # 迁移/最小化可能重建了视频面原生窗口：恢复前兜底校正 MPV 绑定
         try:
             if (
                 self._is_mpv_embedded
@@ -1465,20 +1882,65 @@ class VideoPlayerLayout(QWidget):
                     )
         except Exception:  # noqa: BLE001 - 绑定校正失败不阻塞恢复
             pass
-        self._layout_switch_resume_pending = {
-            "file": os.path.normcase(os.path.abspath(file_path)),
-            "position": float(state.get("position") or 0.0),
-            "was_playing": bool(state.get("was_playing")),
-        }
+        self.prepare_resume_playback(state)
         try:
             loaded = self.set_file(
                 file_path, is_audio=bool(state.get("is_audio"))
             )
         except Exception as exc:  # noqa: BLE001 - 加载异常仅告警并丢弃快照
-            warning(f"布局切换恢复加载失败: {exc}")
+            warning(f"恢复播放加载失败: {exc}")
             loaded = False
         if not loaded:
             self._layout_switch_resume_pending = None
+        return bool(loaded)
+
+    def capture_playback_state(self) -> Optional[Dict[str, Any]]:
+        """对外暴露当前播放快照（供托盘挂起/恢复使用）。"""
+        return self._capture_playback_snapshot()
+
+    def prepare_resume_playback(self, state: Optional[Dict[str, Any]]) -> None:
+        """登记下一次 ``set_file`` 加载完成后需应用的恢复快照（一次性）。"""
+        if not state:
+            self._layout_switch_resume_pending = None
+            return
+        file_path = state.get("file") or ""
+        if not file_path:
+            self._layout_switch_resume_pending = None
+            return
+        self._layout_switch_resume_pending = {
+            "file": os.path.normcase(os.path.abspath(file_path)),
+            "position": max(0.0, float(state.get("position") or 0.0)),
+            "was_playing": bool(state.get("was_playing")),
+        }
+
+    def suspend_for_layout_switch(self) -> None:
+        """布局切换前挂起播放：记录快照后停止（防 MPV 子窗跨父级迁移闪烁）。
+
+        快照包含当前文件、音/视类别、播放进度与播放/暂停态；随后执行
+        ``stop_playback`` 停止渲染。切换完成后由
+        ``resume_after_layout_switch`` 原样恢复（切换失败回滚时同样恢复）。
+        过渡期间重复调用（恢复尚未执行）时复用首份快照直接返回。
+        """
+        if self._layout_switch_suspend_state is not None:
+            # 已在挂起中（恢复尚未执行）：复用首份快照，避免重复停止把播放态误记为暂停
+            return
+        state = self._capture_playback_snapshot()
+        self._hide_suspend_state = None
+        self._layout_switch_suspend_state = state
+        self.stop_playback()
+
+    def resume_after_layout_switch(self) -> None:
+        """布局切换后恢复挂起的视频/音频预览（还原文件、进度与播放态）。
+
+        重新加载原文件，并在 ``fileLoaded`` 后按快照还原进度与暂停态；
+        恢复前兜底校正迁移后可能变化的视频面原生窗口绑定；无挂起快照
+        或文件已不存在时静默跳过。
+        """
+        state = self._layout_switch_suspend_state
+        self._layout_switch_suspend_state = None
+        if not state:
+            return
+        self._restore_playback_snapshot(state)
 
     # ── 内部方法 ──
 
@@ -1490,6 +1952,26 @@ class VideoPlayerLayout(QWidget):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
+
+        # 顶栏（48px，与图片/PDF/文本/字体预览器对齐，实现 unified_action_host 协议）
+        self._top_bar = PreviewToolbarFrame(self)
+        self._top_bar.setObjectName("VideoPlayerTopBar")
+        self._top_bar.setFixedHeight(48)
+        capture_icon = icons_dir() / "screenshot.svg"
+        self._capture_frame_btn = StyledButton(
+            "",
+            variant="ghost",
+            size="sm",
+            icon=str(capture_icon) if capture_icon.exists() else "",
+        )
+        self._capture_frame_btn.setObjectName("VideoCaptureFrameButton")
+        self._capture_frame_btn.setFixedSize(32, 32)
+        self._capture_frame_btn.setToolTip("截取当前帧")
+        self._capture_frame_btn.setEnabled(False)
+        self._capture_frame_btn.clicked.connect(self.capture_current_frame)
+        self._top_bar.add_leading(self._capture_frame_btn)
+        self._top_bar.set_overflow_label(self._capture_frame_btn, "截取当前帧")
+        main_layout.addWidget(self._top_bar)
 
         # Stacked layout: 0=video_surface, 1=overlay, 2=audio_surface
         self._stack = QStackedLayout()
@@ -1677,9 +2159,22 @@ class VideoPlayerLayout(QWidget):
         self._tracks_token = 0
         self._tracks_tasks: List["_MediaTracksTask"] = []
 
-        # 布局切换挂起/恢复状态（main_window.set_layout_mode 配对调用）
+        # 静帧截取任务状态与偏好策略
+        self._video_frame_pref_mode: str = "remember"
+        self._capture_token: int = 0
+        self._capturing_frame: bool = False
+        self._resume_after_capture: bool = False
+        self._capture_file_snapshot: str = ""
+        self._capture_tasks: List["_FrameCaptureTask"] = []
+        self._active_frame_dialog: Optional[Any] = None
+
+        # 布局切换与最小化/隐藏挂起/恢复状态
         self._layout_switch_suspend_state: Optional[Dict[str, Any]] = None
         self._layout_switch_resume_pending: Optional[Dict[str, Any]] = None
+        self._hide_suspend_state: Optional[Dict[str, Any]] = None
+        self._pending_stop_task: Optional[_ManagerStopTask] = None
+        self._pending_load_auto_play: bool = True
+        self._pending_load_wait_stop: Optional[_ManagerStopTask] = None
 
         # 注册快捷键处理器（区域 preview.media，全屏同样生效）
         self._register_shortcuts()
@@ -2562,6 +3057,7 @@ class VideoPlayerLayout(QWidget):
             # 焦点守卫：全屏宿主失焦时禁止鼠标唤出浮动控制栏
             self._player_bar.set_float_focus_guard(self._allow_floating_bar_show)
         self._fullscreen = True
+        self._sync_capture_button_state()
         self._schedule_audio_bg_resume_after_reparent(deferred_bg)
 
     def _exit_fullscreen(self) -> None:
@@ -2590,6 +3086,7 @@ class VideoPlayerLayout(QWidget):
         # 预热控件随宿主一起销毁，清引用避免后续误用失效包装器
         self._fullscreen_rhi_prewarm = None
         self._fullscreen = False
+        self._sync_capture_button_state()
         self._schedule_audio_bg_resume_after_reparent(deferred_bg)
 
     def _allow_floating_bar_show(self) -> bool:
@@ -2681,6 +3178,7 @@ class VideoPlayerLayout(QWidget):
                 self._mpv_manager.set_loop("yes", component_id=self._component_id)
         # 后台采集音轨/字幕轨并填充设置弹窗（阻塞式查询，不进 UI 线程）
         self._refresh_player_tracks()
+        self._sync_capture_button_state()
 
     def _sync_initial_progress_after_loaded(
         self, resumed: Optional[Dict[str, Any]] = None

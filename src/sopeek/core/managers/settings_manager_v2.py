@@ -638,6 +638,15 @@ DEFAULT_SETTINGS_V2: Dict[str, Any] = {
         # 进入目录时先零网络读 Windows thumbcache_*.db，再快抽/异步提取；
         # 专业格式或系统提取失败自动回退 Sopeek 内置 Rust/FFmpeg/Python 引擎。
         "system_thumbnail_cache": True,
+        # 视频静帧信息栏偏好策略（设置页「通用」分类，默认 "remember"）：
+        # "remember"（记住上次选择） | "reset"（每次截取重置为默认开启并全选）。
+        "video_frame_pref_mode": "remember",
+        # 上次静帧导出弹窗的偏好（仅在 video_frame_pref_mode == "remember" 时读写）：
+        # 存 unchecked_keys 保证新增或按需出现的元信息字段默认仍被勾选。
+        "video_frame_last_prefs": {
+            "show_info_bar": True,
+            "unchecked_keys": [],
+        },
     },
     "update": {
         # 更新检查源（设置页「检查更新」页，默认 GitHub）：
@@ -1118,6 +1127,24 @@ class SettingsManagerV2:
             staged_sys_thumb = general_loaded.get("system_thumbnail_cache", None)
             if isinstance(staged_sys_thumb, bool):
                 merged["general"]["system_thumbnail_cache"] = staged_sys_thumb
+            # video_frame_pref_mode 为字符串白名单键（"remember"/"reset"）。
+            staged_vf_mode = general_loaded.get("video_frame_pref_mode", None)
+            if isinstance(staged_vf_mode, str) and staged_vf_mode in (
+                "remember",
+                "reset",
+            ):
+                merged["general"]["video_frame_pref_mode"] = staged_vf_mode
+            # video_frame_last_prefs 为嵌套字典：逐键合并并校验字段类型。
+            staged_vf_prefs = general_loaded.get("video_frame_last_prefs", None)
+            if isinstance(staged_vf_prefs, dict):
+                show_bar = staged_vf_prefs.get("show_info_bar", None)
+                if isinstance(show_bar, bool):
+                    merged["general"]["video_frame_last_prefs"]["show_info_bar"] = show_bar
+                unchecked = staged_vf_prefs.get("unchecked_keys", None)
+                if isinstance(unchecked, list):
+                    merged["general"]["video_frame_last_prefs"]["unchecked_keys"] = [
+                        str(k) for k in unchecked if isinstance(k, str)
+                    ]
 
         # update 域合并：source 只接受已登记的更新源标识（github/gitcode），
         # 旧文件缺键或非法值时回退默认 github（不抛异常）。

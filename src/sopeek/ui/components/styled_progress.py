@@ -145,11 +145,12 @@ class StyledProgress(QWidget):
 
         main_layout.addLayout(row_layout)
 
-        # Set fixed height
+        # Set fixed height (never smaller than the layout's actual hint,
+        # otherwise top/inline labels clip vertically on Windows DPI fonts).
         total_h = config["track_height"] + 8
         if self._label_layout:
             total_h += config["font_size"] + 6
-        self.setFixedHeight(total_h)
+        self.setFixedHeight(max(total_h, main_layout.sizeHint().height()))
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     #: 条纹移动一个完整周期的时间（毫秒）。旧实现 50 ms 走 1/16，即 800 ms。

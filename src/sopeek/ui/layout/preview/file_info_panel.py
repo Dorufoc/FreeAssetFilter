@@ -1917,9 +1917,10 @@ class FileInfoPanel(QWidget):
         self._canvas = _InfoCanvas(self)
         self._scroll_area.setWidget(self._canvas)
 
-        # 悬浮滚动条（视觉条，内缩顶部留白的一半，不占布局）
-        self._float_bar = StyledScrollBar(self._scroll_area)
-        self._float_bar.setFixedWidth(6)
+        # 悬浮滚动条（视觉条，挂在面板顶层以覆盖在 _scroll_area 之上，不占布局）
+        # 宽度须 >= hover_width(6) + padding(2) = 8，避免 hover 变粗时左侧 2px 被自身裁切。
+        self._float_bar = StyledScrollBar(self)
+        self._float_bar.setFixedWidth(max(6, int(8 * 1.0)))
         self._float_bar.setRange(0, 0)
         self._float_bar.hide()
         self._float_bar.raise_()
@@ -2615,12 +2616,16 @@ class FileInfoPanel(QWidget):
         viewport = self._scroll_area.viewport()
         if viewport is None:
             return
+        origin = viewport.mapTo(self, QPoint(0, 0))
         inset = max(int(self._canvas.PAD_TOP * 1.0 / 2), 2)
-        x = viewport.width() - self._float_bar.width()
+        x = origin.x() + viewport.width() - self._float_bar.width()
+        y = origin.y() + inset
         self._float_bar.setGeometry(
-            x, inset, self._float_bar.width(), max(0, viewport.height() - inset)
+            x, y, self._float_bar.width(), max(0, viewport.height() - inset)
         )
         self._float_bar.raise_()
+        if hasattr(self, "_toast"):
+            self._toast.raise_()
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if obj is self._scroll_area and event.type() == QEvent.Resize:

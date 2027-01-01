@@ -408,3 +408,69 @@ def test_hash_controls_detach_opacity_effect_at_rest_and_render_during_overscrol
         if img_shown.pixel(x, y) != img_hidden.pixel(x, y)
     )
     assert diff > 0
+
+
+def test_float_scrollbar_layering_and_hover_expansion_not_clipped(
+    panel: Tuple[FileInfoPanel, str], qapp: Any
+) -> None:
+    """悬浮滚动条位于滚动区上层，hover 变粗时左侧不被裁切或遮挡。"""
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QWidget
+    from sopeek.ui.components.styled_scroll_area import _ContentOverscrollEffect
+
+    widget, _path = panel
+    widget._detail["status"] = "done"
+    widget._detail["rows"] = [(f"字段{i}", "用于产生滚动范围的测试文本") for i in range(18)]
+    widget.resize(420, 200)
+    widget._toggle_fold()
+    widget.show()
+    qapp.processEvents()
+
+    sb = widget._float_bar
+    assert sb.parent() is widget
+    assert sb.isVisible()
+    assert sb.width() >= sb._hover_width + sb._padding
+
+    siblings = [c for c in widget.children() if isinstance(c, QWidget)]
+    assert siblings.index(widget._scroll_area) < siblings.index(sb) < siblings.index(widget._toast)
+
+    # 常态与 hover 态下滑块矩形均须完整落在滚动条自身宽度内
+    normal_rect = sb._get_handle_rect()
+    assert normal_rect.left() >= 0.0
+    assert normal_rect.right() <= float(sb.width())
+
+    sb._hovered = True
+    sb._anim_thickness = float(sb._hover_width)
+    hover_rect = sb._get_handle_rect()
+    assert hover_rect.left() >= 0.0
+    assert hover_rect.right() <= float(sb.width())
+    assert hover_rect.width() == pytest.approx(float(sb._hover_width))
+    sb.update()
+    qapp.processEvents()
+
+    # 验证渲染像素：在滑块竖直中段，左侧新增的 2px 与主体均完整绘制
+    sample_y = sb.y() + int(hover_rect.center().y())
+    img = widget.grab().toImage().convertToFormat(QImage.Format_ARGB32)
+    bg_pixel = img.pixel(sb.x() - 4, sample_y)
+    painted_cols = [
+        x
+        for x in range(sb.x(), sb.x() + sb.width())
+        if img.pixel(x, sample_y) != bg_pixel
+    ]
+    assert len(painted_cols) == sb._hover_width
+
+    # 边界弹性效果挂载在 viewport 上时，悬浮滚动条仍完整绘于内容之上
+    vp = widget._scroll_area.viewport()
+    effect = _ContentOverscrollEffect(vp)
+    effect.set_offset(0.0, 12.0)
+    vp.setGraphicsEffect(effect)
+    qapp.processEvents()
+
+    img_over = widget.grab().toImage().convertToFormat(QImage.Format_ARGB32)
+    painted_cols_over = [
+        x
+        for x in range(sb.x(), sb.x() + sb.width())
+        if img_over.pixel(x, sample_y) != img_over.pixel(sb.x() - 4, sample_y)
+    ]
+    vp.setGraphicsEffect(None)
+    assert len(painted_cols_over) == sb._hover_width

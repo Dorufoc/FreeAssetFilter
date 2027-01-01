@@ -88,11 +88,12 @@ class PreviewToolbarFrame(QFrame):
         self._lead_layout.setSpacing(self._GAP)
         self._center_layout.addWidget(self._lead_box)
 
-        # 居中的信息标签槽位（永不折叠，位于组内自然位置）
+        # 居中的信息标签槽位（永不折叠，位于组内自然位置；无内容时隐藏以免占用间距）
         self._info_holder = QWidget(self)
         self._info_layout = QHBoxLayout(self._info_holder)
         self._info_layout.setContentsMargins(0, 0, 0, 0)
         self._info_layout.setSpacing(0)
+        self._info_holder.setVisible(False)
         self._center_layout.addWidget(self._info_holder)
 
         self._trail_box = QWidget(self)
@@ -182,6 +183,7 @@ class PreviewToolbarFrame(QFrame):
             self._info_layout.addWidget(widget)
             widget.setMinimumWidth(0)
             widget.installEventFilter(self)
+        self._info_holder.setVisible(widget is not None and not widget.isHidden())
         self.request_reflow()
 
     def set_overflow_priority(self, widgets: list) -> None:
@@ -225,6 +227,7 @@ class PreviewToolbarFrame(QFrame):
                 pass
         if widget is self._info_widget:
             self._info_widget = None
+            self._info_holder.setVisible(False)
         self._menu_labels.pop(id(widget), None)
         try:
             widget.setParent(None)
@@ -469,12 +472,20 @@ class PreviewToolbarFrame(QFrame):
             )
             self._set_info_avail(region, other_w)
 
-            # 3) 应用折叠 / 展开与边距（仅在状态变化时重绘）
+            # 3) 同步空槽位显隐（避免空 _info_holder/_lead_box/_trail_box 插入多余间距）
+            self._lead_box.setVisible(lead_total > 0)
+            self._info_holder.setVisible(self._info_visible(chosen))
+            self._trail_box.setVisible(trail_total > 0)
+
+            # 4) 应用折叠 / 展开与边距（仅在状态变化时重绘）
             to_hide = [w for w in pool if id(w) not in chosen and not w.isHidden()]
             to_show = [w for w in pool if id(w) in chosen and w in self._folded]
             sig = (
                 tuple(sorted(id(x) for x in self._folded)),
                 tuple(sorted(id(x) for x in folded)),
+                lead_total > 0,
+                self._info_visible(chosen),
+                trail_total > 0,
                 ml,
                 mr,
                 self._info_avail,
