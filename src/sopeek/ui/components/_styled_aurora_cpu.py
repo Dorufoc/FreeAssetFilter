@@ -256,6 +256,46 @@ def render_aurora_static_frame(
     if overlay_color is None or not isinstance(overlay_color, QColor):
         overlay_color = QColor(0, 0, 0, 0)
 
+    # 优先走 Rust spk_core 并行渲染快路径；不可用或失败时无感回退下面 Python/NumPy 路径。
+    try:
+        from sopeek.core.native.bridges.spk_core_bridge import get_spk_core_bridge
+
+        bridge = get_spk_core_bridge()
+        if bridge is not None:
+            pal15 = [
+                float(c_primary[0]), float(c_primary[1]), float(c_primary[2]),
+                float(c_second[0]), float(c_second[1]), float(c_second[2]),
+                float(c_accent[0]), float(c_accent[1]), float(c_accent[2]),
+                float(c_anchor[0]), float(c_anchor[1]), float(c_anchor[2]),
+                float(c_mid[0]), float(c_mid[1]), float(c_mid[2]),
+            ]
+            ov4 = (
+                float(overlay_color.redF()),
+                float(overlay_color.greenF()),
+                float(overlay_color.blueF()),
+                float(overlay_color.alphaF()),
+            )
+            native = bridge.render_aurora_frame(
+                int(width), int(height), pal15, float(time), float(flow_phase), ov4
+            )
+            if native is not None:
+                rw_n, rh_n, rgba_bytes = native
+                image = QImage(
+                    rgba_bytes, rw_n, rh_n, rw_n * 4, QImage.Format.Format_RGBA8888
+                ).copy()
+                pixmap = QPixmap.fromImage(image)
+                if not pixmap.isNull():
+                    if width == rw_n and height == rh_n:
+                        return pixmap
+                    return pixmap.scaled(
+                        width,
+                        height,
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+    except Exception:  # noqa: BLE001 - 原生层异常一律回退 Python 实现
+        pass
+
     rw, rh = _render_size(width, height)
     aspect = max(0.65, min(2.25, float(width) / max(1.0, float(height))))
     aspect_x = 1.0 + (aspect - 1.0) * 0.56

@@ -195,6 +195,11 @@ class SpkCoreBridge:
         self._supports_scan_stream = False
         self._supports_frame_clock = False
         self._supports_loading_ring = False
+        self._supports_render_aurora_frame = False
+        self._supports_apply_cube_lut_file_u8 = False
+        self._supports_apply_3d_lut_f32 = False
+        self._supports_analyze_spectrum = False
+        self._supports_extract_cover_palette = False
         self._abi_info = None
         self._dll_directory_handle = None
         self._load()
@@ -313,6 +318,11 @@ class SpkCoreBridge:
         self._supports_pdf_select_indices = False
         self._supports_frame_clock = False
         self._supports_loading_ring = False
+        self._supports_render_aurora_frame = False
+        self._supports_apply_cube_lut_file_u8 = False
+        self._supports_apply_3d_lut_f32 = False
+        self._supports_analyze_spectrum = False
+        self._supports_extract_cover_palette = False
 
         self._native_free_message = dll.spk_free_message
         self._native_free_message.argtypes = [c_void_p]
@@ -623,6 +633,81 @@ class SpkCoreBridge:
             self._supports_loading_ring = True
         except Exception:  # noqa: BLE001
             self._supports_loading_ring = False
+
+        # 新增高性能计算导出（极光渲染 / LUT / 频谱 / 封面调色板）：
+        # 各自独立探测，旧 DLL 缺失任一导出时由调用方安全回退 Python 实现。
+        try:
+            dll.spk_render_aurora_frame.argtypes = [
+                c_int,
+                c_int,
+                POINTER(c_float),
+                c_double,
+                c_double,
+                POINTER(c_float),
+                POINTER(c_int),
+                POINTER(c_int),
+                POINTER(c_size_t),
+            ]
+            dll.spk_render_aurora_frame.restype = c_void_p
+            self._native_render_aurora_frame = dll.spk_render_aurora_frame
+            self._supports_render_aurora_frame = True
+        except Exception:  # noqa: BLE001
+            self._supports_render_aurora_frame = False
+
+        try:
+            dll.spk_apply_cube_lut_file_u8.argtypes = [
+                c_char_p,
+                c_void_p,
+                c_void_p,
+                c_size_t,
+            ]
+            dll.spk_apply_cube_lut_file_u8.restype = c_int
+            self._native_apply_cube_lut_file_u8 = dll.spk_apply_cube_lut_file_u8
+            self._supports_apply_cube_lut_file_u8 = True
+        except Exception:  # noqa: BLE001
+            self._supports_apply_cube_lut_file_u8 = False
+
+        try:
+            dll.spk_apply_3d_lut_f32.argtypes = [
+                c_void_p,
+                c_void_p,
+                c_size_t,
+                c_void_p,
+                c_int,
+            ]
+            dll.spk_apply_3d_lut_f32.restype = c_int
+            self._native_apply_3d_lut_f32 = dll.spk_apply_3d_lut_f32
+            self._supports_apply_3d_lut_f32 = True
+        except Exception:  # noqa: BLE001
+            self._supports_apply_3d_lut_f32 = False
+
+        try:
+            dll.spk_analyze_spectrum.argtypes = [
+                c_void_p,
+                c_size_t,
+                c_void_p,
+                c_size_t,
+                POINTER(c_size_t),
+            ]
+            dll.spk_analyze_spectrum.restype = c_int
+            self._native_analyze_spectrum = dll.spk_analyze_spectrum
+            self._supports_analyze_spectrum = True
+        except Exception:  # noqa: BLE001
+            self._supports_analyze_spectrum = False
+
+        try:
+            dll.spk_extract_cover_palette.argtypes = [
+                c_void_p,
+                c_int,
+                c_int,
+                c_int,
+                c_void_p,
+            ]
+            dll.spk_extract_cover_palette.restype = c_int
+            self._native_extract_cover_palette = dll.spk_extract_cover_palette
+            self._supports_extract_cover_palette = True
+        except Exception:  # noqa: BLE001
+            self._supports_extract_cover_palette = False
 
     def free_message(self, raw) -> None:
         """释放 Rust 侧堆分配的 JSON 字符串指针（null 安全）。
@@ -2023,3 +2108,192 @@ class SpkCoreBridge:
             if not isinstance(item, int) or isinstance(item, bool):
                 return None
         return raw
+
+    def render_aurora_frame(
+        self,
+        width: int,
+        height: int,
+        palette_rgb_15: tuple[float, ...] | list[float],
+        time: float,
+        flow_phase: float,
+        overlay_rgba_4: Optional[tuple[float, float, float, float]] = None,
+    ) -> Optional[tuple[int, int, bytes]]:
+        """经 spk_core 并行渲染极光背景静态帧（RGBA8888）。
+
+        Args:
+            width: 目标逻辑宽度。
+            height: 目标逻辑高度。
+            palette_rgb_15: 5 个槽位的线性/sRGB 浮点 RGB（长度 15，范围 0..1）。
+            time: 时间参数。
+            flow_phase: 流动相位。
+            overlay_rgba_4: 可选叠加色 ``(r, g, b, a)``（范围 0..1）。
+
+        Returns:
+            ``(render_w, render_h, rgba_bytes)``；不可用或失败返回 ``None``。
+        """
+        if (
+            not self.available
+            or not self._supports_render_aurora_frame
+            or not self._supports_free_buffer
+        ):
+            return None
+        if width <= 0 or height <= 0 or len(palette_rgb_15) != 15:
+            return None
+        raw = None
+        size = 0
+        try:
+            pal_buf = (c_float * 15)(*[float(v) for v in palette_rgb_15])
+            ov_buf = None
+            if overlay_rgba_4 is not None and len(overlay_rgba_4) == 4:
+                ov_buf = (c_float * 4)(*[float(v) for v in overlay_rgba_4])
+            out_w = c_int(0)
+            out_h = c_int(0)
+            out_len = c_size_t(0)
+            raw = self._native_render_aurora_frame(
+                int(width),
+                int(height),
+                pal_buf,
+                float(time),
+                float(flow_phase),
+                ov_buf,
+                ctypes.byref(out_w),
+                ctypes.byref(out_h),
+                ctypes.byref(out_len),
+            )
+            if not raw:
+                return None
+            size = int(out_len.value)
+            rw = int(out_w.value)
+            rh = int(out_h.value)
+            if rw <= 0 or rh <= 0 or size != rw * rh * 4:
+                return None
+            return rw, rh, ctypes.string_at(raw, size)
+        except Exception as e:  # noqa: BLE001
+            warning(f"render_aurora_frame 失败: {e}")
+            return None
+        finally:
+            if raw and size > 0 and self._supports_free_buffer:
+                try:
+                    self._native_free_buffer(raw, size)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def apply_cube_lut_file_u8(
+        self,
+        lut_path: str,
+        src_ptr: int,
+        dst_ptr: int,
+        pixel_count: int,
+    ) -> bool:
+        """经 spk_core 一步完成 ``.cube`` 文件解析并并行应用到 RGB8 缓冲。
+
+        Args:
+            lut_path: ``.cube`` 文件路径（UTF-8）。
+            src_ptr: 源 RGB8 连续内存指针（长度 ``pixel_count * 3``）。
+            dst_ptr: 目标 RGB8 连续内存指针（长度 ``pixel_count * 3``）。
+            pixel_count: 像素数。
+
+        Returns:
+            成功返回 ``True``；不可用或失败返回 ``False``。
+        """
+        if not self.available or not self._supports_apply_cube_lut_file_u8:
+            return False
+        if not lut_path or pixel_count <= 0:
+            return False
+        try:
+            rc = self._native_apply_cube_lut_file_u8(
+                lut_path.encode("utf-8", errors="strict"),
+                c_void_p(src_ptr),
+                c_void_p(dst_ptr),
+                int(pixel_count),
+            )
+            return rc == 0
+        except Exception as e:  # noqa: BLE001
+            warning(f"apply_cube_lut_file_u8 失败: {e}")
+            return False
+
+    def apply_3d_lut_f32(
+        self,
+        src_ptr: int,
+        dst_ptr: int,
+        pixel_count: int,
+        lut_ptr: int,
+        lut_size: int,
+    ) -> bool:
+        """经 spk_core 并行将 3D LUT 应用于 float32 RGB 缓冲。"""
+        if not self.available or not self._supports_apply_3d_lut_f32:
+            return False
+        if pixel_count <= 0 or lut_size < 2:
+            return False
+        try:
+            rc = self._native_apply_3d_lut_f32(
+                c_void_p(src_ptr),
+                c_void_p(dst_ptr),
+                int(pixel_count),
+                c_void_p(lut_ptr),
+                int(lut_size),
+            )
+            return rc == 0
+        except Exception as e:  # noqa: BLE001
+            warning(f"apply_3d_lut_f32 失败: {e}")
+            return False
+
+    def analyze_spectrum(
+        self,
+        pcm_ptr: int,
+        sample_count: int,
+        out_ptr: int,
+        max_frames: int,
+    ) -> Optional[int]:
+        """经 spk_core 执行 4096 点实数 STFT 并聚合 64 个对数频带（输出 IEEE f16）。
+
+        Returns:
+            实际写出的帧数；不可用或失败返回 ``None``。
+        """
+        if not self.available or not self._supports_analyze_spectrum:
+            return None
+        if sample_count < 0 or max_frames < 0:
+            return None
+        try:
+            out_frames = c_size_t(0)
+            rc = self._native_analyze_spectrum(
+                c_void_p(pcm_ptr),
+                int(sample_count),
+                c_void_p(out_ptr),
+                int(max_frames),
+                ctypes.byref(out_frames),
+            )
+            if rc != 0:
+                return None
+            return int(out_frames.value)
+        except Exception as e:  # noqa: BLE001
+            warning(f"analyze_spectrum 失败: {e}")
+            return None
+
+    def extract_cover_palette(
+        self,
+        rgba_ptr: int,
+        width: int,
+        height: int,
+        stride_bytes: int,
+    ) -> Optional[bytes]:
+        """经 spk_core 从 ``≤96×≤96`` RGBA8 缓冲提取 5 色 RGB8 调色板（15 字节）。"""
+        if not self.available or not self._supports_extract_cover_palette:
+            return None
+        if width <= 0 or height <= 0 or stride_bytes < width * 4:
+            return None
+        try:
+            out_buf = (ctypes.c_uint8 * 15)()
+            rc = self._native_extract_cover_palette(
+                c_void_p(rgba_ptr),
+                int(width),
+                int(height),
+                int(stride_bytes),
+                out_buf,
+            )
+            if rc != 0:
+                return None
+            return bytes(out_buf)
+        except Exception as e:  # noqa: BLE001
+            warning(f"extract_cover_palette 失败: {e}")
+            return None

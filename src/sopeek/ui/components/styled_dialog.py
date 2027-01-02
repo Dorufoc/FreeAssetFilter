@@ -9,6 +9,9 @@ Provides:
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractItemView,
+    QAbstractSlider,
+    QAbstractSpinBox,
+    QScrollBar,
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QLineEdit, QComboBox, QTextEdit, QPlainTextEdit,
     QApplication,
@@ -20,6 +23,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QPainter,
+    QPainterPath,
     QColor,
     QPaintEvent,
     QFont,
@@ -34,11 +38,12 @@ from theme import tm
 
 from components.styled_button import StyledButton
 from components.styled_icon_button import StyledIconButton
+from components.styled_lineedit import StyledLineEdit, styled_font
 from components.styled_progress import StyledProgress
 from components.paint_utils import render_soft_shadow, shadow_padding
 from components.modal_guard import get_modal_guard
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
-from sopeek.ui.components.icon_utils import render_svg_icon
+from sopeek.ui.components.icon_utils import render_icon
 
 
 # ── Constants ──────────────────────────────────────────────────────
@@ -58,6 +63,28 @@ SIZE_CONFIG = {
     "default": {"width": 400},
     "lg": {"width": 560},
 }
+
+# ── 弹窗排版统一 token（4px 基准网格，与 SettingsCard / StyledDrawer 对齐） ──
+DIALOG_PAD_X = 24
+DIALOG_HEADER_TOP = 20
+#: 关闭按钮为 32×32（图标内缩约 8px），右侧留 16px 使图标右缘与 24px 内容右缘对齐。
+DIALOG_HEADER_CLOSE_RIGHT = 16
+DIALOG_HEADER_ICON_GAP = 10
+DIALOG_HEADER_CLOSE_GAP = 12
+DIALOG_ICON_BADGE_SIZE = 28
+DIALOG_ICON_GLYPH_SIZE = 16
+DIALOG_ICON_RADIUS = 7
+DIALOG_BODY_TOP = 12
+DIALOG_BODY_BOTTOM = 16
+DIALOG_BODY_BOTTOM_NO_FOOTER = 20
+DIALOG_FOOTER_TOP = 8
+DIALOG_FOOTER_BOTTOM = 20
+DIALOG_FOOTER_BTN_GAP = 10
+DIALOG_FOOTER_STACKED_GAP = 8
+DIALOG_FOOTER_BTN_MIN_W = 76
+DIALOG_TITLE_FONT_PX = 16
+DIALOG_BODY_FONT_PX = 13
+DIALOG_CORNER_RADIUS = 12
 
 #: 判定「纯按键」时忽略的修饰位。
 #:
@@ -262,20 +289,20 @@ class StyledDialog(QWidget):
         self._content_widget.setObjectName("DialogContent")
         register_widget_qss(self._content_widget,(f"""
             #DialogContent {{
-                background-color: {tm.surface.name()};
-                border: 1px solid {tm.qss_color(tm.alpha_of(tm.text if not tm.is_dark_theme() else tm.mid, 40))};
-                border-radius: 12px;
+                background-color: {tm.surface.name() if tm.is_dark_theme() else tm.qss_color(tm.alpha_of(tm.white, 96))};
+                border: 1px solid {tm.qss_color(tm.alpha_of(tm.mid, 40) if tm.is_dark_theme() else tm.alpha_of(tm.text, 12))};
+                border-radius: {DIALOG_CORNER_RADIUS}px;
             }}
         """))
 
         # Web CSS: box-shadow: var(--shadow-lg) — pre-baked soft shadow,
         # painted in paintEvent via render_soft_shadow (single drawPixmap,
         # no graphics effect on the paint path).
-        # 浅色下 50% 黑阴影过重（灰晕），降到约 18%；深色保持历史 50%。
+        # 浅色下 50% 黑阴影过重（灰晕），降到约 22%；深色保持历史 50%。
         self._shadow_color = (
             tm.alpha_of(tm.black, 50)
             if tm.is_dark_theme()
-            else tm.alpha_of(tm.black, 18)
+            else tm.alpha_of(tm.black, 22)
         )
 
         # Layout for content container
@@ -308,59 +335,51 @@ class StyledDialog(QWidget):
     # ── Header ─────────────────────────────────────────────────────
 
     def _build_header(self, title: str, show_close: bool, parent_layout):
-        # Web CSS: padding: 20px 24px 0
         header_frame = QWidget()
         header_frame.setObjectName("DialogHeader")
-        register_widget_qss(header_frame,("background: transparent; border: none;"))
-        header_frame.setContentsMargins(24, 20, 12, 0)
+        register_widget_qss(header_frame, "background: transparent; border: none;")
+        right_pad = DIALOG_HEADER_CLOSE_RIGHT if show_close else DIALOG_PAD_X
+        header_frame.setContentsMargins(DIALOG_PAD_X, DIALOG_HEADER_TOP, right_pad, 0)
         header_layout = QHBoxLayout(header_frame)
         header_layout.setContentsMargins(0, 0, 0, 0)
         header_layout.setSpacing(0)
 
         colors = self._get_type_colors()[self._dialog_type]
 
-        # Web CSS: .dialog-header-with-icon { display: flex; flex-direction: column; }
+        # 所有类型统一采用单行水平排布：[语义图标徽章] + 标题（stretch=1）+ [关闭按钮]
+        # 消除旧版图标纵向独占一行导致的大片留白，并让关闭按钮始终严格靠右对齐。
         if self._dialog_type in ("success", "danger", "info"):
-            # 带图标的 header: icon 在上，title 在下
-            icon_title_widget = QWidget()
-            register_widget_qss(icon_title_widget,("background: transparent;"))
-            icon_title_layout = QVBoxLayout(icon_title_widget)
-            icon_title_layout.setContentsMargins(0, 0, 0, 0)
-            icon_title_layout.setSpacing(0)
-
-            # Web CSS: .dialog-icon { width: 40px; height: 40px; border-radius: var(--radius-md); margin-bottom: 12px; }
             icon_circle = DialogIconCircle(
                 icon_type=self._dialog_type,
                 bg_color=colors["icon_bg"],
                 icon_color=colors["icon_color"],
             )
-            icon_title_layout.addWidget(icon_circle)
+            header_layout.addWidget(icon_circle, 0, Qt.AlignmentFlag.AlignVCenter)
+            header_layout.addSpacing(DIALOG_HEADER_ICON_GAP)
 
-            # Web CSS: .dialog-title { font-size: 16px; font-weight: 600; }
-            title_label = self._make_label(title, 16, QFont.Weight.DemiBold, colors["title"])
-            title_label.setContentsMargins(0, 12, 0, 0)
-            icon_title_layout.addWidget(title_label)
-
-            header_layout.addWidget(icon_title_widget)
-        else:
-            # 普通 header: title 在左，close 在右
-            title_label = self._make_label(title, 16, QFont.Weight.DemiBold, colors["title"])
-            header_layout.addWidget(title_label, stretch=1)
+        title_label = self._make_label(
+            title, DIALOG_TITLE_FONT_PX, QFont.Weight.DemiBold, colors["title"]
+        )
+        header_layout.addWidget(title_label, 1, Qt.AlignmentFlag.AlignVCenter)
 
         if show_close:
-            header_layout.addSpacing(12)
+            header_layout.addSpacing(DIALOG_HEADER_CLOSE_GAP)
             self._close_btn = self._make_close_button()
-            header_layout.addWidget(self._close_btn, alignment=Qt.AlignTop)
+            header_layout.addWidget(self._close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         parent_layout.addWidget(header_frame)
 
     # ── Body ───────────────────────────────────────────────────────
 
     def _build_body(self, content: QWidget, parent_layout):
-        # Web CSS: padding: 16px 24px
         body_frame = QWidget()
-        register_widget_qss(body_frame,("background: transparent; border: none;"))
-        body_frame.setContentsMargins(24, 16, 24, 16)
+        register_widget_qss(body_frame, "background: transparent; border: none;")
+        bottom_pad = (
+            DIALOG_BODY_BOTTOM_NO_FOOTER
+            if self._footer_type == FOOTER_NONE
+            else DIALOG_BODY_BOTTOM
+        )
+        body_frame.setContentsMargins(DIALOG_PAD_X, DIALOG_BODY_TOP, DIALOG_PAD_X, bottom_pad)
         body_layout = QVBoxLayout(body_frame)
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(0)
@@ -375,94 +394,76 @@ class StyledDialog(QWidget):
         footer_frame.setObjectName("footer_frame")
         # Use object name selector to prevent style inheritance to child widgets
         register_widget_qss(footer_frame, "#footer_frame { background: transparent; border: none; }")
+        footer_frame.setContentsMargins(
+            DIALOG_PAD_X, DIALOG_FOOTER_TOP, DIALOG_PAD_X, DIALOG_FOOTER_BOTTOM
+        )
 
         if footer_type == FOOTER_RIGHT:
-            # Web CSS: justify-content: flex-end
-            footer_frame.setContentsMargins(24, 16, 24, 16)
             layout = QHBoxLayout(footer_frame)
             layout.setContentsMargins(0, 0, 0, 0)
-            layout.setSpacing(10)
+            layout.setSpacing(DIALOG_FOOTER_BTN_GAP)
             layout.addStretch()
             self._footer_layout = layout
 
         elif footer_type == FOOTER_CENTER:
-            # Web CSS: justify-content: center
-            footer_frame.setContentsMargins(24, 16, 24, 16)
             layout = QHBoxLayout(footer_frame)
             layout.setContentsMargins(0, 0, 0, 0)
-            layout.setSpacing(10)
+            layout.setSpacing(DIALOG_FOOTER_BTN_GAP)
+            layout.addStretch()
             self._footer_layout = layout
 
         elif footer_type == FOOTER_LEFT:
-            # Web CSS: justify-content: flex-start
-            footer_frame.setContentsMargins(24, 16, 24, 16)
             layout = QHBoxLayout(footer_frame)
             layout.setContentsMargins(0, 0, 0, 0)
-            layout.setSpacing(10)
+            layout.setSpacing(DIALOG_FOOTER_BTN_GAP)
             self._footer_layout = layout
 
         elif footer_type == FOOTER_STACKED:
-            # Web CSS: flex-direction: column, gap: 8px
-            # Web CSS: .dialog-footer-stacked .btn { width: 100%; justify-content: center; }
-            footer_frame.setContentsMargins(24, 16, 24, 16)
             layout = QVBoxLayout(footer_frame)
             layout.setContentsMargins(0, 0, 0, 0)
-            layout.setSpacing(8)
+            layout.setSpacing(DIALOG_FOOTER_STACKED_GAP)
             self._footer_layout = layout
 
         elif footer_type == FOOTER_THREE:
-            # Web CSS: justify-content: space-between
-            footer_frame.setContentsMargins(24, 16, 24, 16)
             layout = QHBoxLayout(footer_frame)
             layout.setContentsMargins(0, 0, 0, 0)
-            layout.setSpacing(10)
+            layout.setSpacing(DIALOG_FOOTER_BTN_GAP)
             self._left_footer_widget = QWidget()
-            register_widget_qss(self._left_footer_widget,("background: transparent;"))
+            register_widget_qss(self._left_footer_widget, "background: transparent;")
             self._left_footer_layout = QHBoxLayout(self._left_footer_widget)
             self._left_footer_layout.setContentsMargins(0, 0, 0, 0)
-            self._left_footer_layout.setSpacing(10)
+            self._left_footer_layout.setSpacing(DIALOG_FOOTER_BTN_GAP)
             layout.addWidget(self._left_footer_widget)
             layout.addStretch()
             self._right_footer_widget = QWidget()
-            register_widget_qss(self._right_footer_widget,("background: transparent;"))
+            register_widget_qss(self._right_footer_widget, "background: transparent;")
             self._right_footer_layout = QHBoxLayout(self._right_footer_widget)
             self._right_footer_layout.setContentsMargins(0, 0, 0, 0)
-            self._right_footer_layout.setSpacing(10)
+            self._right_footer_layout.setSpacing(DIALOG_FOOTER_BTN_GAP)
             layout.addWidget(self._right_footer_widget)
             self._footer_layout = layout
 
         elif footer_type == FOOTER_WITH_HELP:
-            # Web CSS: justify-content: space-between
-            footer_frame.setContentsMargins(24, 16, 24, 16)
             layout = QHBoxLayout(footer_frame)
             layout.setContentsMargins(0, 0, 0, 0)
-            layout.setSpacing(10)
-            # Web CSS: .help-link { font-size: 12px; color: var(--accent-primary); }
-            self._help_link = QPushButton("查看完整协议 →")
+            layout.setSpacing(DIALOG_FOOTER_BTN_GAP)
+            # 复用 StyledButton（ghost / sm）替代裸 QPushButton，保持交互与主题一致。
+            self._help_link = StyledButton("查看完整协议 →", variant="ghost", size="sm")
             self._help_link.setCursor(QCursor(Qt.PointingHandCursor))
-            register_widget_qss(self._help_link,(f"""
-                QPushButton {{
-                    background: transparent; border: none; color: {tm.accent.name()};
-                    font-size: 12px; text-align: left; padding: 0;
-                }}
-                QPushButton:hover {{ text-decoration: underline; }}
-            """))
-            layout.addWidget(self._help_link)
+            layout.addWidget(self._help_link, 0, Qt.AlignmentFlag.AlignVCenter)
             layout.addStretch()
             self._right_footer_widget = QWidget()
-            register_widget_qss(self._right_footer_widget,("background: transparent;"))
+            register_widget_qss(self._right_footer_widget, "background: transparent;")
             self._right_footer_layout = QHBoxLayout(self._right_footer_widget)
             self._right_footer_layout.setContentsMargins(0, 0, 0, 0)
-            self._right_footer_layout.setSpacing(10)
+            self._right_footer_layout.setSpacing(DIALOG_FOOTER_BTN_GAP)
             layout.addWidget(self._right_footer_widget)
             self._footer_layout = layout
 
         elif footer_type == FOOTER_NO_BORDER:
-            # Web CSS: border-top: none
-            footer_frame.setContentsMargins(24, 16, 24, 16)
             layout = QHBoxLayout(footer_frame)
             layout.setContentsMargins(0, 0, 0, 0)
-            layout.setSpacing(10)
+            layout.setSpacing(DIALOG_FOOTER_BTN_GAP)
             layout.addStretch()
             self._footer_layout = layout
 
@@ -499,10 +500,10 @@ class StyledDialog(QWidget):
     @staticmethod
     def _make_label(text: str, font_size: int, weight, color: str) -> QLabel:
         label = QLabel(text)
-        font = QFont("Microsoft YaHei UI", font_size)
+        font = styled_font(font_size)
         font.setWeight(weight)
         label.setFont(font)
-        register_widget_qss(label,(f"color: {color}; background: transparent; border: none;"))
+        register_widget_qss(label, f"color: {color}; background: transparent; border: none;")
         return label
 
     # ── Public API ─────────────────────────────────────────────────
@@ -918,7 +919,10 @@ class StyledDialog(QWidget):
             # right-aligned footer lazily on the existing content layout.
             self._build_footer(FOOTER_RIGHT, self._content_widget.layout())
             self._footer_type = FOOTER_RIGHT
-        button = StyledButton(text, variant=variant)
+        is_stacked = self._footer_type == FOOTER_STACKED
+        button = StyledButton(text, variant=variant, block=is_stacked)
+        if not is_stacked:
+            button.setMinimumWidth(DIALOG_FOOTER_BTN_MIN_W)
         self._footer_layout.addWidget(button)
         return button
 
@@ -1145,12 +1149,69 @@ class StyledDialog(QWidget):
 
     # ── Drag support ───────────────────────────────────────────────
 
+    def _is_draggable_press(self, pos: QPoint) -> bool:
+        """判断点击位置是否落在弹窗内容区的空白/非交互区域（允许拖拽窗口）。
+
+        排除内容卡片外侧的透明阴影留白，以及按钮、输入框、列表、滚动条、
+        可选中文本与带点击/输入光标的交互控件，保证交互控件不被拖拽劫持。
+
+        Args:
+            pos: 相对本窗口的逻辑坐标。
+
+        Returns:
+            bool: 允许拖拽返回 True，否则返回 False。
+        """
+        if (
+            self._content_widget is None
+            or not self._content_widget.geometry().contains(pos)
+        ):
+            return False
+        widget = self.childAt(pos)
+        while (
+            widget is not None
+            and widget is not self._content_widget
+            and widget is not self
+        ):
+            if isinstance(
+                widget,
+                (
+                    QAbstractButton,
+                    QLineEdit,
+                    QTextEdit,
+                    QPlainTextEdit,
+                    QComboBox,
+                    QAbstractSlider,
+                    QAbstractSpinBox,
+                    QAbstractItemView,
+                    QScrollBar,
+                ),
+            ):
+                return False
+            if isinstance(widget, QLabel):
+                # QLabel 默认自带 LinksAccessibleByMouse，只排除真正可选中文本或
+                # 开启外链跳转的标签，避免标题与说明文案无法拖拽弹窗。
+                flags = widget.textInteractionFlags()
+                if (
+                    bool(flags & Qt.TextInteractionFlag.TextSelectableByMouse)
+                    or widget.openExternalLinks()
+                ):
+                    return False
+            if widget.cursor().shape() in (
+                Qt.CursorShape.PointingHandCursor,
+                Qt.CursorShape.IBeamCursor,
+            ):
+                return False
+            widget = widget.parentWidget()
+        return True
+
     def mousePressEvent(self, event: QMouseEvent):
-        """Start dragging when clicking on the header area."""
+        """在弹窗内容区的空白/非交互区域按住左键即可拖拽移动窗口。"""
         if event.button() == Qt.LeftButton:
-            # Only drag from header area (top ~60px)
-            if event.position().y() < 60:
-                self._drag_pos = event.position().toPoint()
+            pos = event.position().toPoint()
+            if self._is_draggable_press(pos):
+                self._drag_pos = (
+                    event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                )
                 event.accept()
                 return
         super().mousePressEvent(event)
@@ -1158,7 +1219,7 @@ class StyledDialog(QWidget):
     def mouseMoveEvent(self, event: QMouseEvent):
         """Drag the window."""
         if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
-            new_pos = self.pos() + event.position().toPoint() - self._drag_pos
+            new_pos = event.globalPosition().toPoint() - self._drag_pos
             self.move(new_pos)
             event.accept()
         else:
@@ -1171,7 +1232,7 @@ class StyledDialog(QWidget):
     def _paint_shadow(self, painter: QPainter, geom: QRect) -> None:
         """Composite the pre-baked content shadow at its steady position."""
         shadow = render_soft_shadow(
-            geom.width(), geom.height(), 12, self.SHADOW_BLUR,
+            geom.width(), geom.height(), DIALOG_CORNER_RADIUS, self.SHADOW_BLUR,
             self._shadow_color, self.SHADOW_MARGIN,
         )
         if shadow.isNull():
@@ -1200,12 +1261,28 @@ class StyledDialog(QWidget):
         center_y = geom.y() + geom.height() / 2.0
         painter.save()
         try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             painter.translate(center_x, center_y + offset_y)
             painter.scale(scale, scale)
             painter.translate(-center_x, -center_y)
             self._paint_shadow(painter, geom)
             if self._anim_content_pixmap is not None:
-                painter.drawPixmap(geom.topLeft(), self._anim_content_pixmap)
+                # ``_content_widget.grab()`` 会先按矩形填充 QSS background-color，
+                # 导致 border-radius 外侧的四个角像素不透明；动画帧按同半径
+                # 圆角路径裁切，消除入场/退场期间的四角直角闪现。
+                clip = QPainterPath()
+                clip.addRoundedRect(
+                    QRectF(geom),
+                    float(DIALOG_CORNER_RADIUS),
+                    float(DIALOG_CORNER_RADIUS),
+                )
+                painter.save()
+                try:
+                    painter.setClipPath(clip)
+                    painter.drawPixmap(geom.topLeft(), self._anim_content_pixmap)
+                finally:
+                    painter.restore()
         finally:
             painter.restore()
 
@@ -1246,7 +1323,18 @@ class StyledDialog(QWidget):
 # ── DialogIconCircle ───────────────────────────────────────────────
 
 class DialogIconCircle(QWidget):
-    """Circular icon badge for success / danger / info dialog headers."""
+    """Semantic icon badge for success / danger / info dialog headers.
+
+    统一使用 ``icon_utils.render_icon`` 矢量路径绘制，替代旧版混合的
+    ``Segoe UI Symbol`` 字符与超大实心 SVG，保证各弹窗类型线宽、尺寸与
+    视觉重量一致。
+    """
+
+    _ICON_NAME_MAP: Dict[str, str] = {
+        "success": "checkmark",
+        "danger": "warning",
+        "info": "info",
+    }
 
     def __init__(self, icon_type: str = "success",
                  bg_color: str = None, icon_color: str = None, parent=None):
@@ -1258,7 +1346,7 @@ class DialogIconCircle(QWidget):
         self._icon_type = icon_type
         self._bg_color = QColor(bg_color) if not bg_color.startswith("rgba") else self._parse_rgba(bg_color)
         self._icon_color = QColor(icon_color)
-        self.setFixedSize(40, 40)
+        self.setFixedSize(DIALOG_ICON_BADGE_SIZE, DIALOG_ICON_BADGE_SIZE)
 
     @staticmethod
     def _parse_rgba(rgba: str) -> QColor:
@@ -1266,31 +1354,25 @@ class DialogIconCircle(QWidget):
         return QColor(int(parts[0]), int(parts[1]), int(parts[2]), int(float(parts[3]) * 255))
 
     def paintEvent(self, event: QPaintEvent):
+        del event
         painter = QPainter(self)
+        if not painter.isActive():
+            return
         try:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            rect = QRectF(0, 0, 40, 40)
-            if self._icon_type == "success":
-                # 成功态：整块区域直接显示 check_mark 大图标——不绘制圆角
-                # 半透明主题色底、也不留上下左右内边距，图标即占据原底色位置。
-                if render_svg_icon(painter, "check_mark", rect, self._icon_color):
-                    return
-
-            painter.setPen(Qt.PenStyle.NoPen)
+            w = float(self.width())
+            h = float(self.height())
+            badge_rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+            border_color = QColor(self._icon_color)
+            border_color.setAlpha(46)
+            painter.setPen(border_color)
             painter.setBrush(self._bg_color)
-            # Web CSS: border-radius: var(--radius-md) = 8px
-            painter.drawRoundedRect(rect, 8, 8)
+            painter.drawRoundedRect(badge_rect, DIALOG_ICON_RADIUS, DIALOG_ICON_RADIUS)
 
-            painter.setPen(self._icon_color)
-            font = QFont("Segoe UI Symbol", 14)
-            font.setWeight(QFont.Weight.Bold)
-            painter.setFont(font)
-            if self._icon_type == "success":
-                painter.drawText(rect, Qt.AlignCenter, "✓")
-            elif self._icon_type == "danger":
-                painter.drawText(rect, Qt.AlignCenter, "⚠")
-            elif self._icon_type == "info":
-                painter.drawText(rect, Qt.AlignCenter, "↓")
+            glyph = float(DIALOG_ICON_GLYPH_SIZE)
+            icon_rect = QRectF((w - glyph) / 2.0, (h - glyph) / 2.0, glyph, glyph)
+            icon_name = self._ICON_NAME_MAP.get(self._icon_type, "info")
+            render_icon(painter, icon_name, icon_rect, self._icon_color)
         finally:
             painter.end()
 
@@ -1300,14 +1382,15 @@ class DialogIconCircle(QWidget):
 # ══════════════════════════════════════════════════════════════════
 
 def _make_body_label(text: str) -> QWidget:
-    # Web CSS: font-size: 13.5px; color: var(--text-secondary); line-height: 1.6
     w = QWidget()
-    register_widget_qss(w,("background: transparent;"))
+    register_widget_qss(w, "background: transparent;")
     lbl = QLabel(text)
     lbl.setWordWrap(True)
-    register_widget_qss(lbl,(
-        f"font-size: 13.5px; color: {tm.qss_color(tm.text_secondary)}; background: transparent;"
-    ))
+    lbl.setFont(styled_font(DIALOG_BODY_FONT_PX))
+    register_widget_qss(
+        lbl,
+        f"font-size: {DIALOG_BODY_FONT_PX}px; color: {tm.qss_color(tm.text_secondary)}; background: transparent;",
+    )
     lay = QVBoxLayout(w)
     lay.setContentsMargins(0, 0, 0, 0)
     lay.addWidget(lbl)
@@ -1580,12 +1663,10 @@ def create_basic_dialog(
         animate=animate, title=title, body_widget=body, parent=parent, modal=modal
     )
     if cancel_text:
-        cancel_btn = StyledButton(cancel_text, variant="ghost")
+        cancel_btn = dialog.add_footer_button(cancel_text, variant="secondary")
         cancel_btn.clicked.connect(lambda: dialog.close_dialog(0))
-        dialog._footer_layout.addWidget(cancel_btn)
-    confirm_btn = StyledButton(confirm_text, variant="primary")
+    confirm_btn = dialog.add_footer_button(confirm_text, variant="primary")
     confirm_btn.clicked.connect(lambda: dialog.close_dialog(1))
-    dialog._footer_layout.addWidget(confirm_btn)
     _show_dialog(dialog)
     return dialog
 
@@ -1642,9 +1723,8 @@ def create_custom_dialog(
     for idx, text in enumerate(buttons):
         variant_name = variants[idx] if variants and idx < len(variants) else "primary"
         variant = _VARIANT_MAP.get(variant_name, "primary")
-        btn = StyledButton(text, variant=variant)
+        btn = dialog.add_footer_button(text, variant=variant)
         btn.clicked.connect(lambda *args, i=idx, d=dialog: d.close_dialog(i))
-        dialog._footer_layout.addWidget(btn)
     _show_dialog(dialog)
     return dialog
 
@@ -1740,13 +1820,10 @@ def create_danger_dialog(
         modal=modal,
     )
     if cancel_text:
-        cancel_btn = StyledButton(cancel_text, variant="ghost")
+        cancel_btn = dialog.add_footer_button(cancel_text, variant="secondary")
         cancel_btn.clicked.connect(lambda: dialog.close_dialog(0))
-        dialog._footer_layout.addWidget(cancel_btn)
-    # Web CSS: .dialog-danger .dialog-footer .btn-primary { background: #ef4444; }
-    confirm_btn = StyledButton(confirm_text, variant="danger")
+    confirm_btn = dialog.add_footer_button(confirm_text, variant="danger")
     confirm_btn.clicked.connect(lambda: dialog.close_dialog(1))
-    dialog._footer_layout.addWidget(confirm_btn)
     _show_dialog(dialog)
     return dialog
 
@@ -1776,27 +1853,23 @@ def create_input_dialog(
         modal: True 时以自定义模态遮挡宿主窗口。
     """
     body = QWidget()
-    register_widget_qss(body,("background: transparent;"))
+    register_widget_qss(body, "background: transparent;")
     body_layout = QVBoxLayout(body)
     body_layout.setContentsMargins(0, 0, 0, 0)
-    body_layout.setSpacing(0)
+    body_layout.setSpacing(12)
 
     msg_label = QLabel(message)
-    register_widget_qss(msg_label,(
-        f"font-size: 13.5px; color: {tm.qss_color(tm.text_secondary)}; background: transparent;"
-    ))
+    msg_label.setWordWrap(True)
+    msg_label.setFont(styled_font(DIALOG_BODY_FONT_PX))
+    register_widget_qss(
+        msg_label,
+        f"font-size: {DIALOG_BODY_FONT_PX}px; color: {tm.qss_color(tm.text_secondary)}; background: transparent;",
+    )
     body_layout.addWidget(msg_label)
 
-    # Web CSS: .dialog-input { margin-top: 12px; width: 100%; }
-    input_field = QLineEdit()
+    # 复用项目 StyledLineEdit（继承 QLineEdit，保持全部接口与键盘测试兼容）
+    input_field = StyledLineEdit(size="default")
     input_field.setPlaceholderText(placeholder)
-    register_widget_qss(input_field,(f"""
-        QLineEdit {{
-            background-color: {tm.surface.name()}; border: 1px solid {tm.qss_color(tm.control_border)}; border-radius: 6px;
-            padding: 8px 12px; font-size: 13px; color: {tm.text.name()}; margin-top: 12px;
-        }}
-        QLineEdit:focus {{ border-color: {tm.accent.name()}; }}
-    """))
     body_layout.addWidget(input_field)
 
     dialog = StyledDialog(
@@ -1810,12 +1883,10 @@ def create_input_dialog(
     dialog._input_field = input_field
 
     if cancel_text:
-        cancel_btn = StyledButton(cancel_text, variant="ghost")
+        cancel_btn = dialog.add_footer_button(cancel_text, variant="secondary")
         cancel_btn.clicked.connect(lambda: dialog.close_dialog(0))
-        dialog._footer_layout.addWidget(cancel_btn)
-    confirm_btn = StyledButton(confirm_text, variant="primary")
+    confirm_btn = dialog.add_footer_button(confirm_text, variant="primary")
     confirm_btn.clicked.connect(lambda: dialog.close_dialog(1))
-    dialog._footer_layout.addWidget(confirm_btn)
     _show_dialog(dialog)
     return dialog
 
@@ -1888,7 +1959,7 @@ class StyledProgressDialog(StyledDialog):
         self._cancel_button: Optional[StyledButton] = None
         if cancel_text:
             self._cancel_button = self.add_footer_button(
-                cancel_text, variant="ghost"
+                cancel_text, variant="secondary"
             )
             self._cancel_button.clicked.connect(lambda: self.close_dialog(0))
 

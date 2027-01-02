@@ -113,15 +113,16 @@ class FloatingPanel(QWidget):
         w, h = self.width(), self.height()
         r = self._radius
 
-        # 背景（浅色用更实的浅色板，保证浮层与窗口的分层）
+        # 背景（浅色采用清亮高透白底，与 WinUI 3 弹窗/菜单族统一）
         p.setPen(Qt.NoPen)
-        p.setBrush(tm.alpha_of(tm.surface, 85))
+        is_dark = tm.is_dark_theme()
+        p.setBrush(tm.alpha_of(tm.surface, 85) if is_dark else tm.alpha_of(tm.white, 94))
         p.drawRoundedRect(QRectF(0, 0, w, h), r, r)
 
         # 边框
         p.setPen(
             QPen(
-                tm.alpha_of(tm.mid if tm.is_dark_theme() else tm.text, 30),
+                tm.alpha_of(tm.mid, 30) if is_dark else tm.alpha_of(tm.text, 12),
                 1,
             )
         )

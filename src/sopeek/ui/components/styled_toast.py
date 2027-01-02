@@ -385,7 +385,7 @@ class StyledToast(QWidget):
             dark = tm.is_dark_theme()
 
             # 预烘焙柔和阴影（无 QGraphicsDropShadowEffect）
-            shadow_color = QColor(0, 0, 0, 88 if dark else 34)
+            shadow_color = QColor(0, 0, 0, 88 if dark else 26)
             shadow_pix = render_soft_shadow(
                 int(round(card.width())),
                 int(round(card.height())),
@@ -402,10 +402,9 @@ class StyledToast(QWidget):
                     shadow_pix,
                 )
 
-            # 主卡片底色：较高不透明度保证在列表/网格内容上方清晰可读
-            fill = tm.alpha_of(tm.surface, 94 if dark else 97)
-            border_base = tm.mid if dark else tm.text
-            border = tm.alpha_of(border_base, 26 if dark else 18)
+            # 主卡片底色：深色维持 surface 94%；浅色与 StyledDialog/菜单族统一为清亮高透白 + 12% 细边
+            fill = tm.alpha_of(tm.surface, 94) if dark else tm.alpha_of(tm.white, 96)
+            border = tm.alpha_of(tm.mid, 26) if dark else tm.alpha_of(tm.text, 12)
 
             painter.setPen(QPen(border, 1.0))
             painter.setBrush(fill)

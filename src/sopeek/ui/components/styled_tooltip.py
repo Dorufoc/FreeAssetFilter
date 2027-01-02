@@ -297,8 +297,11 @@ class StyledTooltip(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        bubble_bg = tm.alpha_of(tm.surface, 90)
-        # 浅色气泡在白底窗口上需要更清晰的边缘（mid 40% ≈1.5:1 → text 低透明）
+        bubble_bg = (
+            tm.alpha_of(tm.surface, 90) if tm.is_dark_theme()
+            else tm.alpha_of(tm.white, 96)
+        )
+        # 浅色气泡在浅灰/白底窗口上使用统一的 12% 柔和细边
         bubble_border = (
             tm.alpha_of(tm.mid, 40) if tm.is_dark_theme()
             else tm.alpha_of(tm.text, 12)
@@ -712,7 +715,7 @@ class WinUITooltipPopup(QWidget):
             bubble_border = tm.alpha_of(tm.mid, 45)
         else:
             bubble_bg = tm.alpha_of(tm.white, 96)
-            bubble_border = tm.alpha_of(tm.text, 14)
+            bubble_border = tm.alpha_of(tm.text, 12)
 
         painter.setPen(QPen(bubble_border, 1.0))
         painter.setBrush(bubble_bg)

@@ -64,6 +64,7 @@ def close_top_drawer() -> bool:
 from theme import tm
 from components.paint_utils import render_soft_shadow, shadow_padding
 from components.styled_icon_button import StyledIconButton
+from components.styled_lineedit import styled_font
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
 
 SIZE_CONFIG: dict[str, dict[str, int]] = {
@@ -96,8 +97,8 @@ class _DrawerBackdrop(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._backdrop_opacity: float = 0.0
-        self._fill_base = tm.alpha_of(tm.black, 60)
-        self._glow_color = tm.with_alpha(tm.black, 112)
+        self._fill_base = tm.alpha_of(tm.black, 60 if tm.is_dark_theme() else 36)
+        self._glow_color = tm.with_alpha(tm.black, 112 if tm.is_dark_theme() else 64)
         self._panel: Optional[QWidget] = None
 
     def set_panel(self, panel: QWidget) -> None:
@@ -217,8 +218,13 @@ class StyledDrawer(QWidget):
             "left": f"border-right: 1px solid {_border_clr};",
             "top": f"border-bottom: 1px solid {_border_clr};",
         }
+        _panel_bg = (
+            tm.surface.name()
+            if tm.is_dark_theme()
+            else tm.qss_color(tm.alpha_of(tm.white, 96))
+        )
         register_widget_qss(self._panel,(
-            f"#DrawerPanel {{ background-color: {tm.surface.name()}; {_border_map.get(self._orientation, '')}}}"
+            f"#DrawerPanel {{ background-color: {_panel_bg}; {_border_map.get(self._orientation, '')}}}"
         ))
 
         # Panel edge glow is painted by the backdrop around the panel's
@@ -303,7 +309,7 @@ class StyledDrawer(QWidget):
 
         if title:
             label = QLabel(title)
-            font = QFont("Microsoft YaHei UI", 16)
+            font = styled_font(16)
             font.setWeight(QFont.Weight.DemiBold)
             label.setFont(font)
             register_widget_qss(label,(f"color: {tm.text.name()}; background: transparent; border: none;"))

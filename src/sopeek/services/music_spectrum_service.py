@@ -570,6 +570,31 @@ class MusicSpectrumService(BaseService):
             return None, buffer
 
         frame_count = (buffer.size - FFT_SIZE) // HOP_SIZE + 1
+
+        # 优先走 Rust spk_core 折叠实数 FFT + rayon 并行快路径；
+        # 若有取消信号或 DLL 不可用/失败，自动回退下方原有 NumPy 路径。
+        if cancel_event is None or not cancel_event.is_set():
+            try:
+                from sopeek.core.native.bridges.spk_core_bridge import (
+                    get_spk_core_bridge,
+                )
+
+                bridge = get_spk_core_bridge()
+                if bridge is not None:
+                    pcm_c = np.ascontiguousarray(buffer, dtype=np.float32)
+                    output_native = np.empty((frame_count, BAND_COUNT), dtype=np.float16)
+                    produced = bridge.analyze_spectrum(
+                        int(pcm_c.ctypes.data),
+                        int(pcm_c.size),
+                        int(output_native.ctypes.data),
+                        int(frame_count),
+                    )
+                    if produced is not None and produced == frame_count:
+                        consumed = frame_count * HOP_SIZE
+                        return output_native, buffer[consumed:]
+            except Exception:  # noqa: BLE001 - FFI 异常安全回退 NumPy
+                pass
+
         frames = np.lib.stride_tricks.sliding_window_view(buffer, FFT_SIZE)[
             ::HOP_SIZE
         ][:frame_count]

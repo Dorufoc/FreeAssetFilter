@@ -135,9 +135,62 @@ class LUTPreviewGenerator:
         # 优先使用 C++ 实现
         if _cpp_available():
             return self._generate_preview_cpp(lut_file_path, output_size, cache_path)
-        
+
+        # 次优使用 Rust spk_core 并行实现（解析 + 1D/3D LUT 应用一步完成）；
+        # 不可用或失败时回退到原有 Python/NumPy 实现。
+        rust_pixmap = self._generate_preview_rust(lut_file_path, output_size, cache_path)
+        if rust_pixmap is not None:
+            return rust_pixmap
+
         # 回退到 Python 实现
         return self._generate_preview_python(lut_file_path, output_size, cache_path)
+
+    def _generate_preview_rust(
+        self,
+        lut_file_path: str,
+        output_size: Tuple[int, int],
+        cache_path: Optional[str],
+    ) -> Optional[QPixmap]:
+        """使用 Rust ``spk_core`` 并行解析并应用 ``.cube`` LUT 生成预览。"""
+        try:
+            from sopeek.core.native.bridges.spk_core_bridge import get_spk_core_bridge
+
+            bridge = get_spk_core_bridge()
+            if bridge is None:
+                return None
+            if self._reference_image is None and not self.load_reference_image():
+                return None
+            size_key = output_size
+            if size_key not in self._reference_image_scaled:
+                self._reference_image_scaled[size_key] = np.ascontiguousarray(
+                    np.array(
+                        self._reference_image.resize(size_key, Image.Resampling.LANCZOS),
+                        dtype=np.uint8,
+                    )
+                )
+            src_arr = np.ascontiguousarray(self._reference_image_scaled[size_key], dtype=np.uint8)
+            h, w, c = src_arr.shape
+            if c != 3:
+                return None
+            dst_arr = np.empty_like(src_arr)
+            ok = bridge.apply_cube_lut_file_u8(
+                lut_file_path,
+                int(src_arr.ctypes.data),
+                int(dst_arr.ctypes.data),
+                int(w * h),
+            )
+            if not ok:
+                return None
+            qimage = QImage(dst_arr.data, w, h, w * 3, QImage.Format_RGB888).copy()
+            pixmap = QPixmap.fromImage(qimage)
+            if pixmap.isNull():
+                return None
+            if cache_path:
+                pixmap.save(cache_path, "PNG")
+            return pixmap
+        except Exception as e:  # noqa: BLE001 - FFI/编码异常安全回退 Python
+            warning(f"Rust 预览生成失败，回退Python: {e}")
+            return None
     
     def _generate_preview_cpp(self, lut_file_path: str,
                              output_size: Tuple[int, int],
@@ -299,7 +352,26 @@ class LUTPreviewGenerator:
             输出图像数组 (H, W, 3), float32, [0, 1]
         """
         size = parser.lut_size
-        lut_data = np.array(parser.data, dtype=np.float32)  # (size^3, 3)
+        lut_data = np.ascontiguousarray(parser.data, dtype=np.float32)  # (size^3, 3)
+
+        # 优先走 Rust spk_core 并行三线性插值快路径；不可用/失败则回退 NumPy。
+        try:
+            from sopeek.core.native.bridges.spk_core_bridge import get_spk_core_bridge
+
+            bridge = get_spk_core_bridge()
+            if bridge is not None:
+                src_c = np.ascontiguousarray(img_array, dtype=np.float32)
+                dst_c = np.empty_like(src_c)
+                if bridge.apply_3d_lut_f32(
+                    int(src_c.ctypes.data),
+                    int(dst_c.ctypes.data),
+                    int(src_c.shape[0] * src_c.shape[1]),
+                    int(lut_data.ctypes.data),
+                    int(size),
+                ):
+                    return dst_c
+        except Exception:  # noqa: BLE001
+            pass
 
         # 映射到 LUT 网格坐标
         coords = img_array * (size - 1)  # (H, W, 3)

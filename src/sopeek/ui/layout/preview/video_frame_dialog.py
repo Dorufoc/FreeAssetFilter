@@ -226,8 +226,8 @@ class VideoFrameExportDialog(StyledDialog):
             self._options_panel,
             f"""
             QFrame#VideoFrameOptionsPanel {{
-                background-color: {tm.qss_color(tm.alpha_of(tm.fill, 45))};
-                border: 1px solid {tm.qss_color(tm.alpha_of(tm.card_border, 70))};
+                background-color: {tm.qss_color(tm.alpha_of(tm.fill, 45) if tm.is_dark_theme() else tm.subtle_fill)};
+                border: 1px solid {tm.qss_color(tm.alpha_of(tm.card_border, 70) if tm.is_dark_theme() else tm.card_border)};
                 border-radius: 8px;
             }}
             """,

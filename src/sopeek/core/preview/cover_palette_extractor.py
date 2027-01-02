@@ -1000,30 +1000,63 @@ def extract_palette_from_qimage(image: QImage) -> list[QColor]:
     if image is None or image.isNull():
         return []
 
-    scaled = image.scaled(
-        _SAMPLE_SIZE,
-        _SAMPLE_SIZE,
-        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-        Qt.TransformationMode.SmoothTransformation,
-    )
-    if scaled.isNull():
-        return []
+    if image.width() == _SAMPLE_SIZE and image.height() == _SAMPLE_SIZE:
+        cropped = image
+    else:
+        scaled = image.scaled(
+            _SAMPLE_SIZE,
+            _SAMPLE_SIZE,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        if scaled.isNull():
+            return []
 
-    crop_x = max(0, (scaled.width() - _SAMPLE_SIZE) // 2)
-    crop_y = max(0, (scaled.height() - _SAMPLE_SIZE) // 2)
-    cropped = scaled.copy(
-        crop_x,
-        crop_y,
-        min(_SAMPLE_SIZE, scaled.width()),
-        min(_SAMPLE_SIZE, scaled.height()),
+        crop_x = max(0, (scaled.width() - _SAMPLE_SIZE) // 2)
+        crop_y = max(0, (scaled.height() - _SAMPLE_SIZE) // 2)
+        cropped = scaled.copy(
+            crop_x,
+            crop_y,
+            min(_SAMPLE_SIZE, scaled.width()),
+            min(_SAMPLE_SIZE, scaled.height()),
+        )
+    rgba = (
+        cropped
+        if cropped.format() == QImage.Format.Format_RGBA8888
+        else cropped.convertToFormat(QImage.Format.Format_RGBA8888)
     )
-    rgba = cropped.convertToFormat(QImage.Format.Format_RGBA8888)
     w, h = rgba.width(), rgba.height()
     if w <= 0 or h <= 0:
         return []
 
     stride = rgba.bytesPerLine()
     buf = np.frombuffer(rgba.constBits(), dtype=np.uint8)
+
+    # 优先走 Rust spk_core 确定性 OKLab 聚类与雕塑快路径；
+    # 不可用或全透明/失败时无感回退下面原有 Python/NumPy 路径。
+    try:
+        from sopeek.core.native.bridges.spk_core_bridge import get_spk_core_bridge
+
+        bridge = get_spk_core_bridge()
+        if bridge is not None and w <= _SAMPLE_SIZE and h <= _SAMPLE_SIZE:
+            native_rgb15 = bridge.extract_cover_palette(
+                int(buf.ctypes.data),
+                int(w),
+                int(h),
+                int(stride),
+            )
+            if native_rgb15 is not None and len(native_rgb15) == 15:
+                return [
+                    QColor(
+                        native_rgb15[i * 3],
+                        native_rgb15[i * 3 + 1],
+                        native_rgb15[i * 3 + 2],
+                    )
+                    for i in range(5)
+                ]
+    except Exception:  # noqa: BLE001 - 原生层异常一律回退 Python 实现
+        pass
+
     rows = buf[: h * stride].reshape(h, stride)
     arr = rows[:, : w * 4].reshape(h, w, 4)
 

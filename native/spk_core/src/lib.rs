@@ -78,6 +78,18 @@ mod frameclock;
 /// 启动加载圆环（独立 Win32 线程 + GDI+，见 [`loading_ring`] 模块文档）。
 mod loading_ring;
 
+/// 极光背景静态 CPU 渲染器（`spk_render_aurora_frame`）。
+mod aurora;
+
+/// `.cube` 1D/3D LUT 解析与并行三线性插值引擎（`spk_apply_cube_lut_file_u8` / `spk_apply_3d_lut_f32`）。
+mod lut;
+
+/// 音乐频谱 STFT + 对数频带聚合引擎（`spk_analyze_spectrum`）。
+mod spectrum;
+
+/// 封面主导色提取与 5 色流体角色雕塑（`spk_extract_cover_palette`）。
+mod palette;
+
 // ---------------------------------------------------------------------------
 // 状态码（与 thumbnail_rust 语义对齐）
 // ---------------------------------------------------------------------------
