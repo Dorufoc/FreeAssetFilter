@@ -20,7 +20,7 @@ import math
 import time
 from dataclasses import dataclass
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -32,7 +32,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from sopeek._paths import icons_dir
 from sopeek.core.managers.heartbeat_manager import HeartbeatManager
@@ -408,6 +408,7 @@ class StyledMusicInfoPanel(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
 
         self._apply_scale()
 
@@ -668,11 +669,36 @@ class StyledMusicInfoPanel(QWidget):
     # 自适应缩放与排版计算
     # ------------------------------------------------------------------
 
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        """不向父布局传递硬性最小尺寸，防止小预览区时反向挤压主窗口比例。"""
+        return QSize(0, 0)
+
     def eventFilter(self, watched, event) -> bool:
-        """父控件（音频区域）尺寸变化时重新计算封面/字号与布局模式。"""
-        if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
+        """父控件（音频区域）尺寸变化时重新计算封面/字号与居中位置。"""
+        if watched is self.parentWidget() and event.type() in (
+            QEvent.Type.Resize,
+            QEvent.Type.Show,
+        ):
             self._apply_reference_size(watched.width(), watched.height())
+            self._recenter_in_parent()
         return super().eventFilter(watched, event)
+
+    def _recenter_in_parent(self) -> None:
+        """当作为浮动覆盖子控件挂载时，在父控件内保持居中定位。"""
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        pw = parent.width()
+        ph = parent.height()
+        if pw <= 0 or ph <= 0:
+            return
+        layout = parent.layout()
+        if layout is not None and layout.indexOf(self) != -1:
+            return
+        x = (pw - self.width()) // 2
+        y = (ph - self.height()) // 2
+        if self.x() != x or self.y() != y:
+            self.move(x, y)
 
     def _apply_reference_size(self, width: int, height: int) -> None:
         if width <= 0 or height <= 0:
@@ -688,25 +714,32 @@ class StyledMusicInfoPanel(QWidget):
         if portrait:
             cover = min(cover, width * 0.62)
         cover_px = int(round(max(self._COVER_MIN_PX, min(self._COVER_MAX_PX, cover))))
-        shadow_pad = max(16, min(42, int(round(cover_px * 0.16))))
+        # 极端小预览区时允许封面进一步缩小，避免面板尺寸超出父容器
+        cover_px = max(16, min(cover_px, max(16, short_side - 16)))
+        shadow_pad = max(4, min(42, int(round(cover_px * 0.16))))
 
         if portrait:
-            panel_width = max(cover_px + 2 * shadow_pad, int(width * 0.88))
-            text_width = max(80, panel_width - 2 * shadow_pad)
-            v_gap = max(10, int(round(cover_px * self._V_SPACING_PER_COVER)))
-            text_block_h = max(72, int(round(cover_px * 0.74)))
-            panel_height = min(
-                int(height * 0.92),
-                shadow_pad + cover_px + v_gap + text_block_h + shadow_pad,
+            raw_w = max(cover_px + 2 * shadow_pad, int(width * 0.88))
+            panel_width = max(1, min(width, raw_w))
+            text_width = max(1, panel_width - 2 * shadow_pad)
+            v_gap = max(6, int(round(cover_px * self._V_SPACING_PER_COVER)))
+            text_block_h = max(40, int(round(cover_px * 0.74)))
+            panel_height = max(
+                1,
+                min(
+                    height,
+                    int(height * 0.92),
+                    shadow_pad + cover_px + v_gap + text_block_h + shadow_pad,
+                ),
             )
         else:
-            h_spacing = max(16, int(round(cover_px * self._H_SPACING_PER_COVER)))
+            h_spacing = max(8, int(round(cover_px * self._H_SPACING_PER_COVER)))
             ideal_w = int(round(cover_px * self._PANEL_WIDTH_PER_COVER)) + 2 * shadow_pad
-            max_w = int(width * 0.82)
+            max_w = max(1, min(width, int(width * 0.82)))
             min_w = cover_px + h_spacing + 2 * shadow_pad + 88
-            panel_width = max(min(min_w, max_w), min(ideal_w, max_w))
-            text_width = max(48, panel_width - cover_px - h_spacing - 2 * shadow_pad)
-            panel_height = cover_px + 2 * shadow_pad
+            panel_width = max(1, min(width, max(min(min_w, max_w), min(ideal_w, max_w))))
+            text_width = max(1, panel_width - cover_px - h_spacing - 2 * shadow_pad)
+            panel_height = max(1, min(height, cover_px + 2 * shadow_pad))
 
         new_state = (cover_px, shadow_pad, portrait, panel_width, panel_height, text_width)
         old_state = (
@@ -758,7 +791,8 @@ class StyledMusicInfoPanel(QWidget):
         self._album_font.setPixelSize(album_px)
         self._album_font.setWeight(QFont.Weight.Normal)
 
-        self.setFixedSize(max(1, self._panel_width), max(1, self._panel_height))
+        self.resize(max(1, self._panel_width), max(1, self._panel_height))
+        self._recenter_in_parent()
 
         self._load_placeholder()
         self._rebuild_baked_cover()

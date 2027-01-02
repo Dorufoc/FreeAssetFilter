@@ -136,6 +136,12 @@ class StyledScrollBar(QScrollBar):
 
     #: 滑块长度变化补间动画时长（ms）
     _HANDLE_LENGTH_ANIM_MS: int = 220
+    #: 防抖结算时滑块定位变化过渡动画时长（ms）
+    _HANDLE_POS_ANIM_MS: int = 160
+    #: 短时反复重算滚动范围时的尾沿防抖窗口（ms）
+    _HANDLE_LENGTH_DEBOUNCE_MS: int = 110
+    #: 两次范围变更间隔小于此值时判定为高频抖动，进入暂缓循环等待
+    _HANDLE_BURST_HOLD_MS: int = 110
     #: 边界极限弹性状态下，滑块最大压缩比例（保留至少 52% 长度，避免细到不可见）
     _OVERSCROLL_MAX_SQUASH: float = 0.48
     #: 正常状态下滑块最小像素长度
@@ -177,6 +183,31 @@ class StyledScrollBar(QScrollBar):
         self._handle_length_anim = QPropertyAnimation(self, b"anim_handle_length")
         self._handle_length_anim.setEasingCurve(QEasingCurve.OutCubic)
         self._handle_length_anim.setDuration(self._HANDLE_LENGTH_ANIM_MS)
+
+        # ── 范围反复重算防抖（前导响应 + 高频暂缓 + 交互立即刷新 + 尾沿过渡）──
+        # 1) 空闲后首次变化立即平滑补间；
+        # 2) 短时高频连续触发时进入暂缓态，完全冻结视觉长度与归一化位置，
+        #    避免反复停启覆盖导致动画被截断、抖动或漂移；
+        # 3) 暂缓期间若用户拖拽滑块或滚动内容，立即按最新范围刷新一次，
+        #    若之后仍在高频抖动则再次进入暂缓循环等待；
+        # 4) 静默满防抖窗口后，对长度与定位各做一次平滑 OutCubic 过渡落位。
+        self._length_debounce_timer = QTimer(self)
+        self._length_debounce_timer.setSingleShot(True)
+        self._length_debounce_timer.setInterval(self._HANDLE_LENGTH_DEBOUNCE_MS)
+        self._length_debounce_timer.timeout.connect(self._on_handle_length_debounce_timeout)
+        self._last_range_change_ts: float = 0.0
+        self._in_churn: bool = False
+        self._pending_handle_sync: bool = False
+        self._pinned_handle_length: float | None = None
+        self._pinned_norm: float | None = None
+        self._in_range_change: bool = False
+
+        self._anim_handle_norm: float = 0.0
+        self._last_visual_norm: float = 0.0
+        self._has_handle_norm: bool = False
+        self._handle_norm_anim = QPropertyAnimation(self, b"anim_handle_norm")
+        self._handle_norm_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._handle_norm_anim.setDuration(self._HANDLE_POS_ANIM_MS)
 
         # ── 边界弹性压缩状态（与内容边界弹性位移逐帧同步）──
         # > 0 表示内容被拉过顶部/左端（滑块贴顶/贴左压缩）
@@ -220,6 +251,17 @@ class StyledScrollBar(QScrollBar):
         self.update()
 
     anim_handle_length = Property(float, _get_anim_handle_length, _set_anim_handle_length)
+
+    def _get_anim_handle_norm(self) -> float:
+        return self._anim_handle_norm
+
+    def _set_anim_handle_norm(self, val: float) -> None:
+        clamped = max(0.0, min(1.0, float(val)))
+        self._anim_handle_norm = clamped
+        self._last_visual_norm = clamped
+        self.update()
+
+    anim_handle_norm = Property(float, _get_anim_handle_norm, _set_anim_handle_norm)
 
     # ------------------------------------------------------------------
     # Public configuration & elastic overscroll binding
@@ -291,6 +333,185 @@ class StyledScrollBar(QScrollBar):
         ratio = page / total
         min_handle = min(self._MIN_HANDLE_SIZE, track_size)
         return max(min_handle, min(track_size, track_size * ratio))
+
+    def _current_raw_norm(self) -> float:
+        """计算当前真实值对应的归一化滚动位置（0.0–1.0）。"""
+        span = self.maximum() - self.minimum()
+        if span <= 0:
+            return 0.0
+        return max(0.0, min(1.0, (self.value() - self.minimum()) / span))
+
+    def _current_visual_norm(self) -> float:
+        """返回当前绘制使用的归一化滚动位置。"""
+        if self._pinned_norm is not None:
+            return self._pinned_norm
+        if self._handle_norm_anim.state() == QPropertyAnimation.Running:
+            return self._anim_handle_norm
+        return self._current_raw_norm()
+
+    def _animate_norm_from(self, start_norm: float, *, animate: bool) -> None:
+        """将滑块定位从 ``start_norm`` 平滑过渡到当前真实归一化位置。"""
+        target_norm = self._current_raw_norm()
+        self._has_handle_norm = True
+        if (
+            not animate
+            or not self.isVisible()
+            or self._dragging
+            or abs(target_norm - start_norm) < 0.004
+            or not is_animation_enabled("smooth_scrolling", default=True)
+        ):
+            self._handle_norm_anim.stop()
+            self._anim_handle_norm = target_norm
+            self._last_visual_norm = target_norm
+            return
+        self._handle_norm_anim.stop()
+        self._handle_norm_anim.setStartValue(max(0.0, min(1.0, start_norm)))
+        self._handle_norm_anim.setEndValue(target_norm)
+        self._last_visual_norm = max(0.0, min(1.0, start_norm))
+        self._handle_norm_anim.start()
+
+    def _clear_handle_debounce(self, *, stop_timer: bool = True) -> None:
+        """清除滑块防抖锁定状态。"""
+        if stop_timer and self._length_debounce_timer.isActive():
+            self._length_debounce_timer.stop()
+        self._in_churn = False
+        self._last_range_change_ts = 0.0
+        self._pending_handle_sync = False
+        self._pinned_handle_length = None
+        self._pinned_norm = None
+        self._handle_norm_anim.stop()
+        raw = self._current_raw_norm()
+        self._anim_handle_norm = raw
+        self._last_visual_norm = raw
+
+    def _settle_pending_handle(self, *, animate: bool) -> None:
+        """解除暂缓并按最终稳定范围执行一次长度与定位过渡结算。"""
+        prev_norm = (
+            self._pinned_norm
+            if self._pinned_norm is not None
+            else (
+                self._anim_handle_norm
+                if self._has_handle_norm
+                else self._current_raw_norm()
+            )
+        )
+        prev_len = self._pinned_handle_length
+        self._pinned_handle_length = None
+        self._pinned_norm = None
+        self._pending_handle_sync = False
+        if prev_len is not None and prev_len > 0.0:
+            self._anim_handle_length = prev_len
+        if self._ready:
+            self._sync_handle_length(animate=animate)
+            self._animate_norm_from(prev_norm, animate=animate)
+            self.update()
+
+    def flush_for_user_interaction(self, *, animate: bool = False) -> None:
+        """用户在暂缓期间触发交互（拖拽滑块/滚动内容）时立即刷新一次。
+
+        若之后仍持续收到高频范围变更，会重新进入暂缓循环等待。
+        """
+        if not self._ready:
+            return
+        was_pinned = (
+            self._pending_handle_sync
+            or self._pinned_handle_length is not None
+            or self._pinned_norm is not None
+        )
+        if not was_pinned:
+            if self._handle_norm_anim.state() == QPropertyAnimation.Running:
+                self._handle_norm_anim.stop()
+                self._anim_handle_norm = self._current_raw_norm()
+            return
+        # 立即结算一次长度与定位；保留 _last_range_change_ts 并重置观测窗口，
+        # 以便若高频抖动仍在继续，下一次范围变更可再次进入暂缓循环等待。
+        self._in_churn = False
+        self._settle_pending_handle(animate=animate)
+        self._length_debounce_timer.start()
+
+    def notify_user_scroll(self) -> None:
+        """通知滚动条用户主动滚动了关联的内容视图。"""
+        self.flush_for_user_interaction(animate=False)
+
+    def _on_handle_length_debounce_timeout(self) -> None:
+        """防抖窗口静默结束：退出暂缓态并对长度与定位做一次平滑过渡结算。"""
+        pending = self._pending_handle_sync
+        self._in_churn = False
+        if pending and self._ready:
+            self._settle_pending_handle(animate=True)
+        else:
+            self._pinned_handle_length = None
+            self._pinned_norm = None
+
+    def _schedule_handle_length_sync(self) -> None:
+        """范围/步长变化入口：空闲期前导立即响应，高频抖动期完全暂缓等待。"""
+        if not self._ready:
+            return
+        now = time.monotonic()
+        elapsed_ms = (
+            (now - self._last_range_change_ts) * 1000.0
+            if self._last_range_change_ts > 0.0
+            else float("inf")
+        )
+        self._last_range_change_ts = now
+
+        target = self._compute_target_handle_size()
+        # 首次由不可滚变为可滚 / 变为不可滚 / 不可见 / 拖拽中：直接处理不暂缓
+        if (
+            target <= 0.0
+            or not self._has_handle_length
+            or not self.isVisible()
+            or self._dragging
+        ):
+            self._clear_handle_debounce()
+            self._sync_handle_length(animate=True)
+            self._anim_handle_norm = self._current_raw_norm()
+            self._has_handle_norm = True
+            return
+
+        in_burst = (
+            self._in_churn
+            or self._length_debounce_timer.isActive()
+            or elapsed_ms <= self._HANDLE_BURST_HOLD_MS
+        )
+        if not in_burst:
+            # 空闲期首次变化：从变更前的视觉位置前导平滑过渡，并开启防抖观测窗口
+            prev_norm = (
+                self._last_visual_norm
+                if self._has_handle_norm
+                else self._current_raw_norm()
+            )
+            self._pending_handle_sync = False
+            self._sync_handle_length(animate=True)
+            self._animate_norm_from(prev_norm, animate=True)
+            self._length_debounce_timer.start()
+            return
+
+        # 高频抖动期：完全暂缓任何长度和定位刷新，锁定变更前最后一次视觉状态
+        self._in_churn = True
+        if self._pinned_handle_length is None:
+            self._pinned_handle_length = (
+                self._anim_handle_length
+                if self._anim_handle_length > 0.0
+                else self._compute_target_handle_size()
+            )
+        if self._handle_length_anim.state() == QPropertyAnimation.Running:
+            self._handle_length_anim.stop()
+        if self._pinned_norm is None:
+            self._pinned_norm = (
+                self._anim_handle_norm
+                if self._handle_norm_anim.state() == QPropertyAnimation.Running
+                else (
+                    self._last_visual_norm
+                    if self._has_handle_norm
+                    else self._current_raw_norm()
+                )
+            )
+        if self._handle_norm_anim.state() == QPropertyAnimation.Running:
+            self._handle_norm_anim.stop()
+            self._anim_handle_norm = self._pinned_norm
+        self._pending_handle_sync = True
+        self._length_debounce_timer.start()
 
     def _sync_handle_length(self, *, animate: bool) -> None:
         """同步滑块目标长度；条目数变化触发非线性补间，首次出现或容器缩放直接贴齐。"""
@@ -376,21 +597,37 @@ class StyledScrollBar(QScrollBar):
             self._sync_handle_length(animate=False)
 
         min_handle = min(self._MIN_HANDLE_SIZE, track_size)
-        base_len = self._anim_handle_length
+        base_len = (
+            self._pinned_handle_length
+            if self._pinned_handle_length is not None and self._pinned_handle_length > 0.0
+            else self._anim_handle_length
+        )
         if base_len <= 0.0:
             base_len = self._compute_target_handle_size()
         base_len = max(min_handle, min(track_size, base_len))
         return self._apply_overscroll_compression(base_len, track_size)
 
     def sliderChange(self, change: QAbstractSlider.SliderChange) -> None:
-        super().sliderChange(change)
-        if not getattr(self, "_ready", False):
-            return
-        if change in (
+        is_range_change = change in (
             QAbstractSlider.SliderRangeChange,
             QAbstractSlider.SliderStepsChange,
-        ):
-            self._sync_handle_length(animate=True)
+        )
+        if is_range_change:
+            self._in_range_change = True
+        try:
+            super().sliderChange(change)
+        finally:
+            if is_range_change:
+                self._in_range_change = False
+        if not getattr(self, "_ready", False):
+            return
+        if is_range_change:
+            self._schedule_handle_length_sync()
+        elif change == QAbstractSlider.SliderValueChange and not self._in_range_change:
+            # 用户主动滚动（非范围变更夹紧引起）立即刷新一次并更新最近视觉位置
+            self.flush_for_user_interaction(animate=False)
+            self._last_visual_norm = self._current_raw_norm()
+            self._has_handle_norm = True
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -399,6 +636,7 @@ class StyledScrollBar(QScrollBar):
         track_size = self._track_size()
         if track_size <= 0.0:
             return
+        self._clear_handle_debounce()
         if self._handle_length_anim.state() == QPropertyAnimation.Running and self._last_track_size > 0.0:
             # 正在长度补间时遇到容器缩放：按比例重映射当前值与目标值，不中断平滑感
             scale = track_size / self._last_track_size
@@ -410,9 +648,11 @@ class StyledScrollBar(QScrollBar):
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
-        if getattr(self, "_ready", False) and self.maximum() <= self.minimum():
-            self._handle_length_anim.stop()
-            self._has_handle_length = False
+        if getattr(self, "_ready", False):
+            self._clear_handle_debounce()
+            if self.maximum() <= self.minimum():
+                self._handle_length_anim.stop()
+                self._has_handle_length = False
 
     # ------------------------------------------------------------------
     # Handle geometry helpers
@@ -441,9 +681,9 @@ class StyledScrollBar(QScrollBar):
         handle_range = max(0.0, track_size - handle_size)
         thickness = self._anim_thickness
 
-        norm = (self.value() - self.minimum()) / max(1, span)
-        norm = max(0.0, min(1.0, norm))
-        pos = handle_range * norm
+        norm = self._current_visual_norm()
+        self._last_visual_norm = norm
+        pos = max(0.0, min(handle_range, handle_range * norm))
 
         if self.orientation() == Qt.Vertical:
             x = self.width() - thickness - self._padding
@@ -521,6 +761,8 @@ class StyledScrollBar(QScrollBar):
             super().mousePressEvent(event)
             return
         if event.button() == Qt.LeftButton:
+            # 暂缓期间用户点击/长按拖拽滑块：立即刷新一次最新长度与定位
+            self.flush_for_user_interaction(animate=False)
             handle_rect = self._get_handle_rect()
             # 命中热区适当放宽横向/纵向便于抓握细长滑块
             hit_rect = handle_rect.adjusted(-4.0, -2.0, 4.0, 2.0)
@@ -1789,6 +2031,10 @@ class _WheelSmoothScrollFilter(QObject):
         scrollbar = self._resolve_scrollbar(orientation)
         if scrollbar is None:
             return False
+
+        # 用户主动滚动布局：若滚动条正处于高频范围重算暂缓期，立即刷新一次
+        if isinstance(scrollbar, StyledScrollBar):
+            scrollbar.notify_user_scroll()
 
         if raw_delta == 0.0 and phase != Qt.ScrollBegin:
             return False

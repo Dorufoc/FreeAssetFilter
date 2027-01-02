@@ -2108,12 +2108,7 @@ class StyledPlayerBar(QWidget):
         prog_layout.setSpacing(8)
 
         # Current time
-        time_color = tm.qss_color(tm.text_secondary)
         self._time_current = QLabel(self._current_time)
-        register_widget_qss(self._time_current,(
-            f"color: {time_color}; font-size: 12px; font-family: 'Consolas', 'Courier New', monospace;"
-            "background: transparent; min-width: 40px;"
-        ))
         self._time_current.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         # Progress slider（自适应宽度）
@@ -2124,11 +2119,8 @@ class StyledPlayerBar(QWidget):
 
         # Total time
         self._time_total = QLabel(self._total_time)
-        register_widget_qss(self._time_total,(
-            f"color: {time_color}; font-size: 12px; font-family: 'Consolas', 'Courier New', monospace;"
-            "background: transparent; min-width: 40px;"
-        ))
         self._time_total.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self._apply_time_label_styles()
 
         prog_layout.addWidget(self._time_current)
         prog_layout.addWidget(self._progress_slider, stretch=1)  # 滑动条自适应拉伸
@@ -2428,8 +2420,21 @@ class StyledPlayerBar(QWidget):
         if exclude != "settings" and self._settings_popup and self._settings_popup.isVisible():
             self._settings_popup.close_animated()
 
+    def _apply_time_label_styles(self) -> None:
+        """按当前主题色刷新播放进度条两端的时间标签样式。"""
+        from shiboken6 import isValid as _isValid
+        time_color = tm.qss_color(tm.text_secondary)
+        qss = (
+            f"color: {time_color}; font-size: 12px; font-family: 'Consolas', 'Courier New', monospace;"
+            "background: transparent; min-width: 40px;"
+        )
+        for label in (getattr(self, "_time_current", None), getattr(self, "_time_total", None)):
+            if label is not None and _isValid(label):
+                register_widget_qss(label, qss)
+                label.update()
+
     def _on_theme_changed_icons(self):
-        """Theme changed → clear SVG caches and repaint all StyledButtons"""
+        """Theme changed → clear SVG caches, repaint buttons and refresh time label colors."""
         from shiboken6 import isValid as _isValid
         if not _isValid(self):
             return
@@ -2437,6 +2442,7 @@ class StyledPlayerBar(QWidget):
             if _isValid(btn):
                 btn._svg_content_cache.clear()
                 btn.update()
+        self._apply_time_label_styles()
 
     # ── Event overrides ───────────────────────────────────────
 

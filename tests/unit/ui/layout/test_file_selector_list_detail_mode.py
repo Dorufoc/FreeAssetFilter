@@ -448,13 +448,15 @@ def test_toggle_card_to_list_updates_visual_rect_without_refresh(
     card_hint = selector._card_delegate.sizeHint(QStyleOptionViewItem(), idx0)
     assert card_rect.size() == card_hint
 
-    # card -> list：无需刷新，visualRect 宽度必须立即等于列表全宽（而非滞留 card_rect.width()）
+    # card -> list：无需刷新，visualRect 宽度必须立即等于列表实际可视宽度（不溢出视口）
     selector._toggle_view_mode()
     QTest.qWait(30)
     qapp.processEvents()
     list_rect = selector._file_list.visualRect(idx0)
     list_hint = selector._card_delegate.sizeHint(QStyleOptionViewItem(), idx0)
-    assert list_hint.width() == max(200, selector._file_list.width())
+    viewport_w = selector._file_list.viewport().width()
+    assert list_hint.width() == viewport_w
+    assert list_hint.width() <= viewport_w
     assert list_rect.width() == list_hint.width()
     assert list_rect.height() == list_hint.height()
 

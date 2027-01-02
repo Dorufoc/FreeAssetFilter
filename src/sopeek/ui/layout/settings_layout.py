@@ -887,6 +887,11 @@ class AppearanceSettingsPage(QWidget):
         self._audio_fps_updating: bool = False
         self._audio_fps_row: SettingsRow | None = None
         self._audio_fps_combo: StyledComboBox | None = None
+        # 流体背景失焦自动暂停（默认 False 不暂停，初值在 _build_ui 中从暂存缓存覆盖）
+        self._fluid_pause_on_blur: bool = False
+        self._fluid_pause_on_blur_updating: bool = False
+        self._fluid_pause_on_blur_row: SettingsRow | None = None
+        self._fluid_pause_on_blur_toggle: StyledToggle | None = None
         # 缩略图右下角类型角标开关（初值在 _build_ui 中从暂存缓存覆盖）
         self._show_thumbnail_type_badge: bool = True
         self._thumbnail_badge_row: SettingsRow | None = None
@@ -1024,6 +1029,10 @@ class AppearanceSettingsPage(QWidget):
             _raw_audio_fps
             if _raw_audio_fps in self.AUDIO_FPS_MODES
             else "auto"
+        )
+        _raw_fluid_pause = saved_bg.get("fluid_pause_on_blur", False)
+        self._fluid_pause_on_blur = (
+            _raw_fluid_pause if isinstance(_raw_fluid_pause, bool) else False
         )
 
         # ── 分组 2：窗口背景（简约 / 云母 / 亚克力 / 图像） ──
@@ -1174,6 +1183,20 @@ class AppearanceSettingsPage(QWidget):
         )
         self._audio_fps_row.set_control(self._audio_fps_combo)
         bg_group.addWidget(self._audio_fps_row)
+
+        # 动态背景（流体与极光）失焦自动暂停（仅流体/极光背景可见，默认关闭不暂停）
+        self._fluid_pause_on_blur_row = SettingsRow(
+            title="失焦时暂停动态背景",
+            description="窗口失去焦点后自动暂停流体与极光背景动画以降低功耗",
+        )
+        self._fluid_pause_on_blur_toggle = StyledToggle(
+            checked=self._fluid_pause_on_blur, size="default"
+        )
+        self._fluid_pause_on_blur_toggle.toggled.connect(
+            self._on_fluid_pause_on_blur_toggled
+        )
+        self._fluid_pause_on_blur_row.set_control(self._fluid_pause_on_blur_toggle)
+        bg_group.addWidget(self._fluid_pause_on_blur_row)
 
         # 缩略图右下角类型角标开关（默认开启，属外观即时预览项）
         _raw_thumb_badge = self._staging_cache.get(
@@ -1329,8 +1352,20 @@ class AppearanceSettingsPage(QWidget):
             "transparency": self._bg_transparency,
             "audio_effect": self._audio_effect,
             "audio_fps": self._audio_fps,
+            "fluid_pause_on_blur": self._fluid_pause_on_blur,
         })
         self._update_bg_ui_state()
+        self.appearance_changed.emit()
+
+    def _on_fluid_pause_on_blur_toggled(self, checked: bool) -> None:
+        """流体背景失焦自动暂停开关切换处理（仅写入暂存并触发实时预览）。"""
+        if self._fluid_pause_on_blur_updating:
+            return
+        value = bool(checked)
+        if value == self._fluid_pause_on_blur:
+            return
+        self._fluid_pause_on_blur = value
+        self._stage_background_settings(self._bg_mode)
         self.appearance_changed.emit()
 
     def _on_thumbnail_badge_toggled(self, checked: bool) -> None:
@@ -1520,6 +1555,7 @@ class AppearanceSettingsPage(QWidget):
             "transparency": self._bg_transparency,
             "audio_effect": self._audio_effect,
             "audio_fps": self._audio_fps,
+            "fluid_pause_on_blur": self._fluid_pause_on_blur,
         })
         self._update_bg_ui_state()
 
@@ -1546,6 +1582,7 @@ class AppearanceSettingsPage(QWidget):
                 "transparency": self._bg_transparency,
                 "audio_effect": self._audio_effect,
                 "audio_fps": self._audio_fps,
+                "fluid_pause_on_blur": self._fluid_pause_on_blur,
             })
             v2.save()
         except Exception as exc:
@@ -1569,6 +1606,8 @@ class AppearanceSettingsPage(QWidget):
             self._ambient_row.setVisible(is_minimalist)
         if self._audio_fps_row is not None:
             self._audio_fps_row.setVisible(self._audio_effect in ("fluid", "aurora"))
+        if self._fluid_pause_on_blur_row is not None:
+            self._fluid_pause_on_blur_row.setVisible(self._audio_effect in ("fluid", "aurora"))
 
     def _resolve_staged_theme_mode(self) -> str:
         """从暂存缓存解析主题偏好三态。
@@ -1962,17 +2001,11 @@ class AppearanceSettingsPage(QWidget):
         else:
             self._theme_mode = self._resolve_staged_theme_mode()
         self.sync_theme_segment()
-        # 本页文字样式按统一 token 重注册（替代宿主通刷 QLabel）。
-        for item in (
-            self._theme_row,
-            self._accent_block,
-            self._bg_row,
-            self._bg_image_row,
-            self._perf_row,
-            self._hw_row,
-            self._ambient_row,
-            self._thumbnail_badge_row,
-        ):
+        # 本页文字样式按统一 token 重注册：遍历全部 SettingsRow/SettingsBlock，
+        # 防止后续新增设置项（如音频背景、帧率、失焦暂停等）被遗漏。
+        for item in self.findChildren(SettingsRow):
+            _refresh_settings_item_text(item)
+        for item in self.findChildren(SettingsBlock):
             _refresh_settings_item_text(item)
         # 图像参数区：字段名与读数按 token 重注册
         apply_settings_field_style(self._blur_name_label)
@@ -1992,6 +2025,7 @@ class AppearanceSettingsPage(QWidget):
             self._thumbnail_badge_toggle.toggled.connect(
                 self._on_thumbnail_badge_toggled
             )
+        self._sync_fluid_pause_on_blur_toggle()
         # 同步自定义强调色按钮与浮动颜色面板主题
         if self._custom_btn is not None:
             self._custom_btn.update()
@@ -2060,6 +2094,10 @@ class AppearanceSettingsPage(QWidget):
             if _raw_audio_fps in self.AUDIO_FPS_MODES
             else "auto"
         )
+        _raw_fluid_pause = saved_bg.get("fluid_pause_on_blur", False)
+        self._fluid_pause_on_blur = (
+            _raw_fluid_pause if isinstance(_raw_fluid_pause, bool) else False
+        )
         if self._ambient_toggle is not None:
             try:
                 self._ambient_toggle.toggled.disconnect(self._on_ambient_toggled)
@@ -2071,6 +2109,7 @@ class AppearanceSettingsPage(QWidget):
         self._sync_bg_param_sliders()
         self._sync_audio_effect_segment()
         self._sync_audio_fps_combo()
+        self._sync_fluid_pause_on_blur_toggle()
         self._update_bg_ui_state()
 
         # 缩略图类型角标开关：从暂存恢复展示（守卫内切换，不触发处理器）。
@@ -2142,6 +2181,16 @@ class AppearanceSettingsPage(QWidget):
         finally:
             self._audio_fps_updating = False
 
+    def _sync_fluid_pause_on_blur_toggle(self) -> None:
+        """按暂存的流体背景失焦暂停开关同步控件（守卫内切换，不触发处理器）。"""
+        if self._fluid_pause_on_blur_toggle is None:
+            return
+        self._fluid_pause_on_blur_updating = True
+        try:
+            self._fluid_pause_on_blur_toggle.checked = self._fluid_pause_on_blur
+        finally:
+            self._fluid_pause_on_blur_updating = False
+
     def get_staging_cache(self) -> SettingsStagingCache:
         """返回本页绑定的暂存缓存（调试与提交链路使用）。
 
@@ -2184,6 +2233,8 @@ class AppearanceSettingsPage(QWidget):
                         "image": self._bg_image_name,
                         "ambient": self._bg_ambient,
                         "audio_effect": self._audio_effect,
+                        "audio_fps": self._audio_fps,
+                        "fluid_pause_on_blur": self._fluid_pause_on_blur,
                     },
                 ),
                 "show_thumbnail_type_badge": self._staging_cache.get(
@@ -2942,22 +2993,11 @@ class GeneralSettingsPage(QWidget):
         self._sync_general_toggles()
 
     def refresh_theme(self) -> None:
-        """主题切换时刷新页面内文字样式（按统一 token 重注册）。"""
-        for row in (
-            self._layout_row,
-            self._ai_row,
-            self._office_preview_row,
-            self._video_frame_pref_row,
-            self._system_thumb_row,
-            self._drives_row,
-            self._hidden_row,
-            self._system_row,
-            self._blank_back_row,
-            self._close_action_row,
-            self._floating_pool_row,
-            self._floating_pool_snap_row,
-        ):
+        """主题切换时刷新页面内全部设置项文字样式（按统一 token 重注册）。"""
+        for row in self.findChildren(SettingsRow):
             _refresh_settings_item_text(row)
+        for block in self.findChildren(SettingsBlock):
+            _refresh_settings_item_text(block)
 
     def get_staging_cache(self) -> SettingsStagingCache:
         """返回本页绑定的暂存缓存（调试链路使用）。"""
@@ -4149,14 +4189,10 @@ class UpdateSettingsPage(QWidget):
 
     def refresh_theme(self) -> None:
         """主题切换时重注册本页全部文字样式。"""
-        for row in (
-            self._version_row,
-            self._check_row,
-            self._source_row,
-            self._prerelease_row,
-            self._startup_row,
-        ):
+        for row in self.findChildren(SettingsRow):
             _refresh_settings_item_text(row)
+        for block in self.findChildren(SettingsBlock):
+            _refresh_settings_item_text(block)
         self._source_toggle.update()
         apply_settings_value_style(self._version_value_label)
         self._apply_status_style()
@@ -4290,11 +4326,15 @@ class ShortcutSettingsPage(QWidget):
                 self._value_labels[spec.action_id].setText(text)
 
     def refresh_theme(self) -> None:
-        """主题切换时刷新页内文字样式。"""
+        """主题切换时刷新页内全部文字样式（分组标题、条目行、描述、键位值与错误提示）。"""
+        for row in self.findChildren(SettingsRow):
+            _refresh_settings_item_text(row)
         for block in self._group_blocks:
             apply_settings_group_title_style(block.title_label)
         for label in self._value_labels.values():
             apply_settings_value_style(label)
+        if self._error_label is not None:
+            apply_settings_desc_style(self._error_label)
 
     def hideEvent(self, event: QHideEvent) -> None:
         """页面隐藏或设置窗口关闭时取消正在进行的按键捕获。"""
@@ -5793,6 +5833,8 @@ class SettingsLayout(QWidget):
         audio_fps = str(bg.get("audio_fps", "auto") or "auto").strip().lower()
         if audio_fps not in ("auto", "120", "60", "45", "30", "15", "static"):
             audio_fps = "auto"
+        raw_fluid_pause = bg.get("fluid_pause_on_blur", False)
+        fluid_pause_on_blur = raw_fluid_pause if isinstance(raw_fluid_pause, bool) else False
         colors_dict = tm.snapshot_colors()
         try:
             colors_dict["accent"]["primary"] = saved_accent
@@ -5814,6 +5856,7 @@ class SettingsLayout(QWidget):
             "transparency": bg_transparency,
             "audio_effect": audio_effect,
             "audio_fps": audio_fps,
+            "fluid_pause_on_blur": fluid_pause_on_blur,
         })
         v2.set("appearance.show_thumbnail_type_badge", show_thumbnail_badge)
         v2.save()
@@ -5879,6 +5922,8 @@ class SettingsLayout(QWidget):
         audio_fps = str(staged_bg.get("audio_fps", "auto") or "auto").strip().lower()
         if audio_fps not in ("auto", "120", "60", "45", "30", "15", "static"):
             audio_fps = "auto"
+        raw_fluid_pause = staged_bg.get("fluid_pause_on_blur", False)
+        fluid_pause_on_blur = raw_fluid_pause if isinstance(raw_fluid_pause, bool) else False
         raw_show_badge = appearance.get("show_thumbnail_type_badge", True)
         show_thumbnail_badge = (
             raw_show_badge if isinstance(raw_show_badge, bool) else True
@@ -6137,6 +6182,7 @@ class SettingsLayout(QWidget):
                 "transparency": bg_transparency,
                 "audio_effect": audio_effect,
                 "audio_fps": audio_fps,
+                "fluid_pause_on_blur": fluid_pause_on_blur,
             })
             v2.set("appearance.show_thumbnail_type_badge", show_thumbnail_badge)
             v2.set("general.layout_mode", layout_mode)
@@ -6357,6 +6403,8 @@ class SettingsLayout(QWidget):
         audio_fps = str(staged_bg.get("audio_fps", "auto") or "auto").strip().lower()
         if audio_fps not in ("auto", "120", "60", "45", "30", "15", "static"):
             audio_fps = "auto"
+        raw_fluid_pause = staged_bg.get("fluid_pause_on_blur", False)
+        fluid_pause_on_blur = raw_fluid_pause if isinstance(raw_fluid_pause, bool) else False
         # 背景图片身份 = (文件名, 导入修订号)。单槽位同名覆盖时文件名恒定，
         # 必须并入修订号才能识别"再次选图内容已更换"（否则整段被跳过）。
         try:
@@ -6373,6 +6421,7 @@ class SettingsLayout(QWidget):
             bg_transparency,
             audio_effect,
             audio_fps,
+            fluid_pause_on_blur,
         )
         if state == self._last_applied_bg_state:
             return
@@ -6384,6 +6433,8 @@ class SettingsLayout(QWidget):
                 mw.set_audio_background_effect(audio_effect)
             if hasattr(mw, "set_audio_background_fps"):
                 mw.set_audio_background_fps(audio_fps)
+            if hasattr(mw, "set_fluid_pause_on_blur"):
+                mw.set_fluid_pause_on_blur(fluid_pause_on_blur)
             if mode == "image" and image_name:
                 image_path = str(backgrounds_dir() / image_name)
                 # 图片只在切换/更换时下发一次；滑块拖动预览（同一图片）仅更新

@@ -966,6 +966,10 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         # 音频播放背景效果与动态背景帧率（appearance.background.audio_effect / audio_fps）
         self._audio_background_effect = background_saved.get("audio_effect", "fluid")
         self._audio_background_fps = background_saved.get("audio_fps", "auto")
+        # 流体背景失焦自动暂停（appearance.background.fluid_pause_on_blur，默认 False 不暂停）
+        self._fluid_pause_on_blur: bool = bool(
+            background_saved.get("fluid_pause_on_blur", False)
+        )
         self._blur_radius = blur_radius if blur_radius is not None else mica_saved["blur_radius"]
         # 背景色仅作回退默认值；实际绘制由 mixin 按主题决定（深色纯黑/浅色纯白）
         self._surface_color = surface_color if surface_color is not None else cfg["surface_color"]
@@ -1070,6 +1074,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             "transparency": 80,
             "audio_effect": "fluid",
             "audio_fps": "auto",
+            "fluid_pause_on_blur": False,
         }
         try:
             # 优先复用应用引导层提前加载的设置管理器（app/main.py 在
@@ -1111,6 +1116,10 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                 audio_fps = str(saved.get("audio_fps", "auto") or "auto").strip().lower()
                 if audio_fps not in ("auto", "120", "60", "45", "30", "15", "static"):
                     audio_fps = "auto"
+                raw_fluid_pause = saved.get("fluid_pause_on_blur", False)
+                fluid_pause_on_blur = (
+                    raw_fluid_pause if isinstance(raw_fluid_pause, bool) else False
+                )
                 return {
                     "mode": mode,
                     "image": str(saved.get("image", "")),
@@ -1119,6 +1128,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                     "transparency": transparency,
                     "audio_effect": audio_effect,
                     "audio_fps": audio_fps,
+                    "fluid_pause_on_blur": fluid_pause_on_blur,
                 }
         except Exception as exc:
             debug(f"读取背景设置失败（回退默认值）：{exc}")
@@ -4922,18 +4932,22 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                 GPU 抽取当前帧并静止展示，保留动画相位以便恢复时无缝续播；
                 为 False（最小化/进入托盘）时彻底清空帧缓冲。
         """
-        try:
-            from components.styled_fluid_background import StyledFluidBackground
+        should_suspend_dynamic = (not freeze_frame) or bool(
+            getattr(self, "_fluid_pause_on_blur", False)
+        )
+        if should_suspend_dynamic:
+            try:
+                from components.styled_fluid_background import StyledFluidBackground
 
-            StyledFluidBackground.suspend_all(freeze_frame=freeze_frame)
-        except Exception:  # noqa: BLE001 - 可选组件
-            pass
-        try:
-            from components.styled_aurora_background import StyledAuroraBackground
+                StyledFluidBackground.suspend_all(freeze_frame=freeze_frame)
+            except Exception:  # noqa: BLE001 - 可选组件
+                pass
+            try:
+                from components.styled_aurora_background import StyledAuroraBackground
 
-            StyledAuroraBackground.suspend_all(freeze_frame=freeze_frame)
-        except Exception:  # noqa: BLE001 - 可选组件
-            pass
+                StyledAuroraBackground.suspend_all(freeze_frame=freeze_frame)
+            except Exception:  # noqa: BLE001 - 可选组件
+                pass
         if not freeze_frame:
             mica = self._mica_material()
             if mica is not None:
@@ -6538,6 +6552,14 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                 self._previewer.set_audio_background_fps(normalized)
             except Exception as exc:  # noqa: BLE001 - 帧率应用失败不抛给调用方
                 warning(f"动态音频背景帧率应用失败: {exc}")
+
+    def set_fluid_pause_on_blur(self, enabled: bool) -> None:
+        """运行时切换流体背景失焦自动暂停开关（幂等）。
+
+        Args:
+            enabled: True 表示窗口失焦后暂停流体背景；False 表示保持动画运行。
+        """
+        self._fluid_pause_on_blur = bool(enabled)
 
     def set_include_remote_drives(self, enabled: bool) -> None:
         """运行时切换网络/映射盘与光驱加载（设置提交路径调用；幂等）。

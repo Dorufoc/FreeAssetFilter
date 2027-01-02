@@ -53,6 +53,8 @@ from typing import Dict, Optional
 from PySide6.QtCore import (
     Property,
     QEasingCurve,
+    QEvent,
+    QPoint,
     QRect,
     QRectF,
     Qt,
@@ -197,9 +199,11 @@ class _ZoneFocusRing(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self._opacity = 1.0
+        self._target_widget: Optional[QWidget] = None
         self._fade = QPropertyAnimation(self, b"ring_opacity", self)
         self._fade.setDuration(self.FADE_MS)
         self._fade.setEasingCurve(QEasingCurve.OutCubic)
+        self._fade.finished.connect(self._on_fade_finished)
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(self.FADE_DELAY_MS)
@@ -216,14 +220,101 @@ class _ZoneFocusRing(QWidget):
         self._opacity = max(0.0, min(1.0, float(value)))
         self.update()
 
+    def _detach_target(self) -> None:
+        """卸载对旧目标控件的事件监听。"""
+        old = self._target_widget
+        self._target_widget = None
+        if old is not None:
+            try:
+                old.removeEventFilter(self)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _attach_target(self, target: Optional[QWidget]) -> None:
+        """绑定新的目标控件并监听其尺寸/位置变化。"""
+        if target is self._target_widget:
+            return
+        self._detach_target()
+        self._target_widget = target
+        if target is not None:
+            try:
+                target.installEventFilter(self)
+            except (RuntimeError, TypeError):
+                self._target_widget = None
+
+    def _on_fade_finished(self) -> None:
+        """淡出结束后隐藏描边并解绑目标控件。"""
+        if self._opacity <= 0.001:
+            self.hide()
+            self._detach_target()
+
+    def sync_geometry(self) -> None:
+        """根据当前目标控件实时几何同步高亮框位置与大小。"""
+        target = self._target_widget
+        parent = self.parentWidget()
+        if target is None or parent is None or not self.isVisible():
+            return
+        try:
+            if not target.isVisible():
+                self.hide()
+                return
+            rect = QRect(target.mapTo(parent, QPoint(0, 0)), target.size())
+        except RuntimeError:
+            self._detach_target()
+            self.hide()
+            return
+        if rect != self.geometry():
+            self.setGeometry(rect)
+            self.raise_()
+            self.update()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt 虚函数名
+        """目标控件发生缩放或位移时同步高亮框矩形。"""
+        if watched is self._target_widget and event.type() in (
+            QEvent.Type.Resize,
+            QEvent.Type.Move,
+        ):
+            self.sync_geometry()
+        elif watched is self._target_widget and event.type() in (
+            QEvent.Type.Hide,
+            QEvent.Type.Destroy,
+        ):
+            self.hide()
+            self._detach_target()
+        return super().eventFilter(watched, event)
+
+    def flash_target(self, target: QWidget) -> None:
+        """在指定目标控件上闪一次焦点描边，并在显示期间跟随其几何变化。
+
+        Args:
+            target: 目标控件（相对父控件定位）。
+        """
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        try:
+            rect = QRect(target.mapTo(parent, QPoint(0, 0)), target.size())
+        except RuntimeError:
+            return
+        self._timer.stop()
+        self._fade.stop()
+        self._attach_target(target)
+        self.setGeometry(rect)
+        self._opacity = 1.0
+        self.show()
+        self.raise_()
+        self.update()
+        self._timer.start()
+
     def flash(self, geometry_rect: QRect) -> None:
-        """在指定矩形上闪一次焦点描边。
+        """在指定静态矩形上闪一次焦点描边。
 
         Args:
             geometry_rect: 目标区域相对父控件的矩形。
         """
         self._timer.stop()
         self._fade.stop()
+        self._detach_target()
         self.setGeometry(geometry_rect)
         self._opacity = 1.0
         self.show()
@@ -236,11 +327,6 @@ class _ZoneFocusRing(QWidget):
         self._fade.stop()
         self._fade.setStartValue(self._opacity)
         self._fade.setEndValue(0.0)
-        try:
-            self._fade.finished.disconnect(self.hide)
-        except (RuntimeError, TypeError):
-            pass
-        self._fade.finished.connect(self.hide)
         self._fade.start()
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 - Qt 虚函数名
@@ -432,11 +518,7 @@ class MainLayout(QWidget):
         ring = getattr(self, "_zone_focus_ring", None)
         if ring is None:
             return
-        try:
-            rect = QRect(zone.mapTo(self, zone.rect().topLeft()), zone.size())
-        except RuntimeError:
-            return
-        ring.flash(rect)
+        ring.flash_target(zone)
 
     def flash_widget(self, widget: Optional[QWidget]) -> None:
         """在任意子控件上闪一次焦点描边（如路径输入框）。
@@ -449,13 +531,13 @@ class MainLayout(QWidget):
         ring = getattr(self, "_zone_focus_ring", None)
         if ring is None:
             return
-        try:
-            rect = QRect(
-                widget.mapTo(self, widget.rect().topLeft()), widget.size()
-            )
-        except RuntimeError:
-            return
-        ring.flash(rect)
+        ring.flash_target(widget)
+
+    def _sync_zone_focus_ring(self) -> None:
+        """若焦点描边当前可见，则按其绑定的目标区域实时更新几何。"""
+        ring = getattr(self, "_zone_focus_ring", None)
+        if ring is not None and ring.isVisible():
+            ring.sync_geometry()
 
     def classic_action_slot(self) -> Optional[QWidget]:
         """经典布局右列的底部操作栏槽位（信息面板下方）。
@@ -594,6 +676,7 @@ class MainLayout(QWidget):
                 ])
         finally:
             self._applying = False
+        self._sync_zone_focus_ring()
 
     def _stop_reset_animation(self) -> None:
         """停止进行中的渐变（用户开始拖拽 / 发起新一次重置时调用）。"""
@@ -626,9 +709,7 @@ class MainLayout(QWidget):
         super().resizeEvent(event)
         if self.width() <= 0 or self.height() <= 0:
             return
-        ring = getattr(self, "_zone_focus_ring", None)
-        if ring is not None:
-            ring.setGeometry(self.rect())
+        self._sync_zone_focus_ring()
         if not self._defaults_applied:
             # 几何首次就绪：应用默认比例（置位 _defaults_applied）
             if self.mode == WORKSPACE_MODE:
@@ -666,6 +747,7 @@ class MainLayout(QWidget):
         if self.mode == WORKSPACE_MODE and not self._right_user_dragged:
             self._apply_workspace_ratios(force=False)
         self._ensure_bottom_cap()
+        self._sync_zone_focus_ring()
 
     # ── 内部：拖拽回调 ───────────────────────────────────────────────
 
@@ -674,11 +756,13 @@ class MainLayout(QWidget):
         self._stop_reset_animation()
         self._right_user_dragged = True
         self._ensure_bottom_cap(force=True)
+        self._sync_zone_focus_ring()
 
     def _on_bottom_splitter_moved(self, _pos: int, _index: int) -> None:
         """底行（workspace）或信息区（classic）被用户拖拽：停止渐变并补钳制。"""
         self._stop_reset_animation()
         self._ensure_bottom_cap(force=True)
+        self._sync_zone_focus_ring()
 
     def _on_main_splitter_moved(self, _pos: int, _index: int) -> None:
         """主横条被用户拖拽：停止进行中的重置渐变；右区宽度变化，未拖拽右竖条
@@ -687,6 +771,7 @@ class MainLayout(QWidget):
         if self.mode == WORKSPACE_MODE and not self._right_user_dragged:
             self._apply_workspace_ratios(force=False)
         self._ensure_bottom_cap()
+        self._sync_zone_focus_ring()
 
     def _on_handle_double_clicked(self) -> None:
         """双击任一分隔条（栏边缘）：把整个布局恢复到当前模式默认比例。
@@ -764,6 +849,7 @@ class MainLayout(QWidget):
             self._ensure_bottom_cap()
         finally:
             self._applying = False
+        self._sync_zone_focus_ring()
 
     def _preview_height_for(self, right_w: int, v_avail: int) -> int:
         """计算 16:9 预览区高度（含钳制与降级）。
@@ -820,6 +906,7 @@ class MainLayout(QWidget):
             self._ensure_bottom_cap()
         finally:
             self._applying = False
+        self._sync_zone_focus_ring()
 
     # ── 内部：半高上限 ───────────────────────────────────────────────
 

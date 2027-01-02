@@ -428,46 +428,83 @@ TEXT_EXTENSIONS = {
 # ──────────────────────────────────────────────────────────────────────────────
 
 class _StyledPreviewScrollArea(QWidget):
-    """带自定义 StyledScrollBar 的内容包装基类。
+    """带悬浮自绘 StyledScrollBar 的内容包装基类。
 
     子类在调用 ``super().__init__()`` 之前必须设置 ``self._content_widget``
-    （例如 ``QTextEdit`` 或 ``QTextBrowser``）。基类负责创建包含该
-    内容控件、两个 ``StyledScrollBar`` 以及右下角占位格的 ``QGridLayout``，
-    并提供内部滚动条与自定义滚动条之间的双向同步、平滑滚轮事件过滤以及
-    ``reset_scrollbars`` 清理逻辑。
+    （例如 ``QTextEdit`` 或 ``QTextBrowser``）。内容控件占满整个包装区，
+    两个 ``StyledScrollBar`` 作为同父悬浮子控件覆盖在内容区之上（``raise_()``），
+    不占独立布局列/行、不挤压文本宽度，并提供双向同步、平滑滚轮事件过滤
+    以及 ``reset_scrollbars`` 清理逻辑。
     """
+
+    #: 悬浮滚动条轨道厚度（逻辑像素，预留悬停变粗与抓取热区）
+    _SCROLLBAR_THICKNESS: int = 10
+    #: 悬浮滚动条距容器边缘的内缩间距（逻辑像素）
+    _SCROLLBAR_EDGE_INSET: int = 2
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._updating: bool = False
         self._wheel_step_scale: float = 1.0
 
-        grid = QGridLayout(self)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(0)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._content_widget)
 
-        grid.addWidget(self._content_widget, 0, 0)
-
-        self._vbar = StyledScrollBar(orientation=Qt.Vertical)
+        # 自绘滚动条作为悬浮覆盖层置于内容控件之上（更高 z-order）
+        self._vbar = StyledScrollBar(self, orientation=Qt.Vertical)
         self._vbar.setRange(0, 0)
-        self._vbar.setMaximumWidth(12)
-        grid.addWidget(self._vbar, 0, 1)
+        self._vbar.setFixedWidth(self._SCROLLBAR_THICKNESS)
+        self._vbar.raise_()
 
-        self._hbar = StyledScrollBar(orientation=Qt.Horizontal)
+        self._hbar = StyledScrollBar(self, orientation=Qt.Horizontal)
         self._hbar.setRange(0, 0)
-        self._hbar.setMaximumHeight(12)
-        grid.addWidget(self._hbar, 1, 0)
-
-        corner = QWidget()
-        corner.setFixedSize(self._hbar.height(), self._vbar.width())
-        grid.addWidget(corner, 1, 1)
+        self._hbar.setFixedHeight(self._SCROLLBAR_THICKNESS)
+        self._hbar.raise_()
 
         self._sync_from_internal()
         self._connect_scrollbars()
+        self._position_scrollbars()
 
         self.verticalScrollBar = lambda: self._vbar  # type: ignore[attr-defined]
         self.horizontalScrollBar = lambda: self._hbar  # type: ignore[attr-defined]
         self._apply_smooth_scroll()
+
+    def _position_scrollbars(self) -> None:
+        """定位悬浮自绘滚动条并提升到内容控件之上。"""
+        w = self.width()
+        h = self.height()
+        if w <= 0 or h <= 0:
+            return
+        thickness = self._SCROLLBAR_THICKNESS
+        inset = self._SCROLLBAR_EDGE_INSET
+        has_v = self._vbar.maximum() > self._vbar.minimum()
+        has_h = self._hbar.maximum() > self._hbar.minimum()
+
+        v_bottom_reserve = thickness + inset if has_h else inset
+        h_right_reserve = thickness + inset if has_v else inset
+
+        v_h = max(0, h - inset - v_bottom_reserve)
+        self._vbar.setGeometry(max(0, w - thickness), inset, thickness, v_h)
+        self._vbar.setVisible(has_v)
+
+        h_w = max(0, w - inset - h_right_reserve)
+        self._hbar.setGeometry(inset, max(0, h - thickness), h_w, thickness)
+        self._hbar.setVisible(has_h)
+
+        if has_v:
+            self._vbar.raise_()
+        if has_h:
+            self._hbar.raise_()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._position_scrollbars()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._position_scrollbars()
 
     def _apply_smooth_scroll(self) -> None:
         """安装统一的平滑滚动配置：QScroller 手势/惯性与自定义滚轮过滤。
@@ -517,6 +554,7 @@ class _StyledPreviewScrollArea(QWidget):
         self._hbar.setPageStep(h_internal.pageStep())
         self._hbar.setSingleStep(h_internal.singleStep())
         self._hbar.setValue(h_internal.value())
+        self._position_scrollbars()
 
     def _on_vrange_changed(self, min_val: int, max_val: int) -> None:
         """垂直范围变化时更新自定义滚动条。"""
@@ -527,6 +565,7 @@ class _StyledPreviewScrollArea(QWidget):
         self._vbar.setSingleStep(
             self._content_widget.verticalScrollBar().singleStep()
         )
+        self._position_scrollbars()
 
     def _on_hrange_changed(self, min_val: int, max_val: int) -> None:
         """水平范围变化时更新自定义滚动条。"""
@@ -537,6 +576,7 @@ class _StyledPreviewScrollArea(QWidget):
         self._hbar.setSingleStep(
             self._content_widget.horizontalScrollBar().singleStep()
         )
+        self._position_scrollbars()
 
     def _on_vvalue_changed(self, value: int) -> None:
         """内部垂直滚动条值变化 -> 同步到自定义滚动条。"""
@@ -584,6 +624,7 @@ class _StyledPreviewScrollArea(QWidget):
         self._vbar.setValue(0)
         self._hbar.setRange(0, 0)
         self._hbar.setValue(0)
+        self._position_scrollbars()
         if self._wheel_filter is not None:
             self._wheel_filter._content_overscroll.reset()
 
@@ -648,6 +689,7 @@ class _SourceView(_StyledPreviewScrollArea):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         self._text_edit = _ZoomAwareTextEdit()
         self._text_edit.setObjectName("TextPreviewerSourceEdit")
+        self._text_edit.setFrameShape(QFrame.NoFrame)
         self._text_edit.setReadOnly(True)
         self._text_edit.setLineWrapMode(QTextEdit.WidgetWidth)
         self._text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -839,6 +881,7 @@ class _MarkdownView(_StyledPreviewScrollArea):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         self._text_browser = _ZoomAwareTextBrowser()
         self._text_browser.setObjectName("TextPreviewerMarkdownView")
+        self._text_browser.setFrameShape(QFrame.NoFrame)
         self._text_browser.setOpenExternalLinks(False)
         self._text_browser.setOpenLinks(False)
         self._text_browser.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -1679,6 +1722,7 @@ class TextPreviewerLayout(QWidget):
         # index 2 = 未加载覆盖层（QLabel 提示）
         self._content_area = QFrame()
         self._content_area.setObjectName("TextPreviewerContent")
+        self._content_area.setFrameShape(QFrame.NoFrame)
         self._content_stack = QStackedLayout(self._content_area)
         self._content_stack.setContentsMargins(0, 0, 0, 0)
 
@@ -2687,14 +2731,20 @@ class TextPreviewerLayout(QWidget):
 
     def set_section_styles(self, fill_color: str, border_color: str) -> None:
         """应用面板样式（主题切换时由主窗口调用）。"""
-        # 顶栏透明无背景：不在此设置任何样式
-        register_widget_qss(self._content_area,("""
-            background-color: transparent;
-            border: 1px solid transparent;
-            border-radius: 8px;
+        # 规则必须使用 objectName 选择器限定到自身，避免裸声明级联到
+        # 子控件（源码区 / Markdown 区 / 滚动条等）产生多余圆角边框。
+        register_widget_qss(self._content_area, ("""
+            QFrame#TextPreviewerContent {
+                background-color: transparent;
+                border: none;
+                border-radius: 0px;
+            }
         """))
-        register_widget_qss(self._overlay,("""
-            background-color: transparent;
+        register_widget_qss(self._overlay, ("""
+            QWidget#TextPreviewerOverlay {
+                background-color: transparent;
+                border: none;
+            }
         """))
         for _w in (self._top_bar, self._content_area, self._overlay):
             _w.style().unpolish(_w)
@@ -2862,7 +2912,7 @@ class TextPreviewerLayout(QWidget):
                 background: transparent;
                 color: {text_color};
                 border: none;
-                padding: 16px;
+                padding: 0px;
                 font-family: "Fira Code", Consolas, monospace;
             }}
         """

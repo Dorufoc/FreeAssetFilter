@@ -2103,14 +2103,24 @@ class VideoPlayerLayout(QWidget):
         self._cover_background = StyledCoverBackground(self._audio_surface)
         self._music_info_panel = StyledMusicInfoPanel(self._audio_surface)
 
-        # 背景与信息面板共享同一单元格，信息面板居中浮于背景之上。
-        # 三层背景（流体 / 极光光谱 / 封面模糊）同格叠放，按设置项切换可见性。
+        # 背景共享同一单元格（按设置切换可见性）。信息面板作为浮动覆盖层
+        # 直接挂载在 _audio_surface 上，不参与 QGridLayout 最小尺寸计算，
+        # 避免小预览区时反向挤压主布局分隔条产生比例闪烁。
         audio_layout.addWidget(self._cover_background, 0, 0)
         audio_layout.addWidget(self._fluid_background, 0, 0)
         audio_layout.addWidget(self._aurora_background, 0, 0)
-        audio_layout.addWidget(self._music_info_panel, 0, 0, alignment=Qt.AlignCenter)
+        self._music_info_panel.raise_()
         self._cover_background.setVisible(False)
         self._aurora_background.setVisible(False)
+
+        # 监听音频预览区及各背景层的点击/双击事件（双击切换播放/暂停）
+        for _surface in (
+            self._audio_surface,
+            self._fluid_background,
+            self._aurora_background,
+            self._cover_background,
+        ):
+            _surface.installEventFilter(self)
 
         self._audio_surface_index = self._stack.addWidget(self._audio_surface)
 
@@ -2285,21 +2295,41 @@ class VideoPlayerLayout(QWidget):
             return
         self._finish_mpv_embed(True)
 
+    def _media_preview_surfaces(self) -> tuple:
+        """返回支持点击聚焦与双击播放/暂停的媒体预览表面集合。"""
+        return tuple(
+            w
+            for w in (
+                getattr(self, "_video_surface", None),
+                getattr(self, "_audio_surface", None),
+                getattr(self, "_fluid_background", None),
+                getattr(self, "_aurora_background", None),
+                getattr(self, "_cover_background", None),
+            )
+            if w is not None
+        )
+
     def eventFilter(self, watched, event) -> bool:
-        """检测视频面原生句柄变化（顶层重建导致），失效时重新嵌入 MPV。"""
+        """检测视频面原生句柄变化（顶层重建导致）及预览区点击/双击交互。"""
         if watched is getattr(self, "_video_surface", None) and event.type() == QEvent.Type.WinIdChange:
             new_id = int(self._video_surface.winId()) if self._video_surface.internalWinId() else 0
             if self._is_mpv_embedded and new_id and new_id != getattr(self, "_embedded_win_id", 0):
                 self._embedded_win_id = new_id
                 if self._mpv_manager and self._mpv_manager.is_initialized():
                     self._mpv_manager.set_window_id(new_id, component_id=self._component_id)
-        # 点击视频渲染表面时把键盘焦点交还给本组件，保证内嵌模式下
-        # 空格/方向键等快捷操作能送达（参考旧版分离窗口的键盘行为）
-        if (
-            watched is getattr(self, "_video_surface", None)
-            and event.type() == QEvent.Type.MouseButtonPress
-        ):
-            self.setFocus()
+        if watched in self._media_preview_surfaces():
+            etype = event.type()
+            # 点击预览表面时把键盘焦点交还给本组件，保证空格/方向键等快捷操作能送达
+            if etype == QEvent.Type.MouseButtonPress:
+                self.setFocus()
+            # 鼠标左键双击预览区域切换播放/暂停
+            elif (
+                etype == QEvent.Type.MouseButtonDblClick
+                and hasattr(event, "button")
+                and event.button() == Qt.LeftButton
+            ):
+                self.toggle_play_pause()
+                return True
         return super().eventFilter(watched, event)
 
     # ── 键盘快捷操作（注册表驱动，见 sopeek.core.shortcuts） ──────────

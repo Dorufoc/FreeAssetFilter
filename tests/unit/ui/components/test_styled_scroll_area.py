@@ -118,9 +118,10 @@ def test_scrollbar_handle_length_tweens_nonlinearly_on_range_change(qapp) -> Non
     target_short = bar._compute_target_handle_size()  # 300 * 100 / 1000 = 30
     assert target_short < mid_len < initial_len
 
-    # 动画结束落到目标值
+    # 动画结束落到目标值，并结束前一轮防抖窗口以模拟独立的新一次范围变化
     bar._handle_length_anim.setCurrentTime(bar._handle_length_anim.duration())
     assert bar._get_effective_handle_size() == pytest.approx(target_short, abs=1.0)
+    bar._clear_handle_debounce()
 
     # 模拟条目骤减（滑块从短到长非线性过渡）
     bar.setRange(0, 100)

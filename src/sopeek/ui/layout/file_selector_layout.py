@@ -5413,10 +5413,16 @@ class FileSelectorLayout(QWidget):
         if file_list_width <= 0:
             return
         dpi = 1.0
-        # 边距以 dpi 为恒定基准，不随卡片缩放（_card_scale）变化，
-        # 保证 ctrl+滚轮缩放时卡片列表距视口左右的距离始终不变。
-        edge_padding = int(10 * dpi)
-        card_width = max(200, file_list_width)
+        # 左右边距恒定且对称：右侧预留滚动条浮动覆盖层宽度，
+        # 滚动条浮在预留空间内，不与卡片重叠、不改变卡片边缘位置。
+        scrollbar_w = self._file_scrollbar.width()
+        side_margin = int(10 * dpi)
+        left_margin = side_margin
+        right_margin = max(side_margin, scrollbar_w + int(2 * dpi))
+        # 条形卡片宽度与 gridSize 必须基于扣减 viewportMargins 后的实际可视宽度，
+        # 防止右侧边框与圆角超出 viewport 边界被裁切。
+        content_width = max(1, file_list_width - left_margin - right_margin)
+        card_width = content_width
         if self._view_mode == "list_detail":
             _, card_height = FileCardDelegate._calc_list_detail_size(
                 LIST_CONFIG, self._card_scale
@@ -5428,7 +5434,7 @@ class FileSelectorLayout(QWidget):
         gap = int(5 * self._card_scale)
         # 先更新模型卡片尺寸，再设置 gridSize/margins：QListView.setGridSize()
         # 会同步执行 doItemsLayout() 并查询 delegate.sizeHint()，确保
-        # uniformItemSizes=True 缓存的是列表模式全宽而非切换前的卡片宽度。
+        # uniformItemSizes=True 缓存的是列表模式实际可视宽度而非切换前的卡片宽度。
         card_size_changed = (
             self._file_model._card_width != card_width
             or self._file_model._card_height != card_height
@@ -5439,17 +5445,10 @@ class FileSelectorLayout(QWidget):
         batch_changed = self._file_list.batchSize() != _BASE_LAYOUT_BATCH_SIZE
         if batch_changed:
             self._file_list.setBatchSize(_BASE_LAYOUT_BATCH_SIZE)
-        new_grid = QSize(file_list_width, card_height + gap)
+        new_grid = QSize(content_width, card_height + gap)
         grid_changed = self._file_list.gridSize() != new_grid
         if grid_changed:
             self._file_list.setGridSize(new_grid)
-
-        # 左右边距恒定且对称：右侧预留滚动条浮动覆盖层宽度，
-        # 滚动条浮在预留空间内，不与卡片重叠、不改变卡片边缘位置。
-        scrollbar_w = self._file_scrollbar.width()
-        side_margin = int(10 * dpi)
-        left_margin = side_margin
-        right_margin = max(side_margin, scrollbar_w + int(2 * dpi))
 
         # 上下 viewport 边距置 0，使滚动裁剪区完整覆盖容器上下边缘；
         # 左右边距保留以避让容器圆角与右侧浮动滚动条。

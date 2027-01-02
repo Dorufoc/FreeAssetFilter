@@ -559,6 +559,8 @@ DEFAULT_SETTINGS_V2: Dict[str, Any] = {
             # 动态背景帧率（设置页「外观」页，作用于流体与极光背景）：
             # "auto"（跟随屏幕刷新率，默认） | "120" | "60" | "45" | "30" | "15" | "static"（静止）
             "audio_fps": "auto",
+            # 动态背景（流体与极光）失焦自动暂停（设置页「外观」页，默认 False 不暂停）：
+            "fluid_pause_on_blur": False,
         },
         # 缩略图右下角文件类型角标开关（设置窗口「外观」页，默认开启）
         "show_thumbnail_type_badge": True,
@@ -1040,6 +1042,10 @@ class SettingsManagerV2:
                         merged_bg.pop("opacity", None)
                         merged_bg.setdefault("blur", 0)
                         merged_bg.setdefault("transparency", 80)
+                        if not isinstance(
+                            merged_bg.get("fluid_pause_on_blur"), bool
+                        ):
+                            merged_bg["fluid_pause_on_blur"] = False
                         merged["appearance"][key] = merged_bg
                     # mica 浅合并：旧文件只写入了部分 mica 参数时，缺失
                     # 参数以当前版本默认值补齐（如 saturation/contrast）。

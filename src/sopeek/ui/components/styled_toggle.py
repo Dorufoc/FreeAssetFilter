@@ -213,24 +213,25 @@ class StyledToggle(QWidget):
             # 用 QColor(r, g, b) 重建，会把关闭态的 alpha 丢掉、渲染成实心灰）
             track_off = tm.alpha_of(tm.mid if dark else tm.text, 40)
             track_on = tm.accent
-            p = self._anim_progress
+            p = max(0.0, min(1.0, float(self._anim_progress)))
             solid = QColor(
-                int(track_off.red() + (track_on.red() - track_off.red()) * p),
-                int(track_off.green() + (track_on.green() - track_off.green()) * p),
-                int(track_off.blue() + (track_on.blue() - track_off.blue()) * p),
-                int(track_off.alpha() + (track_on.alpha() - track_off.alpha()) * p),
+                max(0, min(255, int(track_off.red() + (track_on.red() - track_off.red()) * p))),
+                max(0, min(255, int(track_off.green() + (track_on.green() - track_off.green()) * p))),
+                max(0, min(255, int(track_off.blue() + (track_on.blue() - track_off.blue()) * p))),
+                max(0, min(255, int(track_off.alpha() + (track_on.alpha() - track_off.alpha()) * p))),
             )
 
-            # Smooth hover brightness via animated progress
-            hovered = QColor(solid)
+            # Smooth hover brightness via animated progress.
+            # OutBack 缓动会短暂超过 1.0：必须将颜色插值因子钳制到 [0, 1] 并限定
+            # RGBA 在 [0, 255]，否则亮色通道越界会使 QColor 变为无效纯黑。
+            hovered = QColor(solid).lighter(115)
             hovered.setAlpha(solid.alpha())
-            hovered = hovered.lighter(115)
-            hovered.setAlpha(solid.alpha())
+            ht = max(0.0, min(1.0, float(self._hover_progress)))
             track_color = QColor(
-                int(solid.red()   + (hovered.red()   - solid.red())   * self._hover_progress),
-                int(solid.green() + (hovered.green() - solid.green()) * self._hover_progress),
-                int(solid.blue()  + (hovered.blue()  - solid.blue())  * self._hover_progress),
-                solid.alpha(),
+                max(0, min(255, int(solid.red()   + (hovered.red()   - solid.red())   * ht))),
+                max(0, min(255, int(solid.green() + (hovered.green() - solid.green()) * ht))),
+                max(0, min(255, int(solid.blue()  + (hovered.blue()  - solid.blue())  * ht))),
+                max(0, min(255, solid.alpha())),
             )
 
             # 浅色旋钮用白色（与浅轨形成对比，配阴影分层），深色沿用 text（白）历史口径
