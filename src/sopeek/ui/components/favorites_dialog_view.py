@@ -2,12 +2,11 @@
 """文件选择器收藏夹弹窗内部视图（WinUI 3 / Windows 11 风格）。
 
 提供可独立复用与测试的收藏夹弹窗内容组件：
-- ``FavoritesListWidget``：挂载 ``StyledScrollBar``、复用文件信息卡片的
-  ``LIST_CONFIG`` 布局节奏与 ``tm.hover_veil`` 悬停反馈过渡，单击即跳转。
-- ``_FavoriteItemDelegate``：双行收藏夹条目自绘，直接使用
-  ``FileIconManager`` 文件信息卡片图标集，不设左侧指示条与强调色选中底。
+- ``FavoritesListWidget``：继承 :class:`StyledScrollArea`，启用
+  ``StyledScrollArea.apply_to`` 丝滑滚动与边界弹性橡皮筋效果，内部以垂直布局
+  承载真实的 :class:`StyledInfoCard` 文件卡片控件（与文件储存池一致）。
 - ``FavoritesDialogContent``：顶部搜索/收藏当前工具条 + 卡片式三态容器
-  （列表 / 暂无收藏 / 搜索无匹配）+ 复用行内操作按钮栏。
+  （卡片列表 / 暂无收藏 / 搜索无匹配）+ 卡片内置悬停操作栏（编辑 / 删除）。
 
 所有颜色均实时取自 :mod:`theme` 的 ``tm`` 令牌，绝不使用丢失 alpha 的 ``.name()``
 处理半透明色值；所有动画均受 :func:`is_animation_enabled` 守卫。
@@ -17,36 +16,22 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
-from PySide6.QtCore import (
-    QEasingCurve,
-    QEvent,
-    QPoint,
-    QPropertyAnimation,
-    QRectF,
-    QSize,
-    Qt,
-    Property,
-    Signal,
-)
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, Signal
 from PySide6.QtGui import (
-    QColor,
+    QCursor,
     QFont,
-    QFontMetrics,
     QKeyEvent,
     QPainter,
     QPaintEvent,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView,
+    QFrame,
     QHBoxLayout,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
     QStackedLayout,
-    QStyledItemDelegate,
-    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
@@ -54,30 +39,39 @@ from PySide6.QtWidgets import (
 from components.file_card_delegate import LIST_CONFIG
 from components.icon_utils import render_icon
 from components.styled_button import StyledButton
+from components.styled_info_card import StyledInfoCard
 from components.styled_lineedit import StyledLineEdit
-from components.styled_scroll_area import StyledScrollBar
+from components.styled_scroll_area import StyledScrollArea, StyledScrollBar
 from sopeek._paths import icons_dir
 from sopeek.services.file_icon_manager import FileIconManager
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
-from sopeek.utils.animation_settings import is_animation_enabled
 from theme import tm
 
 
-# ── 自定义数据角色 ──────────────────────────────────────────────────────────
+# ── 自定义数据角色（保留供外部/测试引用） ───────────────────────────────────
 FAV_NAME_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 FAV_EXISTS_ROLE = int(Qt.ItemDataRole.UserRole) + 2
 
 # ── 布局度量常量（对齐 file_card_delegate.LIST_CONFIG） ─────────────────────
-ROW_HEIGHT = 60
-ROW_MARGIN_H = 6
-ROW_MARGIN_V = 2
-ROW_RADIUS = int(LIST_CONFIG["radius"])
-ROW_PADDING_H = int(LIST_CONFIG["padding"])
-ROW_GAP = int(LIST_CONFIG["gap"])
 ICON_SIZE = 32
 CARD_RADIUS = 8
 CARD_HEIGHT = 320
-ACTION_BAR_RESERVED_WIDTH = 66  # 2 个 sm(24px) StyledButton + 间距 + 右内边距
+CARD_SPACING = 6
+
+# 收藏夹复用 StyledInfoCard 时的尺寸覆写（基准对齐 file_card_delegate.LIST_CONFIG）
+FAVORITE_CARD_OVERRIDES: Dict[str, int] = {
+    "padding": int(LIST_CONFIG["padding"]),
+    "gap": int(LIST_CONFIG["gap"]),
+    "radius": int(LIST_CONFIG["radius"]),
+    "media_size": 36,
+    "icon_size": 24,
+    "title_size": int(LIST_CONFIG["title_size"]),
+    "title_weight": int(LIST_CONFIG["title_weight"]),
+    "subtitle_size": int(LIST_CONFIG["subtitle_size"]),
+    "subtitle_weight": int(LIST_CONFIG["subtitle_weight"]),
+    "desc_size": int(LIST_CONFIG["desc_size"]),
+    "desc_weight": int(LIST_CONFIG["desc_weight"]),
+}
 
 
 def _make_ui_font(pixel_size: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
@@ -88,12 +82,40 @@ def _make_ui_font(pixel_size: int, weight: QFont.Weight = QFont.Weight.Normal) -
     return font
 
 
-def _scaled_alpha(color: QColor, progress: float) -> QColor:
-    """复制颜色并按 ``progress ∈ [0, 1]`` 缩放 alpha 通道。"""
-    result = QColor(color)
-    t = max(0.0, min(1.0, float(progress)))
-    result.setAlpha(int(round(result.alpha() * t)))
-    return result
+def _build_missing_icon_pixmap(icon_size: int, dpr: float = 1.0) -> QPixmap:
+    """渲染失效目录的警示图标像素图（带柔和 warning 圆角底）。"""
+    safe_dpr = max(1.0, float(dpr))
+    phys = max(1, int(round(icon_size * safe_dpr)))
+    pm = QPixmap(phys, phys)
+    pm.setDevicePixelRatio(safe_dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(pm)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(0.0, 0.0, float(icon_size), float(icon_size))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(tm.alpha_of(tm.warning, 22))
+        painter.drawRoundedRect(rect, 8.0, 8.0)
+        inset = max(4.0, icon_size * 0.22)
+        render_icon(painter, "warning", rect.adjusted(inset, inset, -inset, -inset), tm.warning)
+    finally:
+        painter.end()
+    return pm
+
+
+def _resolve_favorite_pixmap(path: str, name: str, exists: bool, dpr: float) -> Optional[QPixmap]:
+    """解析收藏夹卡片媒体图标：有效目录复用 ``FileIconManager``，失效目录用警示图标。"""
+    if not exists:
+        return _build_missing_icon_pixmap(ICON_SIZE, dpr=dpr)
+    pm = FileIconManager().get_icon_pixmap(
+        {"path": path, "name": name, "is_dir": True, "suffix": ""},
+        icon_size=ICON_SIZE,
+        dpr=dpr,
+    )
+    if pm is not None and not pm.isNull():
+        return pm
+    return None
 
 
 class _FavoritesCardFrame(QWidget):
@@ -170,274 +192,276 @@ class _EmptyStateBadge(QWidget):
             painter.end()
 
 
-class _FavoriteItemDelegate(QStyledItemDelegate):
-    """对齐文件信息卡片视觉语言的收藏夹双行列表项绘制委托。
+class FavoritesListWidget(StyledScrollArea):
+    """基于 ``StyledScrollArea`` 与 ``StyledInfoCard`` 的丝滑滚动收藏夹卡片列表。"""
 
-    不使用左侧选中指示条或强调色选中底；仅在 Hover 时叠加与
-    ``FileCardDelegate`` 一致的 ``tm.hover_veil`` 覆盖层。
-    """
-
-    def __init__(self, list_widget: FavoritesListWidget) -> None:
-        super().__init__(list_widget)
-        self._list_widget = list_widget
-        self._name_font = _make_ui_font(13, QFont.Weight.DemiBold)
-        self._path_font = _make_ui_font(12, QFont.Weight.Normal)
-        self._badge_font = _make_ui_font(10, QFont.Weight.Medium)
-
-    def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:  # noqa: N802 - Qt API
-        del option, index
-        return QSize(0, ROW_HEIGHT)
-
-    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:  # noqa: N802 - Qt API
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-
-        row = index.row()
-        hover_t = self._list_widget.hover_progress_for_row(row)
-        is_hovered = row == self._list_widget.hovered_row()
-
-        name = str(index.data(FAV_NAME_ROLE) or "")
-        path = str(index.data(Qt.ItemDataRole.UserRole) or "")
-        exists = bool(index.data(FAV_EXISTS_ROLE))
-
-        row_rect = QRectF(option.rect).adjusted(
-            ROW_MARGIN_H, ROW_MARGIN_V, -ROW_MARGIN_H, -ROW_MARGIN_V
-        )
-
-        # ── Hover 反馈（与 FileCardDelegate 一致：tm.hover_veil 渐变覆盖）──
-        if hover_t > 0.003:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(_scaled_alpha(tm.hover_veil, hover_t))
-            painter.drawRoundedRect(row_rect, ROW_RADIUS, ROW_RADIUS)
-
-        # ── 图标（直接复用文件信息卡片的 FileIconManager 图标集） ──
-        icon_x = row_rect.left() + ROW_PADDING_H
-        icon_y = row_rect.center().y() - ICON_SIZE / 2.0
-        icon_rect = QRectF(icon_x, icon_y, ICON_SIZE, ICON_SIZE)
-        if not exists:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(tm.alpha_of(tm.warning, 18))
-            painter.drawRoundedRect(icon_rect, 8.0, 8.0)
-            warn_rect = icon_rect.adjusted(7.0, 7.0, -7.0, -7.0)
-            render_icon(painter, "warning", warn_rect, tm.warning)
-        else:
-            dpr = float(painter.device().devicePixelRatioF() or 1.0)
-            pm = FileIconManager().get_icon_pixmap(
-                {"path": path, "name": name, "is_dir": True, "suffix": ""},
-                icon_size=ICON_SIZE,
-                dpr=dpr,
-            )
-            if pm is not None and not pm.isNull():
-                painter.drawPixmap(icon_rect, pm, QRectF(pm.rect()))
-            else:
-                render_icon(
-                    painter,
-                    "folder",
-                    icon_rect.adjusted(4.0, 4.0, -4.0, -4.0),
-                    tm.text_secondary,
-                )
-
-        # ── 文字排版区 ────────────────────────────────────────────
-        right_reserve = ACTION_BAR_RESERVED_WIDTH if is_hovered else ROW_PADDING_H
-        text_left = icon_rect.right() + ROW_GAP
-        text_right = row_rect.right() - right_reserve
-        text_width = max(40.0, text_right - text_left)
-
-        name_fm = QFontMetrics(self._name_font)
-        path_fm = QFontMetrics(self._path_font)
-        line_gap = 2.0
-        total_text_h = name_fm.height() + line_gap + path_fm.height()
-        text_top = row_rect.center().y() - total_text_h / 2.0
-
-        # 第一行：名称 + 可选的「失效」徽标
-        title_avail = text_width
-        badge_text = "失效"
-        badge_fm = QFontMetrics(self._badge_font)
-        badge_w = badge_fm.horizontalAdvance(badge_text) + 12.0
-        badge_h = badge_fm.height() + 2.0
-        if not exists:
-            title_avail = max(30.0, text_width - badge_w - 8.0)
-
-        elided_name = name_fm.elidedText(
-            name, Qt.TextElideMode.ElideRight, int(title_avail)
-        )
-        painter.setFont(self._name_font)
-        painter.setPen(tm.text if exists else tm.text_secondary)
-        name_rect = QRectF(text_left, text_top, title_avail, name_fm.height())
-        painter.drawText(
-            name_rect,
-            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-            elided_name,
-        )
-
-        if not exists:
-            actual_name_w = min(title_avail, float(name_fm.horizontalAdvance(elided_name)))
-            badge_x = text_left + actual_name_w + 8.0
-            badge_y = name_rect.center().y() - badge_h / 2.0
-            badge_rect = QRectF(badge_x, badge_y, badge_w, badge_h)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(tm.alpha_of(tm.warning, 20))
-            painter.drawRoundedRect(badge_rect, 4.0, 4.0)
-            painter.setFont(self._badge_font)
-            painter.setPen(tm.warning)
-            painter.drawText(
-                badge_rect,
-                int(Qt.AlignmentFlag.AlignCenter),
-                badge_text,
-            )
-
-        # 第二行：完整路径（中间省略，保留盘符与末级目录名）
-        elided_path = path_fm.elidedText(
-            path, Qt.TextElideMode.ElideMiddle, int(text_width)
-        )
-        painter.setFont(self._path_font)
-        painter.setPen(tm.text_secondary if exists else tm.text_hint)
-        path_rect = QRectF(
-            text_left, text_top + name_fm.height() + line_gap, text_width, path_fm.height()
-        )
-        painter.drawText(
-            path_rect,
-            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-            elided_path,
-        )
-
-        painter.restore()
-
-
-class FavoritesListWidget(QListWidget):
-    """带悬停渐变反馈与单击跳转的收藏夹列表。"""
-
-    hovered_row_changed = Signal(int)
-    rename_key_pressed = Signal(QListWidgetItem)
-    delete_key_pressed = Signal(QListWidgetItem)
+    open_requested = Signal(str)
+    rename_requested = Signal(str)
+    delete_requested = Signal(str)
+    context_menu_requested = Signal(str, QPoint)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setWidgetResizable(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.setMouseTracking(True)
-        self.setUniformItemSizes(True)
-        self.setFrameShape(QListWidget.Shape.NoFrame)
+        # 隐藏 QScrollArea 自带滚动条（避免切分 viewport 宽度导致右边距变宽），
+        # 改用独立的浮动 StyledScrollBar 覆盖在滚动区域最顶层。
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.setVerticalScrollBar(StyledScrollBar(self, Qt.Orientation.Vertical))
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.viewport().setMouseTracking(True)
-        self.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
-        self._hovered_row = -1
-        self._prev_hovered_row = -1
-        self._hover_progress = 0.0
+        self._container = QWidget(self)
+        self._container_layout = QVBoxLayout(self._container)
+        self._container_layout.setContentsMargins(6, 2, 6, 2)
+        self._container_layout.setSpacing(CARD_SPACING)
+        self._container_layout.addStretch()
+        self.setWidget(self._container)
 
-        self._hover_anim = QPropertyAnimation(self, b"hover_progress", self)
-        self._hover_anim.setDuration(120)
-        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        # 浮动覆盖层滚动条：直接挂在 FavoritesListWidget 上并置顶，不占用卡片布局宽度。
+        self._overlay_scrollbar = StyledScrollBar(self, Qt.Orientation.Vertical)
+        self._overlay_scrollbar.setFixedWidth(8)
+        self._overlay_scrollbar.raise_()
 
-        self.setItemDelegate(_FavoriteItemDelegate(self))
-        self.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
+        area_vbar = self.verticalScrollBar()
+        self._overlay_scrollbar.setRange(area_vbar.minimum(), area_vbar.maximum())
+        self._overlay_scrollbar.setSingleStep(area_vbar.singleStep())
+        self._overlay_scrollbar.setPageStep(area_vbar.pageStep())
+        area_vbar.rangeChanged.connect(self._sync_overlay_scrollbar_range)
+        area_vbar.valueChanged.connect(self._overlay_scrollbar.setValue)
+        self._overlay_scrollbar.valueChanged.connect(area_vbar.setValue)
+
+        self._cards: List[StyledInfoCard] = []
+        self._entries: List[Dict[str, object]] = []
+        self._cards_by_path: Dict[str, StyledInfoCard] = {}
+        self._current_index: int = -1
+
+        icons_root = Path(icons_dir())
+        self._edit_icon_path = str(icons_root / "edit.svg")
+        self._trash_icon_path = str(icons_root / "trash.svg")
+
+        # 立即安装丝滑滚动过滤器与边界弹性橡皮筋效果，并绑定浮动滚动条同步压缩动画。
+        StyledScrollArea.apply_to(
+            self,
+            enable_mouse_drag=False,
+            profile=StyledScrollArea.DEFAULT_PROFILE,
+            vertical_scrollbar=self._overlay_scrollbar,
+        )
+        self._scroller_initialized = True
 
         self.refresh_theme()
+        self._position_overlay_scrollbar()
 
-    # ── 动画属性 ───────────────────────────────────────────────────
+    # ── 浮动滚动条同步 ──────────────────────────────────────────────
 
-    def _get_hover_progress(self) -> float:
-        return self._hover_progress
+    @property
+    def overlay_scrollbar(self) -> StyledScrollBar:
+        """返回覆盖在滚动区域顶层的浮动垂直滚动条。"""
+        return self._overlay_scrollbar
 
-    def _set_hover_progress(self, value: float) -> None:
-        self._hover_progress = max(0.0, min(1.0, float(value)))
-        self.viewport().update()
+    def _sync_overlay_scrollbar_range(self, min_val: int, max_val: int) -> None:
+        area_vbar = self.verticalScrollBar()
+        self._overlay_scrollbar.setRange(min_val, max_val)
+        self._overlay_scrollbar.setSingleStep(area_vbar.singleStep())
+        self._overlay_scrollbar.setPageStep(area_vbar.pageStep())
+        self._overlay_scrollbar.setVisible(max_val > min_val)
+        self._position_overlay_scrollbar()
 
-    hover_progress = Property(float, _get_hover_progress, _set_hover_progress)
-
-    # ── 公共辅助方法 ───────────────────────────────────────────────
-
-    def hovered_row(self) -> int:
-        return self._hovered_row
-
-    def hover_progress_for_row(self, row: int) -> float:
-        if row == self._hovered_row:
-            return self._hover_progress
-        if row == self._prev_hovered_row:
-            return max(0.0, 1.0 - self._hover_progress)
-        return 0.0
-
-    def refresh_theme(self) -> None:
-        register_widget_qss(
-            self,
-            "QListWidget { background: transparent; border: none; outline: none; }"
-            "QListWidget::item { background: transparent; border: none; }",
-        )
-        self.viewport().update()
-
-    def clear_hover(self) -> None:
-        if self._hovered_row == -1:
-            return
-        self._prev_hovered_row = self._hovered_row
-        self._hovered_row = -1
-        enabled = is_animation_enabled("card_hover", default=True)
-        self._start_hover_anim(0.0 if enabled else 1.0)
-        self.hovered_row_changed.emit(-1)
-
-    def sync_indicator_immediately(self) -> None:
-        """保留兼容空方法（已移除左侧指示条）。"""
-        self.viewport().update()
-
-    # ── 内部动画调度 ───────────────────────────────────────────────
-
-    def _on_scroll_changed(self, _value: int) -> None:
-        if self._hovered_row >= 0:
-            self.hovered_row_changed.emit(self._hovered_row)
-
-    def _start_hover_anim(self, target: float) -> None:
-        if not is_animation_enabled("card_hover", default=True):
-            self._hover_anim.stop()
-            self._hover_progress = target
-            self.viewport().update()
-            return
-        self._hover_anim.stop()
-        self._hover_anim.setStartValue(0.0)
-        self._hover_anim.setEndValue(1.0)
-        self._hover_anim.start()
-
-    # ── 事件 ───────────────────────────────────────────────────────
-
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
-        idx = self.indexAt(event.position().toPoint())
-        new_row = idx.row() if idx.isValid() else -1
-        if new_row != self._hovered_row:
-            self._prev_hovered_row = self._hovered_row
-            self._hovered_row = new_row
-            self._start_hover_anim(1.0)
-            self.hovered_row_changed.emit(new_row)
-        super().mouseMoveEvent(event)
-
-    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt API
-        self.clear_hover()
-        super().leaveEvent(event)
-
-    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt API
-        key = event.key()
-        item = self.currentItem()
-        if key == Qt.Key.Key_F2 and item is not None:
-            self.rename_key_pressed.emit(item)
-            event.accept()
-            return
-        if key == Qt.Key.Key_Delete and item is not None:
-            self.delete_key_pressed.emit(item)
-            event.accept()
-            return
-        super().keyPressEvent(event)
+    def _position_overlay_scrollbar(self) -> None:
+        scrollbar_w = self._overlay_scrollbar.width()
+        scrollbar_pad = 2
+        x = max(0, self.width() - scrollbar_w)
+        y = scrollbar_pad
+        h = max(0, self.height() - 2 * scrollbar_pad)
+        self._overlay_scrollbar.setGeometry(x, y, scrollbar_w, h)
+        self._overlay_scrollbar.raise_()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
         super().resizeEvent(event)
-        if self._hovered_row >= 0:
-            self.hovered_row_changed.emit(self._hovered_row)
+        self._position_overlay_scrollbar()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
+        self._position_overlay_scrollbar()
+
+    # ── 公共属性与查询 ──────────────────────────────────────────────
+
+    @property
+    def cards(self) -> List[StyledInfoCard]:
+        """返回当前展示的收藏夹卡片控件列表。"""
+        return list(self._cards)
+
+    def count(self) -> int:
+        """返回当前展示的收藏夹条目数量。"""
+        return len(self._cards)
+
+    def card_at(self, index: int) -> Optional[StyledInfoCard]:
+        """按索引返回卡片控件；越界返回 ``None``。"""
+        if 0 <= index < len(self._cards):
+            return self._cards[index]
+        return None
+
+    def card_for_path(self, path: str) -> Optional[StyledInfoCard]:
+        """按路径返回卡片控件；不存在返回 ``None``。"""
+        return self._cards_by_path.get(path)
+
+    def entry_at(self, index: int) -> Optional[Dict[str, object]]:
+        """按索引返回条目元数据字典（含 ``name`` / ``path`` / ``exists``）。"""
+        if 0 <= index < len(self._entries):
+            return self._entries[index]
+        return None
+
+    def current_row(self) -> int:
+        """返回当前键盘焦点所在行索引，无焦点返回 ``-1``。"""
+        return self._current_index
+
+    def set_current_row(self, index: int) -> None:
+        """设置当前键盘焦点行并更新卡片焦点高亮。"""
+        if not self._cards:
+            self._current_index = -1
+            return
+        clamped = max(0, min(index, len(self._cards) - 1))
+        if clamped == self._current_index:
+            return
+        if 0 <= self._current_index < len(self._cards):
+            self._cards[self._current_index].set_keyboard_focused(False)
+        self._current_index = clamped
+        card = self._cards[clamped]
+        card.set_keyboard_focused(True)
+        self.ensureWidgetVisible(card, 0, CARD_SPACING)
+
+    def clear_cards(self) -> None:
+        """清空所有收藏夹卡片控件并重置键盘焦点索引。"""
+        for card in self._cards:
+            self._container_layout.removeWidget(card)
+            card.deleteLater()
+        self._cards.clear()
+        self._entries.clear()
+        self._cards_by_path.clear()
+        self._current_index = -1
+
+    def set_entries(self, entries: List[Dict[str, object]]) -> None:
+        """按条目列表重建所有 ``StyledInfoCard`` 卡片。"""
+        self.clear_cards()
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        for idx, entry in enumerate(entries):
+            path = str(entry.get("path") or "")
+            name = str(entry.get("name") or "") or os.path.basename(path.rstrip("\\/")) or path
+            exists = bool(entry.get("exists", os.path.isdir(path)))
+            subtitle = path if exists else f"路径不存在  ·  {path}"
+
+            card = StyledInfoCard(
+                layout_mode="horizontal",
+                title=name,
+                subtitle=subtitle,
+                overlay_enabled=True,
+                size_overrides=FAVORITE_CARD_OVERRIDES,
+                parent=self._container,
+            )
+            card.set_file_path(path)
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            pm = _resolve_favorite_pixmap(path, name, exists, dpr)
+            if pm is not None:
+                card.set_media_pixmap(pm)
+            else:
+                card.set_media_icon("📁" if exists else "⚠")
+
+            card.add_action(
+                "",
+                icon=self._edit_icon_path,
+                variant="ghost",
+                size="sm",
+                callback=lambda fp=path: self.rename_requested.emit(fp),
+                tooltip="重命名 (F2)",
+            )
+            card.add_action(
+                "",
+                icon=self._trash_icon_path,
+                variant="danger",
+                size="sm",
+                callback=lambda fp=path: self.delete_requested.emit(fp),
+                tooltip="删除 (Delete)",
+            )
+            card.clicked.connect(self.open_requested.emit)
+            card.right_clicked.connect(
+                lambda fp=path: self.context_menu_requested.emit(fp, QCursor.pos())
+            )
+
+            self._container_layout.insertWidget(idx, card)
+            self._cards.append(card)
+            self._entries.append({"name": name, "path": path, "exists": exists})
+            self._cards_by_path[path] = card
+
+    def update_card_name(self, path: str, new_name: str) -> None:
+        """原地更新指定路径卡片的标题。"""
+        for entry in self._entries:
+            if entry.get("path") == path:
+                entry["name"] = new_name
+                break
+        card = self._cards_by_path.get(path)
+        if card is not None:
+            card.set_title(new_name)
+
+    def refresh_theme(self) -> None:
+        """刷新滚动区域背景与卡片图标主题配色。"""
+        transparent_qss = "background: transparent; border: none;"
+        register_widget_qss(self, transparent_qss)
+        register_widget_qss(self.viewport(), transparent_qss)
+        register_widget_qss(self._container, transparent_qss)
+
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        for card, entry in zip(self._cards, self._entries):
+            path = str(entry.get("path") or "")
+            name = str(entry.get("name") or "")
+            exists = bool(entry.get("exists", True))
+            pm = _resolve_favorite_pixmap(path, name, exists, dpr)
+            if pm is not None:
+                card.set_media_pixmap(pm)
+            card.update()
+
+    def sync_indicator_immediately(self) -> None:
+        """保留兼容空方法（刷新视口绘制）。"""
+        self.viewport().update()
+
+    # ── 键盘导航与快捷操作 ──────────────────────────────────────────
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt API
+        key = event.key()
+        if not self._cards:
+            super().keyPressEvent(event)
+            return
+
+        if key == Qt.Key.Key_Down:
+            target = 0 if self._current_index < 0 else self._current_index + 1
+            self.set_current_row(target)
+            event.accept()
+            return
+        if key == Qt.Key.Key_Up:
+            target = 0 if self._current_index < 0 else self._current_index - 1
+            self.set_current_row(target)
+            event.accept()
+            return
+
+        if 0 <= self._current_index < len(self._entries):
+            path = str(self._entries[self._current_index].get("path") or "")
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.open_requested.emit(path)
+                event.accept()
+                return
+            if key == Qt.Key.Key_F2:
+                self.rename_requested.emit(path)
+                event.accept()
+                return
+            if key == Qt.Key.Key_Delete:
+                self.delete_requested.emit(path)
+                event.accept()
+                return
+
+        super().keyPressEvent(event)
 
 
 class FavoritesDialogContent(QWidget):
-    """收藏夹弹窗主体视图（顶部工具条 + 卡片式三态容器 + 行内操作栏）。"""
+    """收藏夹弹窗主体视图（顶部工具条 + 卡片式三态容器 + 丝滑滚动卡片列表）。"""
 
     open_requested = Signal(str)
     rename_requested = Signal(str)
@@ -495,17 +519,11 @@ class FavoritesDialogContent(QWidget):
         self._stack.setContentsMargins(0, 0, 0, 0)
         card_layout.addLayout(self._stack)
 
-        # 状态 0：收藏夹列表（单击即跳转）
+        # 状态 0：丝滑滚动的 StyledInfoCard 卡片列表
         self._list_widget = FavoritesListWidget(self._card)
-        self._list_widget.itemClicked.connect(self._on_item_activated)
-        self._list_widget.itemActivated.connect(self._on_item_activated)
-        self._list_widget.rename_key_pressed.connect(
-            lambda item: self._emit_item_path(item, self.rename_requested)
-        )
-        self._list_widget.delete_key_pressed.connect(
-            lambda item: self._emit_item_path(item, self.delete_requested)
-        )
-        self._list_widget.hovered_row_changed.connect(self._position_action_bar)
+        self._list_widget.open_requested.connect(self.open_requested.emit)
+        self._list_widget.rename_requested.connect(self.rename_requested.emit)
+        self._list_widget.delete_requested.connect(self.delete_requested.emit)
         self._stack.addWidget(self._list_widget)
 
         # 状态 1：暂无收藏
@@ -532,36 +550,6 @@ class FavoritesDialogContent(QWidget):
 
         root.addWidget(self._card)
 
-        # ── 3. 复用行内操作按钮栏（挂在 viewport 上） ─────────────
-        self._action_bar = QWidget(self._list_widget.viewport())
-        register_widget_qss(self._action_bar, "background: transparent;")
-        action_layout = QHBoxLayout(self._action_bar)
-        action_layout.setContentsMargins(0, 0, 0, 0)
-        action_layout.setSpacing(4)
-
-        icons_root = Path(icons_dir())
-        edit_icon_path = str(icons_root / "edit.svg")
-        trash_icon_path = str(icons_root / "trash.svg")
-
-        self._act_rename_btn = StyledButton(
-            icon=edit_icon_path, size="sm", variant="ghost"
-        )
-        self._act_rename_btn.setToolTip("重命名 (F2)")
-        self._act_delete_btn = StyledButton(
-            icon=trash_icon_path, size="sm", variant="danger"
-        )
-        self._act_delete_btn.setToolTip("删除 (Delete)")
-        self._act_rename_btn.clicked.connect(
-            lambda: self._emit_hovered_action(self.rename_requested)
-        )
-        self._act_delete_btn.clicked.connect(
-            lambda: self._emit_hovered_action(self.delete_requested)
-        )
-        action_layout.addWidget(self._act_rename_btn)
-        action_layout.addWidget(self._act_delete_btn)
-        self._action_bar.adjustSize()
-        self._action_bar.hide()
-
         # ── 主题订阅 ───────────────────────────────────────────────
         tm.theme_changed.connect(self.refresh_theme)
         tm.colors_updated.connect(self.refresh_theme)
@@ -572,10 +560,12 @@ class FavoritesDialogContent(QWidget):
 
     @property
     def list_widget(self) -> FavoritesListWidget:
+        """返回收藏夹丝滑滚动卡片列表容器。"""
         return self._list_widget
 
     @property
     def search_edit(self) -> StyledLineEdit:
+        """返回顶部搜索输入框。"""
         return self._search_edit
 
     @property
@@ -588,6 +578,7 @@ class FavoritesDialogContent(QWidget):
         favorites: List[Dict[str, str]],
         current_path: Optional[str] = None,
     ) -> None:
+        """替换收藏夹数据并刷新可见卡片。"""
         self._all_favorites = [
             {"name": str(f.get("name") or ""), "path": str(f.get("path") or "")}
             for f in favorites
@@ -599,24 +590,21 @@ class FavoritesDialogContent(QWidget):
         self._rebuild_visible_items()
 
     def update_item_name(self, path: str, new_name: str) -> None:
+        """原地更新指定路径收藏项的名称。"""
         for fav in self._all_favorites:
             if fav["path"] == path:
                 fav["name"] = new_name
                 break
-        for i in range(self._list_widget.count()):
-            item = self._list_widget.item(i)
-            if item and item.data(Qt.ItemDataRole.UserRole) == path:
-                item.setData(FAV_NAME_ROLE, new_name)
-                item.setText(f"{new_name}  -  {path}")
-                break
-        self._list_widget.viewport().update()
+        self._list_widget.update_card_name(path, new_name)
 
     def remove_item_by_path(self, path: str) -> None:
+        """按路径移除收藏项并刷新视图状态。"""
         self._all_favorites = [f for f in self._all_favorites if f["path"] != path]
         self._update_add_button_state()
         self._rebuild_visible_items()
 
     def refresh_theme(self, *_args) -> None:
+        """响应主题或强调色变化刷新全部子控件。"""
         self._list_widget.refresh_theme()
         self._card.update()
         self._search_icon.update()
@@ -639,7 +627,7 @@ class FavoritesDialogContent(QWidget):
         title_text: str,
         desc_text: str,
         button_text: str,
-        on_click,
+        on_click: Callable[[], None],
         parent: Optional[QWidget] = None,
     ) -> dict:
         page = QWidget(parent)
@@ -708,21 +696,14 @@ class FavoritesDialogContent(QWidget):
             else list(self._all_favorites)
         )
 
-        self._action_bar.hide()
-        self._list_widget.clear_hover()
-        self._list_widget.clear()
-
+        entries: List[Dict[str, object]] = []
         for fav in filtered:
             path = fav["path"]
             name = fav["name"] or os.path.basename(path.rstrip("\\/")) or path
             exists = os.path.isdir(path)
-            item = QListWidgetItem(f"{name}  -  {path}")
-            item.setData(Qt.ItemDataRole.UserRole, path)
-            item.setData(FAV_NAME_ROLE, name)
-            item.setData(FAV_EXISTS_ROLE, exists)
-            item.setToolTip(path if exists else f"{path}\n（路径不存在或已被移动）")
-            item.setSizeHint(QSize(0, ROW_HEIGHT))
-            self._list_widget.addItem(item)
+            entries.append({"name": name, "path": path, "exists": exists})
+
+        self._list_widget.set_entries(entries)
 
         if total == 0:
             self._stack.setCurrentIndex(1)
@@ -730,45 +711,6 @@ class FavoritesDialogContent(QWidget):
             self._stack.setCurrentIndex(2)
         else:
             self._stack.setCurrentIndex(0)
-
-    def _position_action_bar(self, row: int) -> None:
-        if row < 0 or row >= self._list_widget.count():
-            self._action_bar.hide()
-            return
-        item = self._list_widget.item(row)
-        if item is None:
-            self._action_bar.hide()
-            return
-        rect = self._list_widget.visualItemRect(item)
-        if rect.isEmpty():
-            self._action_bar.hide()
-            return
-        bar_w = self._action_bar.width()
-        bar_h = self._action_bar.height()
-        x = rect.right() - ROW_MARGIN_H - 10 - bar_w
-        y = rect.center().y() - bar_h // 2
-        self._action_bar.move(QPoint(max(0, x), max(0, y)))
-        self._action_bar.show()
-        self._action_bar.raise_()
-
-    def _on_item_activated(self, item: QListWidgetItem) -> None:
-        self._emit_item_path(item, self.open_requested)
-
-    def _emit_hovered_action(self, signal) -> None:
-        row = self._list_widget.hovered_row()
-        if row < 0:
-            row = self._list_widget.currentRow()
-        item = self._list_widget.item(row)
-        if item is not None:
-            self._emit_item_path(item, signal)
-
-    @staticmethod
-    def _emit_item_path(item: Optional[QListWidgetItem], signal) -> None:
-        if item is None:
-            return
-        path = item.data(Qt.ItemDataRole.UserRole)
-        if path:
-            signal.emit(str(path))
 
     # ── 事件过滤（同步搜索图标位置） ───────────────────────────────
 

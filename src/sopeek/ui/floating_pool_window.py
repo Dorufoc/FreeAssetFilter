@@ -155,12 +155,16 @@ from components.styled_badge import StyledBadge
 from components.styled_divider import StyledDivider
 from components.styled_icon_button import StyledIconButton
 from components.styled_info_card import StyledInfoCard
-from components.styled_scroll_area import StyledScrollArea
+from components.styled_scroll_area import StyledScrollArea, StyledScrollBar
 from sopeek.services.staging_pool_service import StagingPoolService
 from sopeek.ui.components.icon_utils import render_svg_icon
 from sopeek.ui.components.styled_button import lerp_color
 from sopeek.ui.components.styled_context_menu import StyledContextMenu
 from sopeek.ui.elevated_drop import ElevatedDropFallbackMixin
+from sopeek.ui.layout.file_pool_layout import (
+    FilePoolLayout,
+    PendingDeleteController,
+)
 from sopeek.ui.mica.acrylic_backdrop import (
     RoundedAcrylicBackdrop,
     WcaAcrylicBackdrop,
@@ -178,6 +182,7 @@ from sopeek.ui.mica.winapi import (
     window_rect,
 )
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
+from sopeek.utils.animation_settings import is_animation_enabled
 from sopeek.utils.app_logger import debug, info, warning
 from sopeek.utils.screen_utils import screen_work_area
 from theme import tm
@@ -224,11 +229,15 @@ DRAG_STRETCH_DURATION_MS = 180
 SNAP_ANIM_DURATION_MS = 220
 """int: 边缘贴边吸附归位动画时长（ms，仅松手后触发）。"""
 
-ITEM_ENTER_DURATION_MS = 200
-"""int: 条目加入列表时的滑入淡入动画时长（ms）。"""
+ITEM_ENTER_DURATION_MS = 100
+"""int: 条目加入列表时的滑入淡入动画时长（ms，对齐 FilePoolLayout）。"""
 
-ITEM_EXIT_DURATION_MS = 160
-"""int: 条目移出列表时的滑出淡出动画时长（ms）。"""
+ITEM_EXIT_DURATION_MS = 100
+"""int: 条目移出列表时的滑出淡出 / 占位折叠动画时长（ms，对齐 FilePoolLayout）。"""
+
+_CARD_MOTION_MIN_SLIDE = 28
+_CARD_MOTION_MAX_SLIDE = 96
+_CARD_MOTION_SLIDE_RATIO = 0.18
 
 PRESS_ANIM_DURATION_MS = 90
 """int: 按下压缩动画时长（ms）。"""
@@ -688,6 +697,8 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         # 条目进/出动画句柄（保持引用避免被 GC 提前回收）
         self._row_anims: list[QAbstractAnimation] = []
         self._exiting_rows: list[QWidget] = []
+        self._row_collapse_anims: dict[str, QParallelAnimationGroup] = {}
+        self._local_removing_paths: set[str] = set()
 
         # 展开 / 拉伸方向的固定边（True = 以右 / 下缘为固定边）：形态变化前
         # 由 _update_anchor 按「距工作区哪侧更近」重算，绘制与几何共用同一
@@ -738,6 +749,15 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self._exit_anim: Optional[QParallelAnimationGroup] = None
 
         self._build_content()
+
+        # 右键待删除二次确认控制器（直接复用文件池状态机与视觉）
+        self._pending_delete = PendingDeleteController(
+            self,
+            card_getter=self._get_row_by_path,
+            is_removing=lambda p: any(r.path == p for r in self._exiting_rows),
+            on_confirm_remove=self._remove_item_with_undo,
+            subscription_prefix="floating_pool.pending_delete",
+        )
 
         # 持久单次防抖定时器：合并同轮多次 set_items，超时重建条目行。
         self._debounce_timer = QTimer(self)
@@ -795,7 +815,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
 
         root_layout = QVBoxLayout(self._content)
         root_layout.setContentsMargins(
-            _CARD_MARGIN + 12,
+            _CARD_MARGIN + 10,
             _CARD_MARGIN + 5,
             _CARD_MARGIN + 10,
             _CARD_MARGIN + 8,
@@ -853,22 +873,35 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         root_layout.addWidget(self._title_divider)
         root_layout.addSpacing(4)
 
-        # 滚动条目列表：竖向滚动条必须是**真正可见**的 ``StyledScrollBar``
-        # （``StyledScrollArea`` 构造时已装入），支持滑块拖动与轨道点击跳转；
-        # 历史实现用 ``ScrollBarAlwaysOff`` 把整条滚动条藏掉，只剩滚轮可用。
+        # 滚动条目列表：隐藏 QScrollArea 内置滚动条占位列，改用浮动覆盖层
+        # ``StyledScrollBar`` 叠加在滚动区顶层（与 FilePoolLayout 同机制），
+        # 确保文件卡片左右边距始终严格对称、滚动条不挤占卡片宽度。
         self._scroll_area = StyledScrollArea(self._content)
         self._scroll_area.setWidgetResizable(True)
         self._scroll_area.setFrameShape(QFrame.NoFrame)
         self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         # 只对滚动区自身去底色：无选择器的片段会泄漏到子控件（含滚动条）。
         register_widget_qss(
             self._scroll_area,
             "QScrollArea { background-color: transparent; border: none; }",
         )
         self._scroll_area.viewport().setAutoFillBackground(False)
-        self._style_vertical_scrollbar()
         root_layout.addWidget(self._scroll_area, 1)
+
+        # 浮动覆盖层滚动条（叠加在滚动区右侧顶层，不参与卡片布局）
+        self._overlay_scrollbar = StyledScrollBar(self._content)
+        self._overlay_scrollbar.setFixedWidth(max(6, _SCROLL_BAR_WIDTH + 4))
+        self._style_vertical_scrollbar()
+        area_vbar = self._scroll_area.verticalScrollBar()
+        self._overlay_scrollbar.setRange(area_vbar.minimum(), area_vbar.maximum())
+        self._overlay_scrollbar.setSingleStep(area_vbar.singleStep())
+        self._overlay_scrollbar.setPageStep(area_vbar.pageStep())
+        area_vbar.rangeChanged.connect(self._sync_overlay_scrollbar_range)
+        self._overlay_scrollbar.valueChanged.connect(area_vbar.setValue)
+        area_vbar.valueChanged.connect(self._overlay_scrollbar.setValue)
+        StyledScrollArea.bind_scrollbar(self._scroll_area, self._overlay_scrollbar)
+        self._overlay_scrollbar.raise_()
 
         self._rows_container = QWidget()
         self._rows_container.setAttribute(Qt.WA_TranslucentBackground)
@@ -894,26 +927,65 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
 
         self._rows: list[_PoolItemRow] = []
 
+        # 底部撤回横幅控制器（直接复用文件池 ToastHost 规格）
+        self._undo_banner_host = FilePoolLayout.create_undo_banner_host(
+            self._content,
+            margin_x=_CARD_MARGIN + 10,
+            margin_bottom=_CARD_MARGIN + 10,
+            gap=6,
+        )
+        self._undo_banner_host.reposition()
+
         self._content.setGeometry(self.rect())
         self._content.setVisible(self._expanded)
+        self._update_overlay_scrollbar_geometry()
         self._apply_label_styles()
 
     def _style_vertical_scrollbar(self) -> None:
-        """校准竖向 ``StyledScrollBar`` 的视觉度量（与主界面浮动滚动条同口径）。
+        """校准浮动覆盖层 ``StyledScrollBar`` 的视觉度量（与主界面浮动滚动条同口径）。
 
-        滚动条命中宽度来自 ``sizeHint()``（8px）；滑块本体只 4px（悬停 /
-        拖动时 6px）、2px 贴边内缩 —— 与 ``StyledScrollArea`` 默认值一致，
-        这里显式声明以便浮窗面板跟随同一套视觉参数。
+        滚动条命中宽度来自 ``setFixedWidth``（8px）；滑块本体 4px（悬停 /
+        拖动时 6px）、2px 贴边内缩 —— 与 ``FilePoolLayout`` 保持一致。
         """
-        configure = getattr(
-            self._scroll_area.verticalScrollBar(), "configure", None
-        )
+        bar = getattr(self, "_overlay_scrollbar", None)
+        if bar is None:
+            return
+        configure = getattr(bar, "configure", None)
         if callable(configure):
             configure(
                 normal_width=_SCROLL_BAR_WIDTH,
                 hover_width=_SCROLL_BAR_HOVER_WIDTH,
                 padding=2,
             )
+
+    def _sync_overlay_scrollbar_range(self, min_val: int, max_val: int) -> None:
+        """同步浮动覆盖层滚动条的范围与步长，并更新其顶层几何。"""
+        bar = getattr(self, "_overlay_scrollbar", None)
+        if bar is None:
+            return
+        area_vbar = self._scroll_area.verticalScrollBar()
+        bar.setRange(min_val, max_val)
+        bar.setSingleStep(area_vbar.singleStep())
+        bar.setPageStep(area_vbar.pageStep())
+        self._update_overlay_scrollbar_geometry()
+
+    def _update_overlay_scrollbar_geometry(self) -> None:
+        """把浮动覆盖层滚动条贴齐滚动区右侧顶层，不挤占文件卡片宽度。"""
+        bar = getattr(self, "_overlay_scrollbar", None)
+        area = getattr(self, "_scroll_area", None)
+        content = getattr(self, "_content", None)
+        if bar is None or area is None or content is None:
+            return
+        geo = area.geometry()
+        if geo.width() <= 0 or geo.height() <= 0:
+            return
+        scrollbar_pad = 6
+        scrollbar_w = bar.width()
+        scrollbar_x = content.width() - _CARD_MARGIN - 2 - scrollbar_w
+        scrollbar_y = geo.y() + scrollbar_pad
+        scrollbar_h = max(0, geo.height() - 2 * scrollbar_pad)
+        bar.setGeometry(scrollbar_x, scrollbar_y, scrollbar_w, scrollbar_h)
+        bar.raise_()
 
     def _apply_label_styles(self) -> None:
         """按当前主题重注册标题标签样式（强调色圆点由 ``paintEvent`` 绘制）。"""
@@ -1013,6 +1085,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             return
 
         self._expanded = False
+        self._pending_delete.cancel()
         # 回收也要按**当前位置**重算固定边（展开 / 收拢同一套判定）：形变
         # 方向与最终几何必须同源，否则圆形会朝旧锚定角缩回、再被几何落定
         # 拉到新一侧，出现可见跳变。
@@ -1274,6 +1347,10 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         content = getattr(self, "_content", None)
         if content is not None:
             content.setGeometry(self.rect())
+        self._update_overlay_scrollbar_geometry()
+        banner_host = getattr(self, "_undo_banner_host", None)
+        if banner_host is not None:
+            banner_host.reposition()
         self._sync_content_mask()
         self._sync_window_region()
 
@@ -1284,7 +1361,10 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             self._sync_window_region(force=True)
 
     def hideEvent(self, event) -> None:
-        """隐藏浮窗时同步隐藏底层亚克力伴生窗口。"""
+        """隐藏浮窗时同步隐藏底层亚克力伴生窗口并退订待删除帧时钟。"""
+        pending = getattr(self, "_pending_delete", None)
+        if pending is not None:
+            pending.cancel()
         if self._acrylic_backdrop is not None:
             self._acrylic_backdrop.hide()
         super().hideEvent(event)
@@ -1620,6 +1700,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         """
         # 退出即记忆位置（只存折叠态左上角 + 屏幕环境指纹，见 _persist_position）
         self._persist_position()
+        self._pending_delete.cancel()
         self._debounce_timer.stop()
         self._settle_timer.stop()
         self._entrance_guard.stop()
@@ -3192,9 +3273,10 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         old_by_path: dict[str, _PoolItemRow] = {r.path: r for r in self._rows}
         animate = self.isVisible() and self._expanded
 
-        # 1) 移出消失的条目（播滑出淡出动画，或不可见时立即移除）
+        # 1) 移出消失的条目（播滑出淡出 + 占位折叠补位动画，或不可见时立即移除）
         removed_rows = [r for r in self._rows if r.path not in new_paths]
         for row in removed_rows:
+            self._pending_delete.cancel(row.path)
             if animate:
                 self._play_row_exit_animation(row)
             else:
@@ -3202,27 +3284,53 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
                 row.setParent(None)
                 row.deleteLater()
 
-        # 2) 按新顺序重排已有条目并创建新增条目
+        # 2) 按新顺序更新已有条目并创建新增条目（若顺序未变不重排，避免打乱退场占位）
+        remaining_old = [r for r in self._rows if r.path in new_paths]
+        order_changed = [r.path for r in remaining_old] != [
+            p for p, _ in valid_items if p in old_by_path
+        ]
         new_rows: list[_PoolItemRow] = []
         insert_pos = 0
         for path, item in valid_items:
+            norm = os.path.normpath(path)
+            self._local_removing_paths.discard(norm)
             existing = old_by_path.get(path)
             if existing is not None:
                 row = existing
                 row.update_item_data(item)
-                self._rows_layout.removeWidget(row)
-                self._rows_layout.insertWidget(insert_pos, row)
+                if order_changed:
+                    self._rows_layout.removeWidget(row)
+                    self._rows_layout.insertWidget(insert_pos, row)
             else:
-                row = _PoolItemRow(item, self._rows_container)
+                # 撤回竞态保护：先取消同路径残留的占位折叠动画
+                self._cancel_row_collapse(norm)
+                row = _PoolItemRow(
+                    item,
+                    self._rows_container,
+                    on_rename=self._rename_item,
+                    on_remove=self._remove_item_with_undo,
+                    on_right_click=self._on_row_right_clicked,
+                )
                 row.set_show_thumbnail_type_badge(self._show_thumbnail_type_badge)
-                self._rows_layout.insertWidget(insert_pos, row)
                 if animate:
+                    self._rows_layout.insertWidget(insert_pos, row)
+                    self._rows_layout.activate()
                     self._play_row_enter_animation(row)
+                else:
+                    self._rows_layout.insertWidget(insert_pos, row)
             new_rows.append(row)
             insert_pos += 1
 
         self._rows = new_rows
-        valid = len(new_rows)
+        self._update_count_and_empty_state()
+        self._pending_items = None
+        # 条目列表变更后，下次展开前重新预热一次。
+        self._panel_warmed = False
+        self.update()
+
+    def _update_count_and_empty_state(self) -> None:
+        """同步标题计数徽标与空态提示可见性。"""
+        valid = len(self._rows)
         self._count_label.setText("存储池")
         if getattr(self, "_count_badge", None) is not None:
             badge_text = "99+" if valid > 99 else str(valid)
@@ -3231,32 +3339,53 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             self._count_badge.color_variant = "primary" if valid > 0 else "default"
         self._empty_hint.setVisible(valid == 0)
         self._count = valid
-        self._pending_items = None
-        # 条目列表变更后，下次展开前重新预热一次。
-        self._panel_warmed = False
-        self.update()
+
+    def _slide_offset_for_rect(self, rect: QRect) -> int:
+        """计算水平滑入/滑出偏移量（对齐 FilePoolLayout：宽度 18%，限制 28~96px）。"""
+        width = rect.width() if rect.isValid() else self._rows_container.width()
+        if width <= 0:
+            width = self._rows_container.width()
+        return max(
+            _CARD_MOTION_MIN_SLIDE,
+            min(_CARD_MOTION_MAX_SLIDE, int(width * _CARD_MOTION_SLIDE_RATIO)),
+        )
 
     def _play_row_enter_animation(self, row: _PoolItemRow) -> None:
-        """播放新加入条目的滑入 + 淡入动画（使用 StyledInfoCard 原生属性）。"""
+        """播放新加入条目的左侧滑入 + 淡入动画（对齐 FilePoolLayout 列表模式）。"""
+        if not is_animation_enabled("file_record_changes", default=True):
+            row.card_opacity = 1.0
+            row.x_offset = 0
+            row.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+            return
+
+        slide = self._slide_offset_for_rect(row.geometry())
+        row.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         row.card_opacity = 0.0
-        row.x_offset = 18
+        row.x_offset = -slide
+
         group = QParallelAnimationGroup(self)
         fade = QPropertyAnimation(row, b"card_opacity", group)
         fade.setDuration(ITEM_ENTER_DURATION_MS)
         fade.setEasingCurve(QEasingCurve.OutCubic)
         fade.setStartValue(0.0)
         fade.setEndValue(1.0)
-        slide = QPropertyAnimation(row, b"x_offset", group)
-        slide.setDuration(ITEM_ENTER_DURATION_MS)
-        slide.setEasingCurve(QEasingCurve.OutCubic)
-        slide.setStartValue(18)
-        slide.setEndValue(0)
+        slide_anim = QPropertyAnimation(row, b"x_offset", group)
+        slide_anim.setDuration(ITEM_ENTER_DURATION_MS)
+        slide_anim.setEasingCurve(QEasingCurve.OutCubic)
+        slide_anim.setStartValue(-slide)
+        slide_anim.setEndValue(0)
         group.addAnimation(fade)
-        group.addAnimation(slide)
+        group.addAnimation(slide_anim)
 
         def _cleanup() -> None:
             if group in self._row_anims:
                 self._row_anims.remove(group)
+            try:
+                row.card_opacity = 1.0
+                row.x_offset = 0
+                row.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+            except RuntimeError:
+                pass
             group.deleteLater()
 
         group.finished.connect(_cleanup)
@@ -3264,22 +3393,64 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         group.start()
 
     def _play_row_exit_animation(self, row: _PoolItemRow) -> None:
-        """播放移出条目的滑出 + 淡出动画，完成后摘除并销毁。"""
+        """播放移出条目的左侧滑出 + 淡出动画，并用透明占位折叠带动下方卡片上移。"""
+        norm = os.path.normpath(str(row.path)) if row.path else ""
+        if not is_animation_enabled("file_record_changes", default=True):
+            try:
+                self._rows_layout.removeWidget(row)
+                row.setParent(None)
+                row.deleteLater()
+            except RuntimeError:
+                pass
+            return
+
+        self._cancel_row_collapse(norm)
         row.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._rows_layout.activate()
+        start_rect = row.geometry()
+        if not start_rect.isValid() or start_rect.height() <= 0:
+            try:
+                self._rows_layout.removeWidget(row)
+                row.setParent(None)
+                row.deleteLater()
+            except RuntimeError:
+                pass
+            return
+
+        removed_index = self._rows_layout.indexOf(row)
+        placeholder: Optional[QWidget] = None
+        if removed_index >= 0:
+            placeholder = QWidget(self._rows_container)
+            placeholder.setFixedHeight(start_rect.height())
+            # 临时透明占位控件：退出期间撑住位置，结束后高度动画归零带动下方卡片上移
+            placeholder.setStyleSheet("background: transparent; border: none;")
+            self._rows_layout.insertWidget(removed_index, placeholder)
+
+        self._rows_layout.removeWidget(row)
+        row.setGeometry(start_rect)
+        row.raise_()
         self._exiting_rows.append(row)
+
+        slide = self._slide_offset_for_rect(start_rect)
+        end_rect = QRect(
+            start_rect.x() - slide,
+            start_rect.y(),
+            start_rect.width(),
+            start_rect.height(),
+        )
         group = QParallelAnimationGroup(self)
+        geom = QPropertyAnimation(row, b"geometry", group)
+        geom.setDuration(ITEM_EXIT_DURATION_MS)
+        geom.setEasingCurve(QEasingCurve.InCubic)
+        geom.setStartValue(start_rect)
+        geom.setEndValue(end_rect)
         fade = QPropertyAnimation(row, b"card_opacity", group)
         fade.setDuration(ITEM_EXIT_DURATION_MS)
-        fade.setEasingCurve(QEasingCurve.OutCubic)
+        fade.setEasingCurve(QEasingCurve.InCubic)
         fade.setStartValue(float(row.card_opacity))
         fade.setEndValue(0.0)
-        slide = QPropertyAnimation(row, b"x_offset", group)
-        slide.setDuration(ITEM_EXIT_DURATION_MS)
-        slide.setEasingCurve(QEasingCurve.OutCubic)
-        slide.setStartValue(int(row.x_offset))
-        slide.setEndValue(-20)
+        group.addAnimation(geom)
         group.addAnimation(fade)
-        group.addAnimation(slide)
 
         def _finish() -> None:
             if group in self._row_anims:
@@ -3287,19 +3458,86 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             if row in self._exiting_rows:
                 self._exiting_rows.remove(row)
             try:
-                self._rows_layout.removeWidget(row)
                 row.setParent(None)
                 row.deleteLater()
             except RuntimeError:
                 pass
             group.deleteLater()
+            if placeholder is not None:
+                self._collapse_row_placeholder(norm, placeholder)
 
         group.finished.connect(_finish)
         self._row_anims.append(group)
         group.start()
 
+    def _collapse_row_placeholder(
+        self, removed_path: str, placeholder: QWidget
+    ) -> None:
+        """将透明占位控件高度动画到 0，通过布局带动下方卡片平滑整体上移。"""
+        start_height = placeholder.height()
+        if start_height <= 0 or not is_animation_enabled(
+            "file_record_changes", default=True
+        ):
+            try:
+                self._rows_layout.removeWidget(placeholder)
+                placeholder.setParent(None)
+                placeholder.deleteLater()
+            except RuntimeError:
+                pass
+            return
+
+        placeholder.setMinimumHeight(0)
+        placeholder.setMaximumHeight(start_height)
+        group = QParallelAnimationGroup(self)
+        for prop in (b"minimumHeight", b"maximumHeight"):
+            anim = QPropertyAnimation(placeholder, prop, group)
+            anim.setDuration(ITEM_EXIT_DURATION_MS)
+            anim.setStartValue(start_height)
+            anim.setEndValue(0)
+            anim.setEasingCurve(QEasingCurve.InOutCubic)
+            group.addAnimation(anim)
+        group._placeholder = placeholder  # type: ignore[attr-defined]
+
+        def _cleanup() -> None:
+            self._row_collapse_anims.pop(removed_path, None)
+            try:
+                self._rows_layout.removeWidget(placeholder)
+                placeholder.setParent(None)
+                placeholder.deleteLater()
+            except RuntimeError:
+                pass
+            group.deleteLater()
+
+        group.finished.connect(_cleanup)
+        self._row_collapse_anims[removed_path] = group
+        group.start()
+
+    def _cancel_row_collapse(self, removed_path: str) -> None:
+        """停止指定路径的占位折叠动画并清理占位控件（幂等）。"""
+        group = self._row_collapse_anims.pop(removed_path, None)
+        if group is None:
+            return
+        try:
+            group.stop()
+        except RuntimeError:
+            pass
+        placeholder = getattr(group, "_placeholder", None)
+        if placeholder is not None:
+            try:
+                self._rows_layout.removeWidget(placeholder)
+                placeholder.setParent(None)
+                placeholder.deleteLater()
+            except RuntimeError:
+                pass
+        try:
+            group.deleteLater()
+        except RuntimeError:
+            pass
+
     def _clear_rows(self) -> None:
-        """移除并延迟销毁当前全部条目行与在途退场条目。"""
+        """移除并延迟销毁当前全部条目行、退场条目与占位折叠动画。"""
+        for path in list(self._row_collapse_anims.keys()):
+            self._cancel_row_collapse(path)
         for anim in list(self._row_anims):
             try:
                 anim.stop()
@@ -3316,6 +3554,98 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
                 pass
         self._rows.clear()
         self._exiting_rows.clear()
+        self._local_removing_paths.clear()
+
+    # ── 卡片重命名 / 右键两次删除 / 底部撤回 Toast（复用文件池）──
+
+    def _get_row_by_path(self, file_path: str) -> Optional[_PoolItemRow]:
+        """按规范化路径查找当前列表中的条目卡片。"""
+        norm = os.path.normpath(str(file_path)) if file_path else ""
+        if not norm:
+            return None
+        for row in self._rows:
+            if os.path.normpath(str(row.path)) == norm:
+                return row
+        return None
+
+    def _on_row_right_clicked(self, file_path: str) -> None:
+        """条目卡片右键：直接复用文件池待删除二次确认状态机。"""
+        self._pending_delete.request_right_click(file_path)
+
+    def _rename_item(self, file_path: str) -> None:
+        """重命名条目显示名：直接复用文件池 ``rename_file_by_path``。"""
+        pool = self._host_file_pool()
+        if pool is None:
+            return
+        rename_fn = getattr(pool, "rename_file_by_path", None)
+        if callable(rename_fn):
+            rename_fn(file_path)
+
+    def _remove_item_with_undo(self, file_path: str) -> None:
+        """移除条目并在浮窗底部展示撤回 Toast（直接复用文件池移除与撤回）。"""
+        norm = os.path.normpath(str(file_path)) if file_path else ""
+        if not norm:
+            return
+        self._pending_delete.cancel(norm)
+        # 浮窗内立即播放与文件池同款的向左滑出 + 占位折叠动画
+        row = self._get_row_by_path(norm)
+        if row is not None:
+            self._rows.remove(row)
+            self._local_removing_paths.add(norm)
+            self._update_count_and_empty_state()
+            if self.isVisible() and self._expanded:
+                self._play_row_exit_animation(row)
+            else:
+                self._rows_layout.removeWidget(row)
+                row.setParent(None)
+                row.deleteLater()
+
+        pool = self._host_file_pool()
+        if pool is None:
+            self.remove_file_requested.emit(norm)
+            return
+
+        captured: list[tuple[str, list[dict]]] = []
+        items_removed = getattr(pool, "items_removed", None)
+        conn = None
+        if items_removed is not None:
+            conn = items_removed.connect(
+                lambda bid, snaps: captured.append((bid, snaps))
+            )
+        try:
+            pool.remove_file(norm, show_banner=False)
+        finally:
+            if conn is not None:
+                try:
+                    QObject.disconnect(conn)
+                except (RuntimeError, TypeError):
+                    pass
+
+        if captured:
+            batch_id, snapshots = captured[-1]
+            self._show_undo_banner(pool, batch_id, snapshots)
+
+    def _show_undo_banner(
+        self, pool: QWidget, batch_id: str, snapshots: list[dict]
+    ) -> None:
+        """复用文件池横幅规格在浮窗底端展示带倒计时与撤回按钮的 Toast。"""
+        duration_ms = int(getattr(pool, "_undo_banner_duration_ms", 5000))
+        def _on_undo(bid: str = batch_id) -> None:
+            for snap in snapshots:
+                p = snap.get("path")
+                if p:
+                    self._local_removing_paths.discard(os.path.normpath(str(p)))
+            pool.undo_remove_batch(bid)
+
+        FilePoolLayout.show_undo_toast_on(
+            self._undo_banner_host,
+            batch_id,
+            snapshots,
+            duration_ms=duration_ms,
+            on_action=_on_undo,
+            on_dismiss=lambda bid=batch_id: pool.expire_undo_batch(bid),
+        )
+        self._undo_banner_host.reposition()
 
     # ── 拖出复制 ────────────────────────────────────────────────
 
@@ -3707,17 +4037,25 @@ _POOL_CARD_SIZE_OVERRIDES = {
 
 
 class _PoolItemRow(StyledInfoCard):
-    """浮窗展开列表中的单个文件卡片（直接复用 ``StyledInfoCard``）。
+    """浮窗展开列表中的单个文件卡片（直接复用 ``StyledInfoCard`` 与文件池能力）。
 
     复用 ``StyledInfoCard`` 的全部自绘、主题配色、悬停动画、圆角、tooltip
-    以及 ``card_opacity`` / ``x_offset`` 进出动画属性；本子类仅补充：
+    以及 ``card_opacity`` / ``x_offset`` 进出动画属性，并直接复用文件池的
+    右侧 hover 操作按钮（重命名 / 移除）与待删除二次确认视觉态；本子类仅补充：
 
     * 从 ``file_info`` 适配标题 / 文件大小副标题与 ``FileIconManager`` 图标；
-    * 按住左键移动超阈值时委托给 :class:`FloatingPoolWindow` 启动拖出复制。
+    * 按住左键移动超阈值时委托给 :class:`FloatingPoolWindow` 启动拖出复制；
+    * 消费右键菜单事件，使单个卡片右键用于两次删除确认而不弹出浮窗菜单。
     """
 
     def __init__(
-        self, file_info: dict, parent: Optional[QWidget] = None
+        self,
+        file_info: dict,
+        parent: Optional[QWidget] = None,
+        *,
+        on_rename: Optional[Callable[[str], None]] = None,
+        on_remove: Optional[Callable[[str], None]] = None,
+        on_right_click: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.file_info = file_info
         self.path = str(file_info.get("path") or "")
@@ -3727,7 +4065,7 @@ class _PoolItemRow(StyledInfoCard):
             title=self._display_name(),
             subtitle=StagingPoolService.format_file_size(file_info.get("size")),
             desc="",
-            overlay_enabled=False,
+            overlay_enabled=True,
             size_overrides=_POOL_CARD_SIZE_OVERRIDES,
             parent=parent,
         )
@@ -3735,6 +4073,14 @@ class _PoolItemRow(StyledInfoCard):
         self.setFixedHeight(_ROW_HEIGHT)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setCursor(Qt.OpenHandCursor)
+        FilePoolLayout.populate_card_actions(
+            self,
+            self.path,
+            on_rename=on_rename,
+            on_remove=on_remove,
+        )
+        if on_right_click is not None:
+            self.right_clicked.connect(on_right_click)
         self.refresh_icon()
 
     def _display_name(self) -> str:
@@ -3832,6 +4178,10 @@ class _PoolItemRow(StyledInfoCard):
         self._press_pos = None
         self.setCursor(Qt.OpenHandCursor)
         super().mouseReleaseEvent(event)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        """消费文件卡片右键菜单事件，避免冒泡触发浮窗全局右键菜单。"""
+        event.accept()
 
 
 class _EmptyState(QWidget):

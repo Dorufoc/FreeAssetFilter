@@ -3076,9 +3076,10 @@ class FileSelectorLayout(QWidget):
             current_path=self._current_path,
         )
         list_widget = content.list_widget
-        list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
-        list_widget.customContextMenuRequested.connect(
-            lambda pos: self._show_favorite_context_menu(list_widget, pos)
+        list_widget.context_menu_requested.connect(
+            lambda path, global_pos: self._show_favorite_path_context_menu(
+                path, global_pos, list_widget, content, dialog
+            )
         )
 
         content.open_requested.connect(
@@ -3135,8 +3136,36 @@ class FileSelectorLayout(QWidget):
         path = item.data(Qt.ItemDataRole.UserRole)
         self._open_favorite_path(str(path or ""), dialog if isinstance(dialog, StyledDialog) else None)
 
+    def _show_favorite_path_context_menu(
+        self,
+        path: str,
+        global_pos,
+        list_widget,
+        content: FavoritesDialogContent,
+        dialog: Optional[StyledDialog],
+    ) -> None:
+        """收藏夹卡片的右键菜单：打开 / 重命名 / 删除。"""
+        if not path:
+            return
+        menu = StyledContextMenu(parent=list_widget)
+        menu.add_item(
+            "打开",
+            callback=lambda: self._open_favorite_path(path, dialog),
+        )
+        menu.add_separator()
+        menu.add_item(
+            "重命名",
+            callback=lambda: self._rename_favorite_by_path(path, content),
+        )
+        menu.add_item(
+            "删除",
+            danger=True,
+            callback=lambda: self._delete_favorite_by_path(path, content),
+        )
+        menu.exec(global_pos)
+
     def _show_favorite_context_menu(self, list_widget, pos) -> None:
-        """收藏夹项的右键菜单：打开 / 重命名 / 删除。"""
+        """收藏夹项的右键菜单：打开 / 重命名 / 删除（兼容旧 QListWidget）。"""
         item = list_widget.itemAt(pos)
         if not item:
             return
@@ -5324,6 +5353,18 @@ class FileSelectorLayout(QWidget):
         left_margin = total_side_margin // 2
         right_margin = total_side_margin - left_margin
 
+        # 先更新模型卡片尺寸，再更新 gridSize/margins：QListView.setGridSize()
+        # 会同步执行 doItemsLayout() 并查询 delegate.sizeHint()，若在之后才
+        # set_card_width()，uniformItemSizes=True 会把旧模式的宽度缓存为所有
+        # 条目的 visualRect（例如卡片→列表切换后条形卡片被压成方块宽度）。
+        card_size_changed = (
+            self._file_model._card_width != card_width
+            or self._file_model._card_height != card_height
+        )
+        # 保持 grid_offset_x=0，避免 hover 时卡片绘制超出自身 grid cell 产生残影
+        self._file_model.set_grid_offset_x(0)
+        self._file_model.set_card_width(card_width, card_height)
+
         # 先将 Batched 批大小对齐为列数整数倍，再更新 gridSize/margins，
         # 确保紧随其后的重排不会在行中切分批次。
         aligned_batch = self._aligned_batch_size(max_cols)
@@ -5345,11 +5386,8 @@ class FileSelectorLayout(QWidget):
         margins_changed = self._file_list.viewportMargins() != new_margins
         if margins_changed:
             self._file_list.setViewportMargins(new_margins)
-        if batch_changed and not grid_changed and not margins_changed:
+        if (batch_changed or card_size_changed) and not grid_changed and not margins_changed:
             self._file_list.scheduleDelayedItemsLayout()
-        # 保持 grid_offset_x=0，避免 hover 时卡片绘制超出自身 grid cell 产生残影
-        self._file_model.set_grid_offset_x(0)
-        self._file_model.set_card_width(card_width, card_height)
         # 记录网格几何快照（空白位右键命中判定使用；与 gridSize 同一处更新）
         self._grid_cols = max_cols
         self._grid_card_size = QSize(card_width, card_height)
@@ -5388,10 +5426,22 @@ class FileSelectorLayout(QWidget):
                 LIST_CONFIG, self._card_scale
             )
         gap = int(5 * self._card_scale)
-        if self._file_list.batchSize() != _BASE_LAYOUT_BATCH_SIZE:
+        # 先更新模型卡片尺寸，再设置 gridSize/margins：QListView.setGridSize()
+        # 会同步执行 doItemsLayout() 并查询 delegate.sizeHint()，确保
+        # uniformItemSizes=True 缓存的是列表模式全宽而非切换前的卡片宽度。
+        card_size_changed = (
+            self._file_model._card_width != card_width
+            or self._file_model._card_height != card_height
+        )
+        self._file_model.set_grid_offset_x(0)
+        self._file_model.set_card_width(card_width, card_height)
+
+        batch_changed = self._file_list.batchSize() != _BASE_LAYOUT_BATCH_SIZE
+        if batch_changed:
             self._file_list.setBatchSize(_BASE_LAYOUT_BATCH_SIZE)
         new_grid = QSize(file_list_width, card_height + gap)
-        if self._file_list.gridSize() != new_grid:
+        grid_changed = self._file_list.gridSize() != new_grid
+        if grid_changed:
             self._file_list.setGridSize(new_grid)
 
         # 左右边距恒定且对称：右侧预留滚动条浮动覆盖层宽度，
@@ -5406,10 +5456,11 @@ class FileSelectorLayout(QWidget):
         # 首尾呼吸留白改为滚动内容内部的上下内边距，并与卡片间距保持一致。
         self._file_list.set_content_vertical_padding(gap, gap)
         new_margins = QMargins(left_margin, 0, right_margin, 0)
-        if self._file_list.viewportMargins() != new_margins:
+        margins_changed = self._file_list.viewportMargins() != new_margins
+        if margins_changed:
             self._file_list.setViewportMargins(new_margins)
-        self._file_model.set_grid_offset_x(0)
-        self._file_model.set_card_width(card_width, card_height)
+        if (batch_changed or card_size_changed) and not grid_changed and not margins_changed:
+            self._file_list.scheduleDelayedItemsLayout()
         # 记录网格几何快照（空白位右键命中判定使用；列表模式恒为单列）
         self._grid_cols = 1
         self._grid_card_size = QSize(card_width, card_height)
@@ -5586,7 +5637,7 @@ class FileSelectorLayout(QWidget):
             self._card_btn.set_svg_icon(str(icons_dir / "list.svg"))
             self._card_btn.setToolTip("切换为列表视图")
             self._cancel_folder_size_tasks(clear_cache=False)
-        QTimer.singleShot(0, self._update_grid_size)
+        self._update_grid_size()
 
     def set_section_styles(
         self,

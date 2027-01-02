@@ -556,3 +556,177 @@ def test_floating_pool_drag_card_snapshot_and_dim_state(qapp, monkeypatch, tmp_p
     finally:
         win.close()
         win.deleteLater()
+
+
+def test_floating_pool_row_hover_actions_two_click_delete_and_undo_toast(
+    qapp, monkeypatch, tmp_path
+) -> None:
+    """浮窗卡片直接复用文件池的 hover 重命名/删除按钮、右键两次删除与底部撤回 Toast。"""
+    import os
+    from types import SimpleNamespace
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QContextMenuEvent
+    from sopeek.ui.layout.file_pool_layout import FilePoolLayout
+
+    pool = FilePoolLayout()
+    pool._suspend_backup_save = True
+    f1 = tmp_path / "alpha.txt"
+    f2 = tmp_path / "beta.txt"
+    f1.write_text("a", encoding="utf-8")
+    f2.write_text("bb", encoding="utf-8")
+    p1 = os.path.normpath(str(f1))
+    p2 = os.path.normpath(str(f2))
+    pool.add_file({"path": p1, "name": "alpha.txt", "size": 1})
+    pool.add_file({"path": p2, "name": "beta.txt", "size": 2})
+
+    win = _make_window(monkeypatch)
+    try:
+        win._host_window = SimpleNamespace(_file_pool=pool)
+        win.set_items(pool.items)
+        win._rebuild_list()
+        assert len(win._rows) == 2
+
+        row1, row2 = win._rows[0], win._rows[1]
+        # 1) hover 操作按钮直接复用文件池规格（重命名 ghost + 移除 danger）
+        assert row1._overlay_enabled is True
+        assert len(row1._actions) == 2
+        assert row1._actions[0][2] == "ghost"
+        assert row1._actions[0][5] == "重命名"
+        assert row1._actions[1][2] == "danger"
+        assert row1._actions[1][5] == "从文件池移除"
+
+        # 2) 重命名按钮直接调用文件池 rename_file_by_path
+        renamed: list[str] = []
+        monkeypatch.setattr(pool, "rename_file_by_path", lambda fp: renamed.append(fp))
+        row1._actions[0][4]()
+        assert renamed == [p1]
+
+        # 3) 卡片自身消费右键菜单事件，不冒泡打开浮窗菜单
+        ctx_event = QContextMenuEvent(
+            QContextMenuEvent.Reason.Mouse, QPoint(4, 4), QPoint(100, 100)
+        )
+        row1.contextMenuEvent(ctx_event)
+        assert ctx_event.isAccepted() is True
+
+        # 4) 右键单卡两次删除（且全局单卡互斥）
+        row1.right_clicked.emit(p1)
+        assert row1.is_pending_delete() is True
+        assert row2.is_pending_delete() is False
+        assert win._pending_delete.path == p1
+
+        # 右键第二张卡：自动取消第一张卡的待删除态
+        row2.right_clicked.emit(p2)
+        assert row1.is_pending_delete() is False
+        assert row2.is_pending_delete() is True
+        assert win._pending_delete.path == p2
+
+        # 再次右键第二张卡：触发移除并在浮窗底部展示撤回 Toast（主池不重复弹）
+        row2.right_clicked.emit(p2)
+        assert win._pending_delete.path is None
+        assert len(pool._undo_banner_host._toasts) == 0
+        assert len(win._undo_banner_host._toasts) == 1
+        toast = win._undo_banner_host._toasts[0]
+        assert toast.parent() is win._content
+        assert "beta.txt" in toast.message()
+        btn = toast.action_button()
+        assert btn is not None
+        assert btn.text() == "撤回"
+
+        # 5) 点击撤回按钮调用文件池 undo_remove_batch 恢复原位
+        btn.click()
+        qapp.processEvents()
+        paths = [os.path.normpath(fi["path"]) for fi in pool.items]
+        assert paths == [p1, p2]
+    finally:
+        win.close()
+        win.deleteLater()
+        pool.close()
+        pool.deleteLater()
+
+
+def test_floating_pool_overlay_scrollbar_and_symmetric_card_margins(
+    qapp, monkeypatch, tmp_path
+) -> None:
+    """滚动条应作为顶层浮动覆盖层叠加在滚动区右侧，不挤占文件卡片宽度，左右边距严格对称。"""
+    from PySide6.QtCore import QPoint
+
+    win = _make_window(monkeypatch)
+    try:
+        items = []
+        for i in range(12):
+            fp = tmp_path / f"item_{i}.txt"
+            fp.write_text("x", encoding="utf-8")
+            items.append({"path": str(fp), "name": f"item_{i}.txt", "size": 1})
+        win.set_expanded(True)
+        win.set_items(items)
+        win._rebuild_list()
+        win.show()
+        win._content.setVisible(True)
+        win._content.layout().activate()
+        win._rows_container.layout().activate()
+        win._update_overlay_scrollbar_geometry()
+        qapp.processEvents()
+
+        assert win._scroll_area.verticalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+        assert win._overlay_scrollbar.parent() is win._content
+
+        row = win._rows[0]
+        left_in_content = row.mapTo(win._content, QPoint(0, 0)).x()
+        right_in_content = (
+            win._content.width()
+            - row.mapTo(win._content, QPoint(row.width(), 0)).x()
+        )
+        assert left_in_content == right_in_content
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_floating_pool_card_enter_exit_and_placeholder_collapse_animations(
+    qapp, monkeypatch, tmp_path
+) -> None:
+    """卡片移入从左侧淡入滑入、移出向左淡出滑出并用占位折叠带动下方卡片上移（对齐文件池）。"""
+    from PySide6.QtCore import QEasingCurve
+    import sopeek.ui.floating_pool_window as fpw_mod
+
+    monkeypatch.setattr(fpw_mod, "is_animation_enabled", lambda *_a, **_kw: True)
+    win = _make_window(monkeypatch)
+    try:
+        f1 = tmp_path / "one.txt"
+        f2 = tmp_path / "two.txt"
+        f1.write_text("1", encoding="utf-8")
+        f2.write_text("2", encoding="utf-8")
+        win.set_expanded(True)
+        win.show()
+        win._content.setVisible(True)
+
+        win.set_items([
+            {"path": str(f1), "name": "one.txt", "size": 1},
+            {"path": str(f2), "name": "two.txt", "size": 1},
+        ])
+        win._rebuild_list()
+        row1 = win._rows[0]
+
+        # 入场：从左侧负偏移滑入 + 淡入，100ms OutCubic
+        assert row1.x_offset < 0
+        assert row1.card_opacity == 0.0
+        assert len(win._row_anims) == 2
+        enter_group = win._row_anims[0]
+        assert enter_group.animationAt(0).duration() == 100
+        assert enter_group.animationAt(0).easingCurve().type() == QEasingCurve.OutCubic
+
+        # 退场：移除第一条，应插入等高占位控件并播放向左滑出淡出（100ms InCubic）
+        win.set_items([{"path": str(f2), "name": "two.txt", "size": 1}])
+        win._rebuild_list()
+        assert row1 in win._exiting_rows
+        assert len(win._rows) == 1
+        assert win._rows_layout.count() >= 2
+        exit_group = win._row_anims[-1]
+        assert exit_group.animationAt(0).duration() == 100
+        assert exit_group.animationAt(0).easingCurve().type() == QEasingCurve.InCubic
+        start_rect = exit_group.animationAt(0).startValue()
+        end_rect = exit_group.animationAt(0).endValue()
+        assert end_rect.x() < start_rect.x()
+    finally:
+        win.close()
+        win.deleteLater()

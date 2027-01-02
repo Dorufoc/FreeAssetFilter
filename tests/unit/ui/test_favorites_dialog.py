@@ -8,18 +8,21 @@ import sys
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QListWidget
+from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import QApplication, QWidget
 
 _UI_ROOT = str(Path(__file__).resolve().parents[3] / "src" / "sopeek" / "ui")
 if _UI_ROOT not in sys.path:
     sys.path.insert(0, _UI_ROOT)
 
 from components.favorites_dialog_view import (  # noqa: E402
-    FAV_EXISTS_ROLE,
-    FAV_NAME_ROLE,
     FavoritesDialogContent,
+    FavoritesListWidget,
 )
+from components.styled_button import StyledButton  # noqa: E402
+from components.styled_info_card import StyledInfoCard  # noqa: E402
+from components.styled_scroll_area import StyledScrollArea, StyledScrollBar  # noqa: E402
 from theme import tm  # noqa: E402
 
 
@@ -43,8 +46,28 @@ def test_empty_state_and_add_button_state(qapp, tmp_path: Path):
     assert view._add_current_btn.isEnabled()
 
 
-def test_populate_and_exists_role(qapp, tmp_path: Path):
-    """正常目录与失效目录的 FAV_EXISTS_ROLE / FAV_NAME_ROLE 标记正确。"""
+def test_list_uses_styled_scroll_area_and_smooth_scroll(qapp, tmp_path: Path):
+    """收藏夹列表必须继承 StyledScrollArea、启用顶层浮动 StyledScrollBar 并安装丝滑滚动过滤器。"""
+    del qapp
+    d1 = tmp_path / "scroll_dir"
+    d1.mkdir()
+    view = FavoritesDialogContent(
+        favorites=[{"name": "滚动测试", "path": str(d1)}],
+        current_path=str(tmp_path),
+    )
+    lw = view.list_widget
+    assert isinstance(lw, FavoritesListWidget)
+    assert isinstance(lw, StyledScrollArea)
+    assert lw.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    assert isinstance(lw.overlay_scrollbar, StyledScrollBar)
+    assert lw.overlay_scrollbar.parentWidget() is lw
+    margins = lw._container_layout.contentsMargins()
+    assert margins.left() == margins.right()
+    assert getattr(lw.viewport(), "_smooth_wheel_filter", None) is not None
+
+
+def test_populate_reuses_styled_info_card_and_exists_flag(qapp, tmp_path: Path):
+    """收藏夹条目复用 StyledInfoCard，并正确标记正常/失效目录。"""
     del qapp
     valid_dir = tmp_path / "assets"
     valid_dir.mkdir()
@@ -59,17 +82,40 @@ def test_populate_and_exists_role(qapp, tmp_path: Path):
     )
 
     assert view.current_state == 0
-    assert isinstance(view.list_widget, QListWidget)
     assert view.list_widget.count() == 2
     # 当前路径已在收藏夹中，添加按钮禁用
     assert not view._add_current_btn.isEnabled()
 
-    item0 = view.list_widget.item(0)
-    item1 = view.list_widget.item(1)
-    assert item0.data(FAV_NAME_ROLE) == "素材库"
-    assert item0.data(FAV_EXISTS_ROLE) is True
-    assert item1.data(FAV_NAME_ROLE) == "旧目录"
-    assert item1.data(FAV_EXISTS_ROLE) is False
+    card0 = view.list_widget.card_at(0)
+    card1 = view.list_widget.card_at(1)
+    assert isinstance(card0, StyledInfoCard)
+    assert isinstance(card1, StyledInfoCard)
+    assert card0._title == "素材库"
+    assert card0._subtitle == str(valid_dir)
+    assert card1._title == "旧目录"
+    assert "路径不存在" in card1._subtitle
+    assert view.list_widget.entry_at(0)["exists"] is True
+    assert view.list_widget.entry_at(1)["exists"] is False
+
+
+def test_card_actions_use_styled_button_svgs(qapp, tmp_path: Path):
+    """每张收藏夹卡片通过 add_action 复用 edit.svg / trash.svg 操作按钮。"""
+    del qapp
+    d1 = tmp_path / "svg_dir"
+    d1.mkdir()
+    view = FavoritesDialogContent(
+        favorites=[{"name": "SVG测试", "path": str(d1)}],
+        current_path=str(tmp_path),
+    )
+    card = view.list_widget.card_at(0)
+    assert card is not None
+    assert len(card._actions) == 2
+    assert card._actions[0][1].endswith("edit.svg")
+    assert card._actions[1][1].endswith("trash.svg")
+    assert card._actions[0][2] == "ghost"
+    assert card._actions[1][2] == "danger"
+    overlay_btns = card._overlay_widget.findChildren(StyledButton)
+    assert len(overlay_btns) == 2
 
 
 def test_search_filter_and_no_match_state(qapp, tmp_path: Path):
@@ -102,7 +148,7 @@ def test_search_filter_and_no_match_state(qapp, tmp_path: Path):
 
 
 def test_update_name_and_remove_item(qapp, tmp_path: Path):
-    """原地重命名和删除应更新列表、计数，删空后切回空状态。"""
+    """原地重命名和删除应更新卡片、计数，删空后切回空状态。"""
     del qapp
     p1 = str(tmp_path / "a")
     os.makedirs(p1, exist_ok=True)
@@ -113,9 +159,10 @@ def test_update_name_and_remove_item(qapp, tmp_path: Path):
     assert view.current_state == 0
 
     view.update_item_name(p1, "A-新名称")
-    item = view.list_widget.item(0)
-    assert item.data(FAV_NAME_ROLE) == "A-新名称"
-    assert item.data(Qt.ItemDataRole.UserRole) == p1
+    card = view.list_widget.card_at(0)
+    assert card is not None
+    assert card._title == "A-新名称"
+    assert card._file_path == p1
 
     view.remove_item_by_path(p1)
     assert view.current_state == 1
@@ -124,8 +171,8 @@ def test_update_name_and_remove_item(qapp, tmp_path: Path):
     assert view._add_current_btn.isEnabled()
 
 
-def test_signals_and_theme_refresh(qapp, tmp_path: Path):
-    """操作信号正确发射，主题切换刷新无异常。"""
+def test_signals_keyboard_and_theme_refresh(qapp, tmp_path: Path):
+    """卡片点击、操作回调、键盘快捷操作与主题切换刷新均正常。"""
     del qapp
     d1 = tmp_path / "docs"
     d1.mkdir()
@@ -140,16 +187,25 @@ def test_signals_and_theme_refresh(qapp, tmp_path: Path):
     view.delete_requested.connect(lambda p: events.append(("delete", p)))
     view.add_current_requested.connect(lambda: events.append(("add", "")))
 
-    item = view.list_widget.item(0)
-    view.list_widget.itemClicked.emit(item)
-    view.list_widget.itemActivated.emit(item)
-    view.list_widget.rename_key_pressed.emit(item)
-    view.list_widget.delete_key_pressed.emit(item)
+    card = view.list_widget.card_at(0)
+    assert card is not None
+    card.clicked.emit(str(d1))
+    card._actions[0][4]()
+    card._actions[1][4]()
+
+    view.list_widget.set_current_row(0)
+    view.list_widget.keyPressEvent(
+        QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F2, Qt.KeyboardModifier.NoModifier)
+    )
+    view.list_widget.keyPressEvent(
+        QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier)
+    )
     view._add_current_btn.click()
 
     assert events == [
         ("open", str(d1)),
-        ("open", str(d1)),
+        ("rename", str(d1)),
+        ("delete", str(d1)),
         ("rename", str(d1)),
         ("delete", str(d1)),
         ("add", ""),
@@ -162,50 +218,8 @@ def test_signals_and_theme_refresh(qapp, tmp_path: Path):
     tm.theme_changed.emit("dark" if tm.is_dark_theme() else "light")
 
 
-def test_hover_animation_call_signature(qapp, tmp_path: Path):
-    """触发悬停动画与离开清理不应因 is_animation_enabled 签名抛错。"""
-    del qapp
-    d1 = tmp_path / "hover_dir"
-    d1.mkdir()
-    view = FavoritesDialogContent(
-        favorites=[{"name": "悬停测试", "path": str(d1)}],
-        current_path=str(tmp_path),
-    )
-    lw = view.list_widget
-    lw._hovered_row = 0
-    lw.clear_hover()
-    assert lw.hovered_row() == -1
-    lw._start_hover_anim(1.0)
-
-
-def test_action_bar_uses_styled_button_svgs(qapp, tmp_path: Path):
-    """右侧 hover 操作栏仅保留编辑/删除两个 StyledButton，并使用 icons 目录 SVG。"""
-    del qapp
-    from components.styled_button import StyledButton
-
-    d1 = tmp_path / "svg_dir"
-    d1.mkdir()
-    view = FavoritesDialogContent(
-        favorites=[{"name": "SVG测试", "path": str(d1)}],
-        current_path=str(tmp_path),
-    )
-    assert not hasattr(view, "_act_open_btn")
-    assert isinstance(view._act_rename_btn, StyledButton)
-    assert isinstance(view._act_delete_btn, StyledButton)
-    assert view._act_rename_btn._svg_icon_path.endswith("edit.svg")
-    assert view._act_delete_btn._svg_icon_path.endswith("trash.svg")
-
-
 def test_construction_emits_no_toplevel_window_flash(qapp, tmp_path: Path):
-    """构造 FavoritesDialogContent 时不得有子控件以顶层窗口身份短暂弹出。
-
-    回归保护：过去 ``QStackedLayout()`` 在挂载到父布局前调用 ``addWidget``，
-    会触发首项 ``FavoritesListWidget`` 在无父控件状态下执行 ``show()``，
-    导致打开收藏夹弹窗前桌面闪烁一个 256×192 的原生小窗口。
-    """
-    from PySide6.QtCore import QEvent, QObject
-    from PySide6.QtWidgets import QWidget
-
+    """构造 FavoritesDialogContent 时不得有子控件以顶层窗口身份短暂弹出。"""
     flashed_windows: list[tuple[str, str]] = []
 
     class _TopLevelWatcher(QObject):
@@ -238,6 +252,3 @@ def test_construction_emits_no_toplevel_window_flash(qapp, tmp_path: Path):
     assert view_non_empty.list_widget.parentWidget() is view_non_empty._card
     assert not view_empty.list_widget.isWindow()
     assert view_empty.list_widget.parentWidget() is view_empty._card
-
-
-

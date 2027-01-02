@@ -367,6 +367,160 @@ class _PoolCardsLayout(QLayout):
         return max(0, total - rect.y() + margins.bottom())
 
 
+class PendingDeleteController:
+    """右键待删除二次确认控制器（文件池与全局浮窗共用同一状态机）。
+
+    - 首次右键：目标卡片进入待删除态（全局单卡互斥，自动取消旧待删除卡）
+      并启动倒计时（帧时钟高刷 + 单发 ``QTimer`` 超时兜底），返回 ``False``；
+    - 超时内再次右键同一卡片：取消待删除态并触发 ``on_confirm_remove``，返回 ``True``。
+    """
+
+    def __init__(
+        self,
+        owner: QWidget,
+        *,
+        card_getter: Callable[[str], Optional[StyledInfoCard]],
+        is_removing: Optional[Callable[[str], bool]] = None,
+        on_confirm_remove: Callable[[str], None],
+        duration_ms_getter: Optional[Callable[[], int]] = None,
+        duration_ms: int = 3000,
+        subscription_prefix: str = "file_pool.pending_delete",
+    ) -> None:
+        self._owner = owner
+        self._card_getter = card_getter
+        self._is_removing = is_removing
+        self._on_confirm_remove = on_confirm_remove
+        self._duration_ms_getter = duration_ms_getter
+        self._default_duration_ms = int(duration_ms)
+        self._subscription_key = f"{subscription_prefix}:{id(owner)}"
+        self._hr_token = f"{subscription_prefix}.hr:{id(owner)}"
+        self._path: Optional[str] = None
+        self._deadline: float = 0.0
+        self._subscribed: bool = False
+        self._timer = QTimer(owner)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._on_timeout)
+
+    def _current_duration_ms(self) -> int:
+        if self._duration_ms_getter is not None:
+            return max(1, int(self._duration_ms_getter()))
+        return max(1, int(self._default_duration_ms))
+
+    @property
+    def path(self) -> Optional[str]:
+        """当前处于待删除二次确认态的卡片路径（无则 None）。"""
+        return self._path
+
+    def request_right_click(self, file_path: str) -> bool:
+        """处理单卡右键请求；返回 True 表示已确认并触发移除。"""
+        normalized_path = os.path.normpath(str(file_path)) if file_path else ""
+        if not normalized_path:
+            return False
+        card = self._card_getter(normalized_path)
+        if card is None:
+            return False
+        if self._is_removing is not None and self._is_removing(normalized_path):
+            return False
+
+        now = time.perf_counter()
+        if self._path == normalized_path and now <= self._deadline:
+            self.cancel(normalized_path)
+            self._on_confirm_remove(normalized_path)
+            return True
+
+        # 全局单卡互斥：先取消上一张待删除卡片
+        self.cancel()
+        duration_ms = self._current_duration_ms()
+        self._path = normalized_path
+        self._deadline = now + float(duration_ms) / 1000.0
+        self._timer.start(duration_ms)
+        secs = max(1, int(math.ceil(duration_ms / 1000.0)))
+        try:
+            card.set_pending_delete(True, ratio=1.0, remaining_seconds=secs)
+        except RuntimeError:
+            self._path = None
+            return False
+        self._subscribe_clock()
+        return False
+
+    def cancel(self, file_path: Optional[str] = None) -> None:
+        """取消当前待删除态卡片（幂等）。"""
+        current = self._path
+        if not current:
+            self.unsubscribe_clock()
+            return
+        if file_path is not None and os.path.normpath(str(file_path)) != current:
+            return
+        self._path = None
+        self._deadline = 0.0
+        self._timer.stop()
+        self.unsubscribe_clock()
+        card = self._card_getter(current)
+        if card is not None:
+            try:
+                card.set_pending_delete(False, ratio=0.0, remaining_seconds=0)
+            except RuntimeError:
+                pass
+
+    def _subscribe_clock(self) -> None:
+        if self._subscribed:
+            return
+        self._subscribed = True
+        sched = frame_scheduler()
+        sched.request_high_rate(self._hr_token)
+        sched.subscribe(
+            self._subscription_key,
+            self._tick,
+            hz=None,
+            priority=3,
+            owner=self._owner,
+        )
+
+    def unsubscribe_clock(self) -> None:
+        """退订待删除倒计时帧时钟（幂等）。"""
+        if not self._subscribed:
+            return
+        self._subscribed = False
+        try:
+            sched = frame_scheduler()
+            sched.unsubscribe(self._subscription_key)
+            sched.release_high_rate(self._hr_token)
+        except Exception:  # noqa: BLE001 - 清理阶段容错
+            pass
+
+    def _on_timeout(self) -> None:
+        """单发超时兜底：确保待删除态到期准时恢复正常。"""
+        if not self._path:
+            return
+        remaining_s = self._deadline - time.perf_counter()
+        if remaining_s <= 0.002:
+            self.cancel(self._path)
+        else:
+            self._timer.start(max(1, int(math.ceil(remaining_s * 1000.0))))
+
+    def _tick(self) -> None:
+        """帧时钟回调：推送待删除倒计时进度，超时自动恢复正常态。"""
+        path = self._path
+        if not path:
+            self.cancel()
+            return
+        card = self._card_getter(path)
+        if card is None:
+            self.cancel()
+            return
+        remaining_s = self._deadline - time.perf_counter()
+        if remaining_s <= 0.0:
+            self.cancel(path)
+            return
+        total_s = max(0.001, float(self._current_duration_ms()) / 1000.0)
+        ratio = max(0.0, min(1.0, remaining_s / total_s))
+        secs = max(1, int(math.ceil(remaining_s)))
+        try:
+            card.update_pending_delete_countdown(ratio, secs)
+        except RuntimeError:
+            self.cancel(path)
+
+
 class FilePoolLayout(QWidget):
     """文件池布局（中间栏）"""
 
@@ -415,16 +569,16 @@ class FilePoolLayout(QWidget):
         self.previewing_file_path: Optional[str] = None
         self._card_widgets: dict[str, StyledInfoCard] = {}  # path → card
         self._removing_paths: set[str] = set()  # 正在播放移除动画的路径
-        # ── 右键待删除二次确认状态（全局单卡互斥）──────────────────────
-        self._pending_delete_path: Optional[str] = None
-        self._pending_delete_deadline: float = 0.0
+        # ── 右键待删除二次确认状态（全局单卡互斥，与浮窗共用控制器）──
         self._pending_delete_duration_ms: int = 3000
-        self._pending_delete_subscribed: bool = False
-        self._pending_delete_hr_token = f"file_pool.pending_delete.hr:{id(self)}"
-        # 单发超时兜底：确保帧时钟停表宽限期或降频时仍准时恢复卡片。
-        self._pending_delete_timer = QTimer(self)
-        self._pending_delete_timer.setSingleShot(True)
-        self._pending_delete_timer.timeout.connect(self._on_pending_delete_timeout)
+        self._pending_delete = PendingDeleteController(
+            self,
+            card_getter=lambda p: self._card_widgets.get(p),
+            is_removing=lambda p: p in self._removing_paths,
+            on_confirm_remove=self.remove_file,
+            duration_ms_getter=lambda: self._pending_delete_duration_ms,
+            subscription_prefix="file_pool.pending_delete",
+        )
         # ── 移除撤销状态（基准序列保障乱序撤销严格回原位）──────────────
         self._undo_batches: dict[str, list[dict]] = {}
         self._undo_order_hint: list[str] = []
@@ -520,14 +674,7 @@ class FilePoolLayout(QWidget):
         self._pool_scrollbar.raise_()
 
         # 底部撤销横幅控制器（贴 _content_area 底端，列表/网格两种视图共用）
-        self._undo_banner_host = ToastHost(
-            self._content_area,
-            mode="banner",
-            max_visible=2,
-            margin_x=10,
-            margin_bottom=10,
-            gap=6,
-        )
+        self._undo_banner_host = self.create_undo_banner_host(self._content_area)
 
         # 同步浮动滚动条与 _scroll_area 垂直滚动条的范围/值
         area_vbar = self._scroll_area.verticalScrollBar()
@@ -1847,6 +1994,106 @@ class FilePoolLayout(QWidget):
     #  文件操作
     # ═════════════════════════════════════════════════════════════════════
 
+    @staticmethod
+    def populate_card_actions(
+        card: StyledInfoCard,
+        file_path: str,
+        *,
+        on_rename: Optional[Callable[[str], None]] = None,
+        on_remove: Optional[Callable[[str], None]] = None,
+        icons_root=None,
+    ) -> None:
+        """为列表卡片添加右侧 hover 图标操作按钮（重命名 / 从文件池移除）。
+
+        文件池经典列表与全局浮窗列表共用本方法，保证图标、变体、尺寸、
+        tooltip 与排布完全一致。
+
+        Args:
+            card: 目标 ``StyledInfoCard``。
+            file_path: 卡片对应文件路径（绑定回调参数）。
+            on_rename: 点击重命名按钮的回调。
+            on_remove: 点击移除按钮的回调。
+            icons_root: 图标根目录；``None`` 时使用 :func:`icons_dir`。
+        """
+        root = icons_root if icons_root is not None else icons_dir()
+        edit_icon = str(root / "edit.svg")
+        trash_icon = str(root / "trash.svg")
+        card.add_action(
+            "",
+            icon=edit_icon,
+            variant="ghost",
+            size="sm",
+            callback=(lambda fp=file_path: on_rename(fp)) if on_rename else None,
+            tooltip="重命名",
+        )
+        card.add_action(
+            "",
+            icon=trash_icon,
+            variant="danger",
+            size="sm",
+            callback=(lambda fp=file_path: on_remove(fp)) if on_remove else None,
+            tooltip="从文件池移除",
+        )
+
+    @staticmethod
+    def create_undo_banner_host(
+        parent: QWidget,
+        *,
+        margin_x: int = 10,
+        margin_bottom: int = 10,
+        gap: int = 6,
+        max_visible: int = 2,
+    ) -> ToastHost:
+        """创建底部撤回横幅 ``ToastHost``（文件池与全局浮窗共用同一规格）。"""
+        return ToastHost(
+            parent,
+            mode="banner",
+            max_visible=max_visible,
+            margin_x=margin_x,
+            margin_bottom=margin_bottom,
+            gap=gap,
+        )
+
+    @staticmethod
+    def show_undo_toast_on(
+        host: ToastHost,
+        batch_id: str,
+        snapshots: list[dict],
+        *,
+        duration_ms: int = 5000,
+        on_action: Optional[Callable[[str], None]] = None,
+        on_dismiss: Optional[Callable[[str], None]] = None,
+        icons_root=None,
+    ) -> None:
+        """在指定 ``ToastHost`` 上展示带倒计时与撤回按钮的移除提示横幅。"""
+        if not snapshots:
+            return
+        if len(snapshots) == 1:
+            info = snapshots[0].get("file_info") or {}
+            name = (
+                info.get("display_name")
+                or info.get("name")
+                or os.path.basename(snapshots[0].get("path", ""))
+            )
+            message = f'已移除 "{name}"'
+        else:
+            message = f"已移除 {len(snapshots)} 个文件"
+        root = icons_root if icons_root is not None else icons_dir()
+        undo_icon = str(root / "unto.svg")
+        host.show_toast(
+            message,
+            variant="danger",
+            icon_name="trash",
+            duration_ms=duration_ms,
+            action_text="撤回",
+            action_icon=undo_icon,
+            show_close=True,
+            show_countdown=True,
+            pause_on_hover=True,
+            on_action=(lambda bid=batch_id: on_action(bid)) if on_action else None,
+            on_dismiss=(lambda bid=batch_id: on_dismiss(bid)) if on_dismiss else None,
+        )
+
     def _add_card_actions(self, card: StyledInfoCard, file_path: str) -> None:
         """为经典列表卡添加右侧 hover 图标操作按钮（编辑重命名 / 从文件池移除）。
 
@@ -1860,23 +2107,12 @@ class FilePoolLayout(QWidget):
             card: 目标卡片。
             file_path: 卡片对应文件路径（按钮回调绑定用）。
         """
-        edit_icon = str(self._icons_dir / "edit.svg")
-        trash_icon = str(self._icons_dir / "trash.svg")
-        card.add_action(
-            "",
-            icon=edit_icon,
-            variant="ghost",
-            size="sm",
-            callback=lambda fp=file_path: self.rename_file_by_path(fp),
-            tooltip="重命名",
-        )
-        card.add_action(
-            "",
-            icon=trash_icon,
-            variant="danger",
-            size="sm",
-            callback=lambda fp=file_path: self.remove_file(fp),
-            tooltip="从文件池移除",
+        self.populate_card_actions(
+            card,
+            file_path,
+            on_rename=self.rename_file_by_path,
+            on_remove=self.remove_file,
+            icons_root=self._icons_dir,
         )
 
     def add_file(
@@ -2277,9 +2513,13 @@ class FilePoolLayout(QWidget):
 
     # ── 右键待删除二次确认与撤销原位恢复 ───────────────────────────────
 
+    @property
+    def _pending_delete_path(self) -> Optional[str]:
+        return self._pending_delete.path
+
     def pending_delete_path(self) -> Optional[str]:
         """返回当前处于待删除二次确认态的卡片路径（无则 None）。"""
-        return self._pending_delete_path
+        return self._pending_delete.path
 
     def request_right_click_remove(self, file_path: str) -> bool:
         """处理单卡右键移除请求（两段式防误触）。
@@ -2295,39 +2535,7 @@ class FilePoolLayout(QWidget):
         Returns:
             bool: True 表示已触发真正移除，False 表示进入待删除态或被忽略。
         """
-        normalized_path = os.path.normpath(str(file_path)) if file_path else ""
-        if not normalized_path or normalized_path not in self._card_widgets:
-            return False
-        if normalized_path in self._removing_paths:
-            return False
-
-        now = time.perf_counter()
-        if (
-            self._pending_delete_path == normalized_path
-            and now <= self._pending_delete_deadline
-        ):
-            self.cancel_pending_delete(normalized_path)
-            self.remove_file(normalized_path)
-            return True
-
-        # 全局单卡互斥：先取消上一张待删除卡片
-        self.cancel_pending_delete()
-        card = self._card_widgets.get(normalized_path)
-        if card is None:
-            return False
-        self._pending_delete_path = normalized_path
-        self._pending_delete_deadline = (
-            now + float(self._pending_delete_duration_ms) / 1000.0
-        )
-        self._pending_delete_timer.start(max(1, int(self._pending_delete_duration_ms)))
-        secs = max(1, int(math.ceil(self._pending_delete_duration_ms / 1000.0)))
-        try:
-            card.set_pending_delete(True, ratio=1.0, remaining_seconds=secs)
-        except RuntimeError:
-            self._pending_delete_path = None
-            return False
-        self._subscribe_pending_delete_clock()
-        return False
+        return self._pending_delete.request_right_click(file_path)
 
     def cancel_pending_delete(self, file_path: Optional[str] = None) -> None:
         """取消当前待删除态卡片（幂等）。
@@ -2335,79 +2543,10 @@ class FilePoolLayout(QWidget):
         Args:
             file_path: 若指定则仅当与当前待删除路径一致时才取消。
         """
-        current = self._pending_delete_path
-        if not current:
-            self._unsubscribe_pending_delete_clock()
-            return
-        if file_path is not None and os.path.normpath(str(file_path)) != current:
-            return
-        self._pending_delete_path = None
-        self._pending_delete_deadline = 0.0
-        self._pending_delete_timer.stop()
-        self._unsubscribe_pending_delete_clock()
-        card = self._card_widgets.get(current)
-        if card is not None:
-            try:
-                card.set_pending_delete(False, ratio=0.0, remaining_seconds=0)
-            except RuntimeError:
-                pass
-
-    def _subscribe_pending_delete_clock(self) -> None:
-        if self._pending_delete_subscribed:
-            return
-        self._pending_delete_subscribed = True
-        sched = frame_scheduler()
-        sched.request_high_rate(self._pending_delete_hr_token)
-        sched.subscribe(
-            f"file_pool.pending_delete:{id(self)}",
-            self._tick_pending_delete,
-            hz=None,
-            priority=3,
-            owner=self,
-        )
+        self._pending_delete.cancel(file_path)
 
     def _unsubscribe_pending_delete_clock(self) -> None:
-        if not self._pending_delete_subscribed:
-            return
-        self._pending_delete_subscribed = False
-        try:
-            sched = frame_scheduler()
-            sched.unsubscribe(f"file_pool.pending_delete:{id(self)}")
-            sched.release_high_rate(self._pending_delete_hr_token)
-        except Exception:  # noqa: BLE001 - 清理阶段容错
-            pass
-
-    def _on_pending_delete_timeout(self) -> None:
-        """单发超时兜底：确保待删除态到期准时恢复正常。"""
-        if not self._pending_delete_path:
-            return
-        remaining_s = self._pending_delete_deadline - time.perf_counter()
-        if remaining_s <= 0.002:
-            self.cancel_pending_delete(self._pending_delete_path)
-        else:
-            self._pending_delete_timer.start(
-                max(1, int(math.ceil(remaining_s * 1000.0)))
-            )
-
-    def _tick_pending_delete(self) -> None:
-        """帧时钟回调：推送待删除倒计时进度，超时自动恢复正常态。"""
-        path = self._pending_delete_path
-        if not path or path not in self._card_widgets:
-            self.cancel_pending_delete()
-            return
-        remaining_s = self._pending_delete_deadline - time.perf_counter()
-        if remaining_s <= 0.0:
-            self.cancel_pending_delete(path)
-            return
-        total_s = max(0.001, float(self._pending_delete_duration_ms) / 1000.0)
-        ratio = max(0.0, min(1.0, remaining_s / total_s))
-        secs = max(1, int(math.ceil(remaining_s)))
-        card = self._card_widgets.get(path)
-        if card is not None:
-            try:
-                card.update_pending_delete_countdown(ratio, secs)
-            except RuntimeError:
-                self.cancel_pending_delete(path)
+        self._pending_delete.unsubscribe_clock()
 
     def _ensure_undo_order_hint(self) -> None:
         """确保存在覆盖当前活跃撤销批次的顺序基准序列。"""
@@ -2457,31 +2596,14 @@ class FilePoolLayout(QWidget):
 
     def _show_undo_banner(self, batch_id: str, snapshots: list[dict]) -> None:
         """在文件存储池底端展示带倒计时与撤回按钮的小横幅。"""
-        if not snapshots:
-            return
-        if len(snapshots) == 1:
-            info = snapshots[0].get("file_info") or {}
-            name = (
-                info.get("display_name")
-                or info.get("name")
-                or os.path.basename(snapshots[0].get("path", ""))
-            )
-            message = f'已移除 "{name}"'
-        else:
-            message = f"已移除 {len(snapshots)} 个文件"
-        undo_icon = str(self._icons_dir / "unto.svg")
-        self._undo_banner_host.show_toast(
-            message,
-            variant="danger",
-            icon_name="trash",
+        self.show_undo_toast_on(
+            self._undo_banner_host,
+            batch_id,
+            snapshots,
             duration_ms=self._undo_banner_duration_ms,
-            action_text="撤回",
-            action_icon=undo_icon,
-            show_close=True,
-            show_countdown=True,
-            pause_on_hover=True,
-            on_action=lambda bid=batch_id: self.undo_remove_batch(bid),
-            on_dismiss=lambda bid=batch_id: self.expire_undo_batch(bid),
+            on_action=self.undo_remove_batch,
+            on_dismiss=self.expire_undo_batch,
+            icons_root=self._icons_dir,
         )
 
     def undo_remove_batch(self, batch_id: str) -> int:
@@ -2556,13 +2678,15 @@ class FilePoolLayout(QWidget):
         *,
         cancel_preview: bool = True,
         emit_undo: bool = True,
+        show_banner: bool = True,
     ) -> None:
         """批量从暂存池移除文件（合并为一条底端撤销横幅）。
 
         Args:
             file_paths: 目标文件路径列表。
             cancel_preview: 若包含当前预览文件，是否同步取消预览。
-            emit_undo: 是否记录撤销快照并展示池底撤回横幅。
+            emit_undo: 是否记录撤销快照并发射 ``items_removed``。
+            show_banner: 是否在主池底端展示撤回横幅（由浮窗发起删除并自绘横幅时传 ``False``）。
         """
         valid_paths: list[str] = []
         seen: set[str] = set()
@@ -2593,7 +2717,8 @@ class FilePoolLayout(QWidget):
         if emit_undo and snapshots:
             batch_id = uuid.uuid4().hex
             self._undo_batches[batch_id] = snapshots
-            self._show_undo_banner(batch_id, snapshots)
+            if show_banner:
+                self._show_undo_banner(batch_id, snapshots)
             self.items_removed.emit(batch_id, copy.deepcopy(snapshots))
 
     def remove_file(
@@ -2602,6 +2727,7 @@ class FilePoolLayout(QWidget):
         *,
         cancel_preview: bool = True,
         emit_undo: bool = True,
+        show_banner: bool = True,
     ) -> None:
         """从暂存池移除单个文件。
 
@@ -2610,10 +2736,14 @@ class FilePoolLayout(QWidget):
             cancel_preview: 移除的正是当前预览文件时，是否同时取消预览。
                 ``Tab`` 键移出时传 ``False``——用户只想改变「是否在池」，
                 不应连带清空预览。
-            emit_undo: 是否记录撤销快照并展示池底撤回横幅。
+            emit_undo: 是否记录撤销快照并发射 ``items_removed``。
+            show_banner: 是否在主池底端展示撤回横幅。
         """
         self.remove_files(
-            [file_path], cancel_preview=cancel_preview, emit_undo=emit_undo
+            [file_path],
+            cancel_preview=cancel_preview,
+            emit_undo=emit_undo,
+            show_banner=show_banner,
         )
 
     def _remove_single_internal(

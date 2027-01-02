@@ -1552,6 +1552,20 @@ class TextPreviewerLayout(QWidget):
         # 注册快捷键处理器（区域 preview.text，全屏同样生效）
         self._register_shortcuts()
 
+        self._apply_stylesheet()
+
+        # 默认面板样式（独立运行与主窗口调用保持一致）
+        mid = tm.mid
+        txt = tm.text
+        fill_color = f"rgba({txt.red()},{txt.green()},{txt.blue()},{5 / 100})"
+        border_color = f"rgba({mid.red()},{mid.green()},{mid.blue()},{50 / 100})"
+        self.set_section_styles(fill_color, border_color)
+
+        # 安装应用级事件过滤，用于缩放弹窗外部点击/窗口移动关闭
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
     # ── 快捷键（注册表驱动） ──────────────────────────────────────────────
 
     def _register_shortcuts(self) -> None:
@@ -1643,19 +1657,6 @@ class TextPreviewerLayout(QWidget):
         if index == 1:
             return getattr(self._markdown_view, "_text_browser", None)
         return None
-        self._apply_stylesheet()
-
-        # 默认面板样式（独立运行与主窗口调用保持一致）
-        mid = tm.mid
-        txt = tm.text
-        fill_color = f"rgba({txt.red()},{txt.green()},{txt.blue()},{5 / 100})"
-        border_color = f"rgba({mid.red()},{mid.green()},{mid.blue()},{50 / 100})"
-        self.set_section_styles(fill_color, border_color)
-
-        # 安装应用级事件过滤，用于缩放弹窗外部点击/窗口移动关闭
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
 
     # ── UI 初始化 ─────────────────────────────────────────────────────────────
 
@@ -2063,6 +2064,7 @@ class TextPreviewerLayout(QWidget):
             if not defer_switch:
                 self._content_stack.setCurrentIndex(0)
         else:
+            self._apply_highlighter(language=None)
             if not defer_switch:
                 self._content_stack.setCurrentIndex(0)
 

@@ -418,3 +418,51 @@ def test_model_set_folder_size_emits_minimal_roles(qapp: Any) -> None:
     count = len(emitted)
     assert model.set_folder_size("C:\\tmp\\docs", 4096, calculating=False) is True
     assert len(emitted) == count
+
+
+def test_toggle_card_to_list_updates_visual_rect_without_refresh(
+    selector: FileSelectorLayout, qapp: Any
+) -> None:
+    """回归：卡片视图切到普通条形列表视图后，visualRect 立即铺满行宽，不再滞留卡片方块宽度。"""
+    entries = [
+        {
+            "name": f"Folder_{i}",
+            "path": f"D:\\Folder_{i}",
+            "is_dir": True,
+            "is_drive": False,
+            "size": 0,
+            "modified": "2026-10-12 14:30",
+            "created": "2026-10-12 14:30",
+            "suffix": "",
+        }
+        for i in range(10)
+    ]
+    selector._current_path = "D:\\"
+    selector._file_model.set_files(entries)
+    selector._update_grid_size()
+    QTest.qWait(30)
+    qapp.processEvents()
+
+    idx0 = selector._file_model.index(0, 0)
+    card_rect = selector._file_list.visualRect(idx0)
+    card_hint = selector._card_delegate.sizeHint(QStyleOptionViewItem(), idx0)
+    assert card_rect.size() == card_hint
+
+    # card -> list：无需刷新，visualRect 宽度必须立即等于列表全宽（而非滞留 card_rect.width()）
+    selector._toggle_view_mode()
+    QTest.qWait(30)
+    qapp.processEvents()
+    list_rect = selector._file_list.visualRect(idx0)
+    list_hint = selector._card_delegate.sizeHint(QStyleOptionViewItem(), idx0)
+    assert list_hint.width() == max(200, selector._file_list.width())
+    assert list_rect.width() == list_hint.width()
+    assert list_rect.height() == list_hint.height()
+
+    # list -> list_detail -> card：回到卡片视图后，visualRect 也立即恢复卡片宽度
+    selector._toggle_view_mode()
+    selector._toggle_view_mode()
+    QTest.qWait(30)
+    qapp.processEvents()
+    back_card_rect = selector._file_list.visualRect(idx0)
+    back_card_hint = selector._card_delegate.sizeHint(QStyleOptionViewItem(), idx0)
+    assert back_card_rect.size() == back_card_hint

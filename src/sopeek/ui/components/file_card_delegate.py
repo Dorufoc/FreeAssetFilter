@@ -1726,20 +1726,24 @@ class FileCardDelegate(QStyledItemDelegate):
 
     def set_card_mode(self) -> None:
         self._layout_mode = "card"
+        self._size_hint_cache.clear()
         self._precache_preview_paths()
 
     def set_list_mode(self) -> None:
         self._layout_mode = "list"
+        self._size_hint_cache.clear()
         self._precache_preview_paths()
 
     def set_list_detail_mode(self) -> None:
         self._layout_mode = "list_detail"
+        self._size_hint_cache.clear()
         self._precache_preview_paths()
 
     def set_card_scale(self, scale: float) -> None:
         if abs(self._card_scale - scale) < 1e-9:
             return
         self._card_scale = scale
+        self._size_hint_cache.clear()
         self._precache_preview_paths()
 
     def set_show_thumbnail_type_badge(self, enabled: bool) -> None:
