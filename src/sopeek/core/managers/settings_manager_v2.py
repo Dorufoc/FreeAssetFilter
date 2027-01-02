@@ -503,7 +503,7 @@ def _build_default_colors() -> Dict[str, Any]:
             "black": "#000000",
         },
         "gray_light": {
-            "g1": "#f5f5f5",
+            "g1": "#ebebeb",
             "g2": "#e0e0e0",
             "g3": "#888888",
             "g4": "#1a1a1a",
@@ -560,6 +560,8 @@ DEFAULT_SETTINGS_V2: Dict[str, Any] = {
             # "auto"（跟随屏幕刷新率，默认） | "120" | "60" | "45" | "30" | "15" | "static"（静止）
             "audio_fps": "auto",
         },
+        # 缩略图右下角文件类型角标开关（设置窗口「外观」页，默认开启）
+        "show_thumbnail_type_badge": True,
     },
     "performance": {
         # 性能档位（设置页「性能档位」三段选择）：
@@ -1002,6 +1004,15 @@ class SettingsManagerV2:
                         merged["appearance"][key] = self._deep_merge_colors(
                             merged["appearance"][key], app_loaded[key]
                         )
+                        # 旧版浅色画布默认 #f5f5f5 过亮，会导致纯白半透明面板
+                        # 缺乏层次感；仅迁移精确旧默认值，不覆盖自定义配色。
+                        gray_light = merged["appearance"][key].get("gray_light")
+                        if (
+                            isinstance(gray_light, dict)
+                            and isinstance(gray_light.get("g1"), str)
+                            and gray_light["g1"].strip().lower() == "#f5f5f5"
+                        ):
+                            gray_light["g1"] = "#ebebeb"
                     # background 浅合并：旧文件缺 blur/transparency 时以
                     # 后续版本默认值补齐，已有值保持不变；中间版本的
                     # opacity（不透明度 %）按 transparency = 100 - opacity
@@ -1036,6 +1047,9 @@ class SettingsManagerV2:
                         merged_mica = dict(merged["appearance"][key])
                         merged_mica.update(app_loaded[key])
                         merged["appearance"][key] = merged_mica
+                    elif key == "show_thumbnail_type_badge":
+                        if isinstance(app_loaded[key], bool):
+                            merged["appearance"][key] = app_loaded[key]
                     else:
                         merged["appearance"][key] = app_loaded[key]
 

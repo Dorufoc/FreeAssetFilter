@@ -70,8 +70,8 @@ DEFAULT_MICA_CONFIG: Dict[str, object] = {
 
 #: 深色模式基色（``#1a1a1a``）。
 G1_DARK: Tuple[int, int, int] = (0x1A, 0x1A, 0x1A)
-#: 浅色模式基色（``#f5f5f5``）。
-G1_LIGHT: Tuple[int, int, int] = (0xF5, 0xF5, 0xF5)
+#: 浅色模式基色（``#ebebeb``）。
+G1_LIGHT: Tuple[int, int, int] = (0xEB, 0xEB, 0xEB)
 
 #: 色度软上限基准（Oklab chroma）。深色可承受更浓；浅色必须更收敛，
 #: 否则高亮度下极易出现刺眼的荧光色。

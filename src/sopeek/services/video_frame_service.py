@@ -835,14 +835,17 @@ def compose_frame_with_info_bar(
     meta: VideoFrameMetadata,
     options: FrameInfoOptions,
     accent_color: Optional[QColor] = None,
+    palette_source: Optional[QImage] = None,
 ) -> QImage:
     """在原始视频静帧下方额外扩展信息区域并绘制选中元信息（绝不遮盖原图）。
 
     Args:
-        source: 原始视频帧 ``QImage``。
+        source: 待合成的视频帧 ``QImage``（可为纯净帧或已由 MPV/libass 压制字幕的帧）。
         meta: 视频静帧元信息。
         options: 信息栏开关与选中字段键集合。
         accent_color: 可选主题强调色（进度条填充色）。
+        palette_source: 可选的底栏配色采样源图像；未提供时使用 ``source``。
+            压制字幕时传入无字幕纯净帧可避免字幕颜色干扰底栏配色。
 
     Returns:
         QImage: 关闭信息栏或无任何选中项时返回原图副本；否则返回高度增加后的合成图。
@@ -875,7 +878,12 @@ def compose_frame_with_info_bar(
 
     orig_w = source.width()
     orig_h = source.height()
-    palette = sample_bottom_bar_palette(source, accent_color=accent_color)
+    sample_img = (
+        palette_source
+        if (palette_source is not None and not palette_source.isNull())
+        else source
+    )
+    palette = sample_bottom_bar_palette(sample_img, accent_color=accent_color)
 
     # 针对横屏 480p / 1080p / 4K 与竖屏 1080×1920 的自适应排版比例
     ref_w = max(560, min(orig_w, max(960, int(orig_h * 0.8)))) if orig_h > orig_w else max(560, orig_w)

@@ -15,11 +15,12 @@ from PySide6.QtCore import Qt, QEasingCurve, QVariantAnimation
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QListView, QWidget
 
+from components.styled_scroll_area import VerticalPaddingListViewMixin
 from sopeek.utils.animation_settings import is_animation_enabled
 from sopeek.utils.app_logger import debug
 
 
-class AnimatedFileListView(QListView):
+class AnimatedFileListView(VerticalPaddingListViewMixin, QListView):
     """文件选择器动画列表视图。
 
     在标准 QListView 基础上增加目录切换时的整体卡片网格过渡动画：

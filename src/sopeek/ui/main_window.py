@@ -841,6 +841,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         self._floating_pool_conn_remove = None
         self._floating_pool_conn_pool_changed = None
         self._floating_pool_conn_hide = None
+        self._floating_pool_conn_thumbs_refreshed = None
         # closeEvent 重入保护（退场动画期间的有界事件循环会放行其他事件）。
         self._close_in_progress = False
         # 强制退出标记：托盘「彻底退出」或用户在关闭询问中选择退出时置 True，
@@ -952,6 +953,10 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         # 系统缩略图缓存与自动分层预热开关（默认开启）
         self._system_thumbnail_cache_enabled: bool = (
             self._load_system_thumbnail_cache_enabled()
+        )
+        # 缩略图右下角文件类型角标开关（appearance.show_thumbnail_type_badge，默认开启）
+        self._show_thumbnail_type_badge: bool = (
+            self._load_show_thumbnail_type_badge()
         )
         self._background_mode = background_saved.get("mode", "mica")
         self._background_image_name = background_saved.get("image", "")
@@ -1288,6 +1293,22 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             debug(f"读取视频静帧偏好策略失败（按默认值处理）：{exc}")
             mode = "remember"
         return mode if mode in ("remember", "reset") else "remember"
+
+    @staticmethod
+    def _load_show_thumbnail_type_badge() -> bool:
+        """启动时读取缩略图右下角文件类型角标开关（默认 True）。"""
+        try:
+            app = QApplication.instance()
+            v2 = getattr(app, "settings_manager", None)
+            if v2 is None:
+                from sopeek.core.managers.settings_manager_v2 import SettingsManagerV2
+
+                v2 = SettingsManagerV2()
+                v2.load()
+            val = v2.get("appearance.show_thumbnail_type_badge", True)
+            return val if isinstance(val, bool) else True
+        except Exception:  # noqa: BLE001
+            return True
 
     @staticmethod
     def _load_system_thumbnail_cache_enabled() -> bool:
@@ -2196,6 +2217,13 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                     )
                 except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻塞构建
                     warning(f"系统缩略图缓存开关下发失败: {exc}")
+                # 缩略图右下角类型角标开关随启动读取结果下发（默认开启）
+                try:
+                    self._file_selector.set_show_thumbnail_type_badge(
+                        self._show_thumbnail_type_badge
+                    )
+                except Exception as exc:  # noqa: BLE001 - 开关下发失败不阻塞构建
+                    warning(f"缩略图类型角标开关下发失败: {exc}")
                 # 空白区右键返回开关随启动读取结果下发（默认关闭）
                 try:
                     self._file_selector.set_blank_right_click_go_back(
@@ -2328,13 +2356,16 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             # AttributeError 并中断后续所有跨栏连接；池区就绪后的下一次
             # _finalize_panels 调用会补上这两条连接。
             if self._file_pool is not None:
-                self._file_selector.thumbnails_ready.connect(
-                    self._file_pool.refresh_thumbnails
-                )
-                # 缩略图被清除：池内卡片回落类型图标（Shift+Q 后不再显示旧缩略图）
-                self._file_selector.thumbnails_cleared.connect(
-                    self._file_pool.refresh_thumbnails
-                )
+                thumbs_pair = (self._file_selector, self._file_pool)
+                if getattr(self, "_thumbs_connected_pair", None) != thumbs_pair:
+                    self._thumbs_connected_pair = thumbs_pair
+                    self._file_selector.thumbnails_ready.connect(
+                        self._file_pool.refresh_thumbnails
+                    )
+                    # 缩略图被清除：池内卡片回落类型图标（Shift+Q 后不再显示旧缩略图）
+                    self._file_selector.thumbnails_cleared.connect(
+                        self._file_pool.refresh_thumbnails
+                    )
             self._file_selector.remove_files_from_pool_requested.connect(self._on_remove_files_from_pool_requested)
             if not getattr(self, "_selector_file_selected_connected", False):
                 self._file_selector.file_selected.connect(self._on_file_selected)
@@ -2348,6 +2379,24 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                     self._on_preview_focus_requested
                 )
         if self._file_pool is not None:
+            # 同步系统缩略图自动预热开关到储存池
+            if getattr(self, "_pool_sys_thumb_synced", None) is not self._file_pool:
+                self._pool_sys_thumb_synced = self._file_pool
+                try:
+                    self._file_pool.set_system_thumbnail_cache_enabled(
+                        self._system_thumbnail_cache_enabled
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    warning(f"储存池系统缩略图开关下发失败: {exc}")
+            # 同步缩略图右下角类型角标开关到储存池
+            if getattr(self, "_pool_thumb_badge_synced", None) is not self._file_pool:
+                self._pool_thumb_badge_synced = self._file_pool
+                try:
+                    self._file_pool.set_show_thumbnail_type_badge(
+                        self._show_thumbnail_type_badge
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    warning(f"储存池缩略图类型角标开关下发失败: {exc}")
             # Enter 预览池内文件 → 焦点移交预览器（防重复连接：按实例判等）
             if getattr(self, "_preview_focus_pool", None) is not self._file_pool:
                 self._preview_focus_pool = self._file_pool
@@ -2544,6 +2593,12 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                 self._on_floating_pool_hide_for_session
             )
         )
+        # 储存池缩略图生成/清除刷新后，同步更新浮窗条目图标
+        self._floating_pool_conn_thumbs_refreshed = (
+            self._file_pool.thumbnails_refreshed.connect(
+                floating.refresh_thumbnails
+            )
+        )
         floating._host_window = self
         # 初始快照：建窗时池内可能已有条目（恢复批），立即灌入防丢失
         floating.set_items(self._file_pool.items)
@@ -2552,6 +2607,13 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             floating.set_snap_enabled(self._floating_pool_snap_enabled)
         except Exception as exc:  # noqa: BLE001 - 吸附意图下发失败不阻断建窗
             warning(f"浮窗贴边吸附意图应用失败: {exc}")
+        # 应用缩略图右下角类型角标开关（与文件选择器/主储存池一致）
+        try:
+            floating.set_show_thumbnail_type_badge(
+                self._show_thumbnail_type_badge
+            )
+        except Exception as exc:  # noqa: BLE001 - 角标开关下发失败不阻断建窗
+            warning(f"浮窗缩略图类型角标开关应用失败: {exc}")
         floating.show()
         debug(
             f"[启动耗时] 全局浮窗创建: {(time.perf_counter() - _t0) * 1000:.0f}ms"
@@ -2629,6 +2691,7 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             "_floating_pool_conn_remove",
             "_floating_pool_conn_pool_changed",
             "_floating_pool_conn_hide",
+            "_floating_pool_conn_thumbs_refreshed",
         ):
             conn = getattr(self, attr, None)
             if conn is not None:
@@ -6648,17 +6711,45 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
         except Exception as exc:  # noqa: BLE001 - 下发失败不抛给调用方
             warning(f"视频静帧偏好策略应用失败: {exc}")
 
+    def set_show_thumbnail_type_badge(self, enabled: bool) -> None:
+        """运行时统一更新文件选择器、储存池与全局浮窗的缩略图类型角标开关。"""
+        flag = bool(enabled)
+        self._show_thumbnail_type_badge = flag
+        selector = self._file_selector
+        if selector is not None:
+            try:
+                selector.set_show_thumbnail_type_badge(flag)
+            except Exception as exc:  # noqa: BLE001 - 下发失败不抛给调用方
+                warning(f"缩略图类型角标开关应用失败: {exc}")
+        pool = self._file_pool
+        if pool is not None:
+            try:
+                pool.set_show_thumbnail_type_badge(flag)
+            except Exception as exc:  # noqa: BLE001 - 下发失败不抛给调用方
+                warning(f"储存池缩略图类型角标开关应用失败: {exc}")
+        floating = self._floating_pool
+        if floating is not None:
+            try:
+                floating.set_show_thumbnail_type_badge(flag)
+            except Exception as exc:  # noqa: BLE001 - 下发失败不抛给调用方
+                warning(f"浮窗缩略图类型角标开关应用失败: {exc}")
+
     def set_system_thumbnail_cache_enabled(self, enabled: bool) -> None:
         """运行时更新系统缩略图缓存与自动分层预热开关（设置提交路径调用）。"""
         flag = bool(enabled)
         self._system_thumbnail_cache_enabled = flag
         selector = self._file_selector
-        if selector is None:
-            return
-        try:
-            selector.set_system_thumbnail_cache_enabled(flag)
-        except Exception as exc:  # noqa: BLE001 - 下发失败不抛给调用方
-            warning(f"系统缩略图缓存开关应用失败: {exc}")
+        if selector is not None:
+            try:
+                selector.set_system_thumbnail_cache_enabled(flag)
+            except Exception as exc:  # noqa: BLE001 - 下发失败不抛给调用方
+                warning(f"系统缩略图缓存开关应用失败: {exc}")
+        pool = self._file_pool
+        if pool is not None:
+            try:
+                pool.set_system_thumbnail_cache_enabled(flag)
+            except Exception as exc:  # noqa: BLE001 - 下发失败不抛给调用方
+                warning(f"储存池系统缩略图缓存开关应用失败: {exc}")
 
     # ── 关闭询问 / 系统托盘 ─────────────────────────────────────────────
 

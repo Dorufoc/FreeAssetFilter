@@ -122,6 +122,8 @@ class FileIconManager(QObject):
             # 渲染，配色变化后需按新签名重新渲染。
             self._system_icon_placeholder_cache: OrderedDict = OrderedDict()
             self._system_icon_placeholder_lock = shared_cache_lock
+            # 缩略图右下角类型角标缓存（仅按类型/尺寸/DPR/主题分键，条目极少）。
+            self._type_badge_cache: OrderedDict = OrderedDict()
 
     # ------------------------------------------------------------------
     # Public API
@@ -306,6 +308,13 @@ class FileIconManager(QObject):
         """获取文件对应的 SVG 图标路径（委托给 file_icon_helper）。"""
         return get_file_icon_path(file_info)
 
+    @staticmethod
+    def _norm_thumb_path(file_path: str) -> str:
+        """统一缩略图缓存路径键（兼容混合斜杠、冗余分隔符与 Windows 大小写）。"""
+        if not file_path:
+            return ""
+        return os.path.normcase(os.path.normpath(file_path))
+
     def clear_cache(self, file_path: str = None) -> None:
         """清除缓存。
 
@@ -319,15 +328,18 @@ class FileIconManager(QObject):
             if file_path is None:
                 self._icon_cache.clear()
                 self._thumb_quality.clear()
+                badge_cache = getattr(self, "_type_badge_cache", None)
+                if badge_cache is not None:
+                    badge_cache.clear()
                 with self._system_icon_cache_lock:
                     self._system_icon_cache.clear()
                 with self._system_icon_placeholder_lock:
                     self._system_icon_placeholder_cache.clear()
                 QPixmapCache.clear()
             else:
-                # 按 normcase 路径精确失效缩略图键（thumb）与无缩略图回退
-                # 图标键（thumb_icon）的 L1 + 对应 L2 条目。
-                norm_path = os.path.normcase(file_path)
+                # 按 normcase(normpath) 路径精确失效缩略图键（thumb）与无缩略图
+                # 回退图标键（thumb_icon）的 L1 + 对应 L2 条目。
+                norm_path = self._norm_thumb_path(file_path)
                 stale_keys = [
                     key
                     for key in self._icon_cache
@@ -351,13 +363,105 @@ class FileIconManager(QObject):
                 for key in stale_q_keys:
                     self._thumb_quality.pop(key, None)
 
+    @classmethod
+    def is_media_suffix(cls, suffix: str) -> bool:
+        """判断扩展名是否属于图片或视频缩略图类型。"""
+        normalized = str(suffix or "").lower()
+        return normalized in cls._PHOTO_SUFFIXES or normalized in cls._VIDEO_SUFFIXES
+
+    def is_thumbnail_loaded(
+        self, file_info: dict, icon_size: int, dpr: float
+    ) -> bool:
+        """判断指定文件在当前尺寸/DPR 下是否已加载真实预览缩略图（非回退图标）。
+
+        Args:
+            file_info: 文件信息字典（含 ``path``、``suffix``、``is_dir``）。
+            icon_size: 图标逻辑尺寸。
+            dpr: 设备像素比。
+
+        Returns:
+            bool: 若当前已缓存并展示真实缩略图则返回 ``True``，否则返回 ``False``。
+        """
+        if file_info.get("is_dir", False):
+            return False
+        file_path = str(file_info.get("path", "") or "")
+        suffix = str(file_info.get("suffix", "") or "").lower()
+        if not file_path or not self.is_media_suffix(suffix):
+            return False
+        return self.get_thumbnail_quality(file_path, icon_size, dpr) > self.THUMB_QUALITY_NONE
+
+    def get_type_icon_pixmap(
+        self, file_info: dict, icon_size: int, dpr: float
+    ) -> QPixmap:
+        """获取文件对应的纯类型 SVG 图标（跳过缩略图，供预览图右下角角标使用）。
+
+        图片/视频扩展名统一映射到现有的 ``图像 – 3.svg`` / ``视频 – 3.svg``
+        （即使扩展名仅在 ``_PHOTO_SUFFIXES`` / ``_VIDEO_SUFFIXES`` 中登记，
+        也不会误回退成未知文件底板）；其他类型复用 ``get_file_icon_path``。
+        结果按 ``(icon_kind, icon_size, dpr, *主题签名)`` 缓存在轻量独立缓存中，
+        不会挤占 256 条缩略图 L1 预算。
+
+        Args:
+            file_info: 文件信息字典。
+            icon_size: 目标图标逻辑尺寸。
+            dpr: 设备像素比。
+
+        Returns:
+            QPixmap: 渲染后的类型图标；失败时返回空 QPixmap。
+        """
+        is_dir = bool(file_info.get("is_dir", False))
+        suffix = "dir" if is_dir else str(file_info.get("suffix", "") or "").lower()
+        if is_dir:
+            icon_kind = "dir"
+            icon_query = file_info
+        elif suffix in self._VIDEO_SUFFIXES:
+            icon_kind = "video"
+            icon_query = {"is_dir": False, "suffix": "mp4"}
+        elif suffix in self._PHOTO_SUFFIXES:
+            icon_kind = "photo"
+            icon_query = {"is_dir": False, "suffix": "png"}
+        else:
+            icon_kind = suffix or "unknown"
+            icon_query = file_info
+
+        theme_sig = self._theme_signature()
+        badge_key = (icon_kind, int(icon_size), round(float(dpr), 3)) + tuple(theme_sig)
+        with self._cache_lock:
+            badge_cache = getattr(self, "_type_badge_cache", None)
+            if badge_cache is None:
+                badge_cache = OrderedDict()
+                self._type_badge_cache = badge_cache
+            cached = badge_cache.get(badge_key)
+            if cached is not None and not cached.isNull():
+                badge_cache.move_to_end(badge_key)
+                return cached
+
+        icon_path = get_file_icon_path(icon_query)
+        if not icon_path or not os.path.exists(icon_path):
+            return QPixmap()
+        pixmap = SvgRenderer.render_svg_to_exact_pixmap(
+            icon_path,
+            icon_width=int(icon_size),
+            icon_height=int(icon_size),
+            replace_colors=True,
+            device_pixel_ratio=float(dpr),
+        )
+        if pixmap and not pixmap.isNull():
+            with self._cache_lock:
+                badge_cache[badge_key] = pixmap
+                badge_cache.move_to_end(badge_key)
+                while len(badge_cache) > 64:
+                    badge_cache.popitem(last=False)
+            return pixmap
+        return QPixmap()
+
     def get_thumbnail_quality(
         self, file_path: str, icon_size: int, dpr: float
     ) -> int:
         """返回指定文件当前内存缓存中的缩略图质量等级（0=无 / 1=低清 / 2=高清）。"""
         if not file_path:
             return self.THUMB_QUALITY_NONE
-        thumb_key = ("thumb", os.path.normcase(file_path), icon_size, dpr)
+        thumb_key = ("thumb", self._norm_thumb_path(file_path), icon_size, dpr)
         with self._cache_lock:
             if thumb_key not in self._icon_cache:
                 return self.THUMB_QUALITY_NONE
@@ -394,7 +498,7 @@ class FileIconManager(QObject):
         """
         if not file_path or pixmap is None or pixmap.isNull():
             return False
-        norm_path = os.path.normcase(file_path)
+        norm_path = self._norm_thumb_path(file_path)
         target_quality = max(self.THUMB_QUALITY_LOW, int(quality))
         thumb_key = ("thumb", norm_path, icon_size, dpr)
         thumb_qp_key = f"spk_fim_thumb_{hash(thumb_key)}"
@@ -431,7 +535,7 @@ class FileIconManager(QObject):
         """
         if not file_path or pixmap is None or pixmap.isNull():
             return False
-        norm_path = os.path.normcase(file_path)
+        norm_path = self._norm_thumb_path(file_path)
         target_quality = max(self.THUMB_QUALITY_LOW, int(quality))
         updated = False
         thumb_key = ("thumb", norm_path, icon_size, dpr)
@@ -541,9 +645,10 @@ class FileIconManager(QObject):
         if not file_path:
             return QPixmap()
 
+        norm_path = self._norm_thumb_path(file_path)
         thumb_key = (
             "thumb",
-            os.path.normcase(file_path),
+            norm_path,
             icon_size,
             dpr,
         )
@@ -576,13 +681,55 @@ class FileIconManager(QObject):
                 QPixmapCache.insert(thumb_qp_key, pixmap)
                 return pixmap
 
+        # 2.5 跨档位/跨 DPR 复用内存缩略图：
+        #     选择器（48/96）、储存池（48）、悬浮池（40）共享同一份系统
+        #     缩略图内存缓存。仅当现有像素足以覆盖目标逻辑尺寸时保留原质量
+        #     等级；若更小则仅以 LOW 缓存预览，不阻碍后续放大档位升级。
+        best_cross_pix: Optional[QPixmap] = None
+        best_cross_quality = self.THUMB_QUALITY_NONE
+        best_cross_area = -1
+        with self._cache_lock:
+            for key, cached_pix in self._icon_cache.items():
+                if (
+                    key != thumb_key
+                    and isinstance(key, tuple)
+                    and len(key) == 4
+                    and key[0] == "thumb"
+                    and key[1] == norm_path
+                    and cached_pix is not None
+                    and not cached_pix.isNull()
+                ):
+                    q = int(self._thumb_quality.get(key, self.THUMB_QUALITY_HIGH))
+                    area = int(cached_pix.width()) * int(cached_pix.height())
+                    if (q > best_cross_quality) or (
+                        q == best_cross_quality and area > best_cross_area
+                    ):
+                        best_cross_pix = cached_pix
+                        best_cross_quality = q
+                        best_cross_area = area
+            if best_cross_pix is not None:
+                req_px = max(1, int(round(float(icon_size) * float(dpr))))
+                covers_target = max(best_cross_pix.width(), best_cross_pix.height()) >= req_px
+                reuse_quality = (
+                    best_cross_quality
+                    if covers_target
+                    else self.THUMB_QUALITY_LOW
+                )
+                self._icon_cache[thumb_key] = best_cross_pix
+                self._icon_cache.move_to_end(thumb_key)
+                self._thumb_quality[thumb_key] = reuse_quality
+                self._trim_cache()
+        if best_cross_pix is not None:
+            QPixmapCache.insert(thumb_qp_key, best_cross_pix)
+            return best_cross_pix
+
         # 3. 无缩略图：渲染默认类型 SVG 图标（含主题色替换）。
         #    与真实缩略图分开缓存：真实缩略图与主题无关，保持原 thumb 键
         #    （换肤后无需重读磁盘）；回退图标键含主题签名，明暗/强调色
         #    变化后自动重渲染（旧实现写入 thumb 键，换色后永久命中旧色）。
         fallback_key = (
             "thumb_icon",
-            os.path.normcase(file_path),
+            norm_path,
             icon_size,
             dpr,
         ) + tuple(self._theme_signature())

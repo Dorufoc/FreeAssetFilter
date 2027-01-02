@@ -504,11 +504,18 @@ class _TempSpeed:
 class _FrameCaptureSignals(QObject):
     """视频静帧截取完成信号中转（task 持有，跨线程队列投递到 UI 线程）。"""
 
-    done = Signal(int, object, object, str)  # (token, image, metadata, error_msg)
+    # (token, clean_image, metadata, error_msg, subtitled_image)
+    done = Signal(int, object, object, str, object)
 
 
 class _FrameCaptureTask(QRunnable):
-    """后台异步截取当前视频静帧并解析视频元信息。"""
+    """后台异步截取当前视频静帧并解析视频元信息。
+
+    始终截取一张无字幕纯净帧（MPV ``video`` 模式）；若当前视频确实加载并
+    应用了字幕（``has_active_subtitle`` 为真），则在同一暂停帧上额外截取一张
+    由 MPV/libass 原生管线渲染的带字幕帧（``subtitles`` 模式），以完整保留
+    原始字幕字体、样式与特殊效果。
+    """
 
     def __init__(
         self,
@@ -531,12 +538,27 @@ class _FrameCaptureTask(QRunnable):
 
     @property
     def done(self):
-        """截取完成信号 ``(token, image, metadata, error_msg)``。"""
+        """截取完成信号 ``(token, image, metadata, error_msg, subtitled_image)``。"""
         return self._signals.done
 
     def start(self) -> None:
         """投递到交互线程池执行。"""
         thread_pools.pool("interactive").start(self)
+
+    def _has_active_subtitle(self) -> bool:
+        """探测当前视频是否加载并正在应用字幕。"""
+        if self._mpv_manager is None:
+            return False
+        getter = getattr(self._mpv_manager, "get_subtitle_state", None)
+        if not callable(getter):
+            return False
+        try:
+            state = getter()
+        except Exception:  # noqa: BLE001
+            return False
+        if not isinstance(state, dict):
+            return False
+        return bool(state.get("has_active_subtitle"))
 
     def run(self) -> None:
         from sopeek.services.video_frame_service import (
@@ -545,25 +567,45 @@ class _FrameCaptureTask(QRunnable):
         )
 
         try:
+            has_sub = self._has_active_subtitle()
+            # 1) 必抓：无字幕纯净画面（默认状态）
             image = capture_video_frame_to_image(
                 self._mpv_manager,
                 self._file_path,
                 self._position_seconds,
                 component_id=self._component_id,
-                include_subtitles=True,
+                include_subtitles=False,
             )
             if image is None or image.isNull():
-                self._signals.done.emit(self._token, None, None, "未能提取到当前视频画面")
+                self._signals.done.emit(
+                    self._token, None, None, "未能提取到当前视频画面", None
+                )
                 return
+
+            # 2) 按需：当前加载了字幕时，同帧抓取 MPV/libass 原生渲染带字幕画面
+            subtitled_image: Optional[QImage] = None
+            if has_sub:
+                subtitled_image = capture_video_frame_to_image(
+                    self._mpv_manager,
+                    self._file_path,
+                    self._position_seconds,
+                    component_id=self._component_id,
+                    include_subtitles=True,
+                )
+                if subtitled_image is not None and subtitled_image.isNull():
+                    subtitled_image = None
+
             meta = extract_video_frame_metadata(
                 self._file_path,
                 self._position_seconds,
                 self._duration_seconds,
                 frame_size=(image.width(), image.height()),
             )
-            self._signals.done.emit(self._token, image, meta, "")
+            self._signals.done.emit(self._token, image, meta, "", subtitled_image)
         except Exception as exc:  # noqa: BLE001 — 任意异常不得拖垮主线程
-            self._signals.done.emit(self._token, None, None, f"截取静帧失败: {exc}")
+            self._signals.done.emit(
+                self._token, None, None, f"截取静帧失败: {exc}", None
+            )
 
 
 class VideoPlayerLayout(QWidget):
@@ -1063,6 +1105,7 @@ class VideoPlayerLayout(QWidget):
         image: Any,
         metadata: Any,
         error_msg: str,
+        subtitled_image: Any = None,
     ) -> None:
         """后台静帧截取完成回调（主线程，令牌守卫）。"""
         from shiboken6 import isValid as _isValid
@@ -1084,10 +1127,16 @@ class VideoPlayerLayout(QWidget):
 
         from layout.preview.video_frame_dialog import VideoFrameExportDialog
 
+        sub_img = (
+            subtitled_image
+            if (isinstance(subtitled_image, QImage) and not subtitled_image.isNull())
+            else None
+        )
         pref_mode, last_prefs = self._load_video_frame_dialog_prefs()
         dialog = VideoFrameExportDialog(
             image,
             metadata,
+            subtitled_image=sub_img,
             pref_mode=pref_mode,
             initial_prefs=last_prefs,
             on_prefs_changed=self._save_video_frame_prefs,

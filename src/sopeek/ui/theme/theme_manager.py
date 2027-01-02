@@ -295,11 +295,13 @@ class ThemeManager(QObject):
         return QColor("#FFFFFF")
 
     # ------------------------------------------------------------------
-    # Semantic tokens — 浅深模式使用相同 alpha，仅反转语义颜色亮度。
+    # Semantic tokens — 浅深模式按各自视觉对比度独立标定：
     #
-    # 背景底板可能来自 Mica、图像或简约渐变，因此面板、卡片、描边及
-    # 各类叠层必须保持统一透明度口径，避免浅色模式的半透明区域变成
-    # 过实的白块。文字和滚动条手柄属于可读性专用参数，保留独立配置。
+    # 深色模式保持历史观感不变（近黑底 + 5% 亮白面板叠层 + mid 50% 描边）；
+    # 浅色模式采用淡灰底板（gray_light.g1 = #ebebeb）+ 通透纯白面板叠层
+    # （white 35%）+ 卡片叠层（white 45%）+ 低浓度柔和描边（text 8%~12%），
+    # 避免浅底上使用深色高不透明度造成的“黑框/线框感”，同时在 Mica/简约/
+    # 图像背景下保持通透感与清晰的“底板 → 面板 → 卡片”三层视觉层次。
     #
     # 全部返回缓存共享 QColor：调用方如需改 alpha 必须先 QColor() 拷贝。
     # ------------------------------------------------------------------
@@ -334,80 +336,80 @@ class ThemeManager(QObject):
 
     @property
     def panel_fill(self) -> QColor:
-        """三栏/面板底：两种模式保持 5% alpha，仅反转颜色亮度。"""
+        """三栏/面板底：深色 text 5%；浅色纯白 35% 半透明遮罩（通透并浮于淡灰底板之上）。"""
         if self._dark_mode:
             return self.alpha_of(self.text, 5)
-        return self.alpha_of(self.surface, 5)
+        return self.alpha_of(self.white, 35)
 
     @property
     def bar_fill(self) -> QColor:
-        """面板内工具栏/底栏底：两种模式保持 5% alpha。"""
+        """面板内工具栏/底栏底：深色 text 5%；浅色纯白 35% 半透明遮罩。"""
         if self._dark_mode:
             return self.alpha_of(self.text, 5)
-        return self.alpha_of(self.surface, 5)
+        return self.alpha_of(self.white, 35)
 
     @property
     def card_fill(self) -> QColor:
-        """卡片底：两种模式保持 85% alpha，仅反转颜色亮度。"""
+        """卡片底：深色 surface 85%；浅色纯白 45%（叠加面板后仍保留通透感）。"""
         if self._dark_mode:
             return self.alpha_of(self.surface, 85)
-        return self.alpha_of(self.white, 85)
+        return self.alpha_of(self.white, 45)
 
     @property
     def card_border(self) -> QColor:
-        """卡片描边：两种模式保持 30% alpha。"""
+        """卡片描边：深色 mid 30%；浅色 text 8%（柔和淡灰细边）。"""
         if self._dark_mode:
             return self.alpha_of(self.mid, 30)
-        return self.alpha_of(self.text, 30)
+        return self.alpha_of(self.text, 8)
 
     @property
     def control_border(self) -> QColor:
-        """输入类控件默认描边：两种模式保持 30% alpha。"""
+        """输入类控件默认描边：深色 mid 30%；浅色 text 12%。"""
         if self._dark_mode:
             return self.alpha_of(self.mid, 30)
-        return self.alpha_of(self.text, 30)
+        return self.alpha_of(self.text, 12)
 
     @property
     def control_border_strong(self) -> QColor:
-        """输入类控件 hover/focus 描边：两种模式保持 50% alpha。"""
+        """输入类控件 hover/focus 描边：深色 mid 50%；浅色 text 22%。"""
         if self._dark_mode:
             return self.alpha_of(self.mid, 50)
-        return self.alpha_of(self.text, 50)
+        return self.alpha_of(self.text, 22)
 
     @property
     def panel_border(self) -> QColor:
-        """主区域面板描边：均使用 mid，浅色 36% alpha、深色 50% alpha。"""
+        """主区域面板描边：深色 mid 50%；浅色 text 9%（柔和淡灰细边，贴合背景色相）。"""
         if self._dark_mode:
             return self.alpha_of(self.mid, 50)
-        return self.alpha_of(self.mid, 36)
+        return self.alpha_of(self.text, 9)
 
     @property
     def hover_veil(self) -> QColor:
-        """悬停覆盖层：两种模式保持 25% alpha。"""
+        """悬停覆盖层：深色 mid 25%；浅色 text 6%。"""
         if self._dark_mode:
             return self.alpha_of(self.mid, 25)
-        return self.alpha_of(self.text, 25)
+        return self.alpha_of(self.text, 6)
 
     @property
     def subtle_fill(self) -> QColor:
-        """轻量填充：两种模式保持 20% alpha。"""
+        """轻量填充：深色 mid 20%；浅色 text 5%。"""
         if self._dark_mode:
             return self.alpha_of(self.mid, 20)
-        return self.alpha_of(self.text, 20)
+        return self.alpha_of(self.text, 5)
 
     @property
     def divider(self) -> QColor:
-        """分隔线：两种模式保持 30% alpha。"""
+        """分隔线：深色 mid 30%；浅色 text 9%。"""
         if self._dark_mode:
             return self.alpha_of(self.mid, 30)
-        return self.alpha_of(self.text, 30)
+        return self.alpha_of(self.text, 9)
 
     @property
     def track_fill(self) -> QColor:
-        """轨道/滑块槽/未选中底：两种模式保持 40% alpha。"""
+        """轨道/滑块槽/未选中底：深色 mid 40%；浅色 text 12%。"""
         if self._dark_mode:
             return self.alpha_of(self.mid, 40)
-        return self.alpha_of(self.text, 40)
+        return self.alpha_of(self.text, 12)
 
     @property
     def scrim(self) -> QColor:
@@ -418,10 +420,10 @@ class ThemeManager(QObject):
 
     @property
     def scroll_handle_alphas(self) -> tuple:
-        """滚动条手柄三档 alpha（idle, hover, pressed）：浅色整体更实一档。"""
+        """滚动条手柄三档 alpha（idle, hover, pressed）。"""
         if self._dark_mode:
             return (102, 204, 255)  # 40 / 80 / 100（历史值）
-        return (140, 191, 242)      # 55 / 75 / 95
+        return (72, 128, 178)       # 28 / 50 / 70（浅色轻柔手柄）
 
     @staticmethod
     def qss_color(color: QColor) -> str:

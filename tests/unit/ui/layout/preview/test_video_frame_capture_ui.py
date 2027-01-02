@@ -241,6 +241,91 @@ class TestVideoFrameExportDialog:
         assert second.name == "trip_01-15_20270102_143005_1.png"
         dlg.deleteLater()
 
+    def test_subtitle_toggle_hidden_without_subtitle(self, qapp) -> None:
+        dlg = VideoFrameExportDialog(_sample_image(), _sample_meta(), animate=False)
+        assert dlg._subtitle_row.isHidden() is True
+        assert dlg._subtitle_toggle.checked is False
+        dlg.deleteLater()
+
+    def test_subtitle_toggle_visible_default_off_and_switches_frame(self, qapp) -> None:
+        clean = QImage(320, 180, QImage.Format.Format_ARGB32)
+        clean.fill(QColor(18, 28, 42))
+        subtitled = clean.copy()
+        # 模拟原视频画面底部压制了亮色特效字幕
+        for x in range(80, 240):
+            for y in range(145, 165):
+                subtitled.setPixelColor(x, y, QColor(255, 255, 255))
+
+        dlg = VideoFrameExportDialog(
+            clean,
+            _sample_meta(),
+            subtitled_image=subtitled,
+            animate=False,
+        )
+        assert dlg._subtitle_row.isHidden() is False
+        assert dlg._subtitle_toggle.checked is False
+        # 默认关闭：输出画面区为纯净无字幕帧
+        out_off = dlg.current_output_image()
+        assert out_off.pixelColor(160, 155) == QColor(18, 28, 42)
+        bar_color_off = out_off.pixelColor(10, out_off.height() - 5)
+
+        # 开启开关：输出画面区切换为 MPV/libass 原生带字幕帧，且底部配色稳定取自纯净帧
+        dlg._subtitle_toggle.checked = True
+        out_on = dlg.current_output_image()
+        assert out_on.pixelColor(160, 155) == QColor(255, 255, 255)
+        bar_color_on = out_on.pixelColor(10, out_on.height() - 5)
+        assert bar_color_on == bar_color_off
+        dlg.deleteLater()
+
+    def test_capture_task_fetches_subtitled_frame_only_when_active(
+        self, qapp, monkeypatch, tmp_path: Path
+    ) -> None:
+        from sopeek.services import video_frame_service as vfs
+
+        calls: List[bool] = []
+        clean = _sample_image()
+        subbed = _sample_image()
+        subbed.setPixelColor(10, 10, QColor(255, 230, 0))
+
+        def _fake_capture(_mgr, _path, _pos, component_id="", include_subtitles=True):
+            calls.append(bool(include_subtitles))
+            return subbed.copy() if include_subtitles else clean.copy()
+
+        monkeypatch.setattr(vfs, "capture_video_frame_to_image", _fake_capture)
+        monkeypatch.setattr(
+            vfs,
+            "extract_video_frame_metadata",
+            lambda *_args, **_kwargs: _sample_meta(),
+        )
+
+        class _SubMPV:
+            def __init__(self, active: bool) -> None:
+                self._active = active
+
+            def get_subtitle_state(self) -> Dict[str, Any]:
+                return {"has_active_subtitle": self._active}
+
+        video = tmp_path / "sub_test.mp4"
+        video.write_bytes(b"mp4")
+
+        # 无字幕：只抓纯净帧
+        emitted: List[tuple] = []
+        task_no_sub = vpl._FrameCaptureTask(_SubMPV(False), str(video), 1.0, 10.0, "c", 1)
+        task_no_sub.done.connect(lambda *args: emitted.append(args))
+        task_no_sub.run()
+        assert calls == [False]
+        assert emitted[0][4] is None
+
+        # 有字幕：同帧先抓纯净帧，再抓 MPV 原生字幕帧
+        calls.clear()
+        emitted.clear()
+        task_sub = vpl._FrameCaptureTask(_SubMPV(True), str(video), 1.0, 10.0, "c", 2)
+        task_sub.done.connect(lambda *args: emitted.append(args))
+        task_sub.run()
+        assert calls == [False, True]
+        assert isinstance(emitted[0][4], QImage)
+        assert emitted[0][4].pixelColor(10, 10) == QColor(255, 230, 0)
+
 
 class TestVideoPlayerToolbarHost:
     """VideoPlayerLayout 顶栏实现 unified_action_host 并按模式切换按钮状态。"""

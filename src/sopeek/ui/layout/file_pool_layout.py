@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
 
 from sopeek.core import pools as thread_pools
 from sopeek.core.managers.frame_scheduler import frame_scheduler
+from sopeek.core.workers.system_thumbnail_scheduler import SystemThumbnailScheduler
 from theme import tm
 from components.styled_button import StyledButton
 from components.styled_info_card import StyledInfoCard
@@ -380,6 +381,8 @@ class FilePoolLayout(QWidget):
     _export_finished = Signal(int, int, object)  # 导出完成信号（成功数, 失败数, 错误列表）
     pool_changed = Signal()                # 池内容变更（添加/移除/清空），通知选择器刷新状态
     items_removed = Signal(str, list)      # 一批文件已正式提交移除（batch_id, snapshots）
+    #: 池内缩略图按路径刷新完成（空列表表示全量刷新），供全局浮窗同步刷新行图标。
+    thumbnails_refreshed = Signal(list)
     #: 池变空且焦点原本在池内：请求宿主把焦点回退到一个可用区域。
     focus_exhausted = Signal()
     _folder_size_ready = Signal(str, object)  # 文件夹大小就绪（路径, 大小），worker 线程经此信号回主线程更新 UI
@@ -461,6 +464,8 @@ class FilePoolLayout(QWidget):
         # 各视图模式各自记忆缩放（网格默认最小值，列表默认 1.0）
         self._list_scale: float = 1.0
         self._grid_scale: float = self._card_scale_min
+        # 缩略图右下角文件类型角标显示开关（与文件选择器/全局浮窗共享外观设置）
+        self._show_thumbnail_type_badge: bool = True
         # 网格瓦片的缩放基准：与文件选择器网格卡同一规格（CARD_CONFIG，
         # 单一事实来源）。text_width=0 使竖向最小宽度 = padding*2 + media，
         # 与实际卡宽无关（列宽由 calc_grid_cell 统一计算并 set_fixed_width）。
@@ -492,10 +497,12 @@ class FilePoolLayout(QWidget):
         # 顶部固定 6（与文件选择器网格/列表模式一致），
         # 底部统一为 10*dpi（与文件选择器网格模式基准一致）
         _init_pad = int(10 * 1.0)
-        self._card_layout.setContentsMargins(_init_pad, 6, _init_pad, _init_pad)
+        _init_gap = int(5 * self._card_scale)
+        # 上下边距与卡片间距保持一致（位于滚动内容内部，不裁切 viewport）
+        self._card_layout.setContentsMargins(_init_pad, _init_gap, _init_pad, _init_gap)
         # 卡片间距与文件选择器 list 模式一致（其卡片间隙基准值为 5，
         # 且随 _card_scale 缩放：gap = int(5 * scale)），此处同样按当前缩放计算。
-        self._card_layout.setSpacing(int(5 * self._card_scale))
+        self._card_layout.setSpacing(_init_gap)
         self._scroll_area.setWidget(self._card_container)
         # 空池不是焦点区：QScrollArea 默认 StrongFocus，若不关闭，点击空白
         # 视口会把焦点交给滚动区，空池就“获得焦点”了。update_stats() 会按
@@ -631,6 +638,10 @@ class FilePoolLayout(QWidget):
         app = QApplication.instance()
         if app is not None:
             app.focusChanged.connect(self._on_app_focus_changed)
+
+        # ── Windows 系统缩略图缓存分层预热调度器（与选择器独立，防切目录取消）──
+        self._system_thumb_cache_enabled: bool = True
+        self._system_thumb_scheduler = SystemThumbnailScheduler(self)
 
         # 监听分层缩略图就绪信号（与文件选择器、悬浮池共享 FileIconManager）
         try:
@@ -830,32 +841,108 @@ class FilePoolLayout(QWidget):
             if not file_info:
                 continue
             try:
-                icon_pixmap = self._get_file_icon_pixmap(file_info)
-                if icon_pixmap and not icon_pixmap.isNull():
-                    card.set_media_pixmap(icon_pixmap)
+                self._apply_card_icon(card, file_info)
             except (RuntimeError, AttributeError) as exc:
                 # 卡片已销毁（移除动画与主题刷新交错）：跳过该卡片。
                 debug(f"刷新储存池卡片图标失败（已销毁）：{exc}")
+
+    def _apply_card_icon(self, card: StyledInfoCard, file_info: dict) -> None:
+        """为池内卡片加载图标/缩略图，并在加载了真实缩略图时同步角标图标。"""
+        icon_pixmap = self._get_file_icon_pixmap(file_info)
+        if not (icon_pixmap and not icon_pixmap.isNull()):
+            card.set_media_badge_pixmap(None)
+            return
+        card.set_media_pixmap(icon_pixmap)
+        badge_pixmap = None
+        try:
+            from sopeek.services.file_icon_manager import FileIconManager
+
+            fim = FileIconManager()
+            dpr = self._get_device_pixel_ratio()
+            if fim.is_thumbnail_loaded(file_info, 48, dpr):
+                candidate = fim.get_type_icon_pixmap(file_info, 48, dpr)
+                if candidate is not None and not candidate.isNull():
+                    badge_pixmap = candidate
+        except Exception as exc:  # noqa: BLE001
+            debug(f"储存池缩略图类型角标获取失败（忽略）：{exc}")
+        card.set_media_badge_pixmap(badge_pixmap)
+        card.set_show_thumbnail_type_badge(self._show_thumbnail_type_badge)
+
+    def set_show_thumbnail_type_badge(self, enabled: bool) -> None:
+        """运行时开关储存池卡片的缩略图右下角类型角标（由主窗口统一下发）。"""
+        flag = bool(enabled)
+        self._show_thumbnail_type_badge = flag
+        for card in list(self._card_widgets.values()):
+            try:
+                card.set_show_thumbnail_type_badge(flag)
+            except (RuntimeError, AttributeError):
+                continue
+
+    def is_show_thumbnail_type_badge(self) -> bool:
+        """返回储存池当前是否显示缩略图右下角类型角标。"""
+        return bool(self._show_thumbnail_type_badge)
+
+    @staticmethod
+    def _norm_path_key(file_path: str) -> str:
+        """统一池内缩略图刷新路径键（兼容混合斜杠与 Windows 大小写）。"""
+        if not file_path:
+            return ""
+        return os.path.normcase(os.path.normpath(file_path))
+
+    def set_system_thumbnail_cache_enabled(self, enabled: bool) -> None:
+        """启用/禁用储存池自动分层缩略图预热（由主窗口设置提交路径下发）。"""
+        flag = bool(enabled)
+        changed = self._system_thumb_cache_enabled != flag
+        self._system_thumb_cache_enabled = flag
+        scheduler = getattr(self, "_system_thumb_scheduler", None)
+        if scheduler is not None:
+            scheduler.set_enabled(flag)
+        if flag and changed and self.items:
+            self._enqueue_pool_thumbnails(self.thumbnail_paths())
+
+    def is_system_thumbnail_cache_enabled(self) -> bool:
+        """返回储存池当前是否启用自动分层缩略图预热。"""
+        return bool(self._system_thumb_cache_enabled)
+
+    def _enqueue_pool_thumbnails(self, file_paths: list) -> None:
+        """把池内新加入或恢复的文件增量提交到分层缩略图调度器。"""
+        if not self._system_thumb_cache_enabled or not file_paths:
+            return
+        scheduler = getattr(self, "_system_thumb_scheduler", None)
+        if scheduler is None:
+            return
+        try:
+            scheduler.enqueue_paths(
+                file_paths,
+                icon_size=48,
+                dpr=self._get_device_pixel_ratio(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            debug(f"储存池缩略图预热入队失败：{exc}")
 
     def _on_thumbnail_loaded(self, file_path: str) -> None:
         """分层缩略图就绪槽：仅刷新池内匹配的卡片（不清空缓存）。"""
         if not file_path or not self._card_widgets:
             return
+        target_key = self._norm_path_key(file_path)
         norm_target = os.path.normpath(file_path)
         card = self._card_widgets.get(norm_target)
+        if card is None:
+            for path, candidate in self._card_widgets.items():
+                if self._norm_path_key(path) == target_key:
+                    card = candidate
+                    break
         if card is None:
             return
         info = None
         for file_info in self.items or ():
-            if os.path.normpath(file_info.get("path", "")) == norm_target:
+            if self._norm_path_key(file_info.get("path", "")) == target_key:
                 info = file_info
                 break
         if info is None:
             return
         try:
-            pixmap = self._get_file_icon_pixmap(info)
-            if pixmap and not pixmap.isNull():
-                card.set_media_pixmap(pixmap)
+            self._apply_card_icon(card, info)
         except (RuntimeError, AttributeError):
             pass
 
@@ -870,36 +957,49 @@ class FilePoolLayout(QWidget):
             paths: 受影响的源文件路径列表；**空列表表示全部刷新**
                 （``Shift+Q`` 全清后池内所有卡片都要回落类型图标）。
         """
-        if not self._card_widgets:
+        scheduler = getattr(self, "_system_thumb_scheduler", None)
+        if not paths:
+            if scheduler is not None:
+                scheduler.invalidate_paths(None)
+            if self._card_widgets:
+                # 空列表 = 全清：刷新所有卡片（含类型图标回落）
+                self._refresh_card_icons()
+            self.thumbnails_refreshed.emit([])
             return
-        targets = {os.path.normpath(p) for p in paths or () if p}
-        if not targets and not paths:
-            # 空列表 = 全清：刷新所有卡片（含类型图标回落）
-            self._refresh_card_icons()
+        if scheduler is not None:
+            scheduler.invalidate_paths(paths)
+        target_keys = {self._norm_path_key(p) for p in paths if p}
+        if not target_keys:
             return
         from sopeek.services.file_icon_manager import FileIconManager
 
         icon_manager = FileIconManager()
-        info_by_path = {}
+        card_by_key = {
+            self._norm_path_key(path): card
+            for path, card in self._card_widgets.items()
+        }
+        info_by_key = {}
         for file_info in self.items or ():
-            path = os.path.normpath(file_info.get("path", ""))
-            if path:
-                info_by_path[path] = file_info
-        for path in targets:
+            key = self._norm_path_key(file_info.get("path", ""))
+            if key:
+                info_by_key[key] = file_info
+        for raw_path in paths:
+            if not raw_path:
+                continue
             try:
-                icon_manager.clear_cache(path)
+                icon_manager.clear_cache(raw_path)
             except (RuntimeError, AttributeError):
                 pass
-            card = self._card_widgets.get(path)
-            file_info = info_by_path.get(path)
+        for key in target_keys:
+            card = card_by_key.get(key)
+            file_info = info_by_key.get(key)
             if card is None or not file_info:
                 continue
             try:
-                pixmap = self._get_file_icon_pixmap(file_info)
-                if pixmap and not pixmap.isNull():
-                    card.set_media_pixmap(pixmap)
+                self._apply_card_icon(card, file_info)
             except (RuntimeError, AttributeError):
                 continue
+        self.thumbnails_refreshed.emit(list(paths))
 
     def _apply_empty_hint_style(self) -> None:
         """刷新空池引导提示样式（次级提示文字色，随主题/强调色变化）。"""
@@ -1370,8 +1470,11 @@ class FilePoolLayout(QWidget):
             # 保证已存在卡片缩放后仍与新加入卡片尺寸一致。
             for card in self._card_widgets.values():
                 card.set_scale(new_scale, base_overrides=self._card_base_overrides)
-        # 卡片间距：列表随缩放（与选择器 list 模式一致）；网格固定 4px（与选择器网格一致）
-        self._card_layout.setSpacing(4 if self._view_mode == "grid" else int(5 * new_scale))
+        # 卡片间距与可滚动上下边距保持一致：列表随缩放（与选择器 list 模式一致）；网格固定 4px
+        _gap = 4 if self._view_mode == "grid" else int(5 * new_scale)
+        self._card_layout.setSpacing(_gap)
+        _m = self._card_layout.contentsMargins()
+        self._card_layout.setContentsMargins(_m.left(), _gap, _m.right(), _gap)
         self._sync_pool_card_geometry()
         self._refresh_all_card_overlays()
 
@@ -1449,7 +1552,10 @@ class FilePoolLayout(QWidget):
                     self._card_scale, base_overrides=self._card_base_overrides
                 )
                 self._install_card_filters(card)
-        self._card_layout.setSpacing(4 if is_grid else int(5 * self._card_scale))
+        _gap = 4 if is_grid else int(5 * self._card_scale)
+        self._card_layout.setSpacing(_gap)
+        _m = self._card_layout.contentsMargins()
+        self._card_layout.setContentsMargins(_m.left(), _gap, _m.right(), _gap)
         self._sync_pool_card_geometry()
         self._refresh_all_card_overlays()
         self._update_rename_button()
@@ -1794,6 +1900,10 @@ class FilePoolLayout(QWidget):
         file_info = dict(file_info)
         file_info.setdefault("display_name", file_info.get("name", os.path.basename(file_path)))
         file_info.setdefault("original_name", file_info.get("name", os.path.basename(file_path)))
+        if not file_info.get("is_dir") and not file_info.get("suffix"):
+            ext = os.path.splitext(file_path)[1].lower()
+            if ext:
+                file_info["suffix"] = ext[1:] if ext.startswith(".") else ext
         if file_info.get("is_dir") and "size_calculating" not in file_info:
             file_info["size_calculating"] = True
         if (self.previewing_file_path
@@ -1821,10 +1931,8 @@ class FilePoolLayout(QWidget):
         if self._rename_edit_mode:
             card.set_rename_mode(True)
 
-        # 尝试加载缩略图/图标
-        icon_pixmap = self._get_file_icon_pixmap(file_info)
-        if icon_pixmap and not icon_pixmap.isNull():
-            card.set_media_pixmap(icon_pixmap)
+        # 尝试加载缩略图/图标（及缩略图右下角类型角标）
+        self._apply_card_icon(card, file_info)
 
         if is_grid:
             # 网格瓦片：无悬浮操作按钮（删除走右键；重命名走底栏编辑态），
@@ -1901,9 +2009,11 @@ class FilePoolLayout(QWidget):
             lambda c=card, fp=file_path: self._animate_card_entry(c, fp),
         )
 
-        # 如果是目录，异步计算实际大小
+        # 如果是目录，异步计算实际大小；否则按自动预热策略增量获取分层缩略图
         if file_info.get("is_dir"):
             self._calculate_folder_size(file_path)
+        else:
+            self._enqueue_pool_thumbnails([file_path])
 
     def _slide_offset_for_rect(self, rect: QRect) -> int:
         """计算水平滑入/滑出偏移量（viewport 宽度的 18%，限制在 28~96px）。"""
@@ -2912,6 +3022,9 @@ class FilePoolLayout(QWidget):
             card.setGeometry(rects[card])
 
         # 清空数据状态
+        scheduler = getattr(self, "_system_thumb_scheduler", None)
+        if scheduler is not None:
+            scheduler.cancel()
         self._card_widgets.clear()
         self.items.clear()
         self._box_selected_paths.clear()
@@ -2949,6 +3062,9 @@ class FilePoolLayout(QWidget):
         self._clear_undo_state()
         if self._rename_edit_mode:
             self.set_rename_edit_mode(False)
+        scheduler = getattr(self, "_system_thumb_scheduler", None)
+        if scheduler is not None:
+            scheduler.cancel()
         for card in list(self._card_widgets.values()):
             self._card_layout.removeWidget(card)
             card.deleteLater()

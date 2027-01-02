@@ -3435,6 +3435,19 @@ class FileSelectorLayout(QWidget):
 
     # ── 缩略图生成 / 清除 ──────────────────────────────────────────────────
 
+    def set_show_thumbnail_type_badge(self, enabled: bool) -> None:
+        """设置是否在已加载预览图的缩略图右下角显示文件类型角标。"""
+        delegate = getattr(self, "_card_delegate", None)
+        if delegate is not None:
+            delegate.set_show_thumbnail_type_badge(bool(enabled))
+
+    def is_show_thumbnail_type_badge(self) -> bool:
+        """返回当前是否显示缩略图右下角文件类型角标。"""
+        delegate = getattr(self, "_card_delegate", None)
+        if delegate is None:
+            return True
+        return delegate.is_show_thumbnail_type_badge()
+
     def set_system_thumbnail_cache_enabled(self, enabled: bool) -> None:
         """启用/禁用系统缩略图缓存与自动分层预热（由设置提交路径下发）。"""
         flag = bool(enabled)
@@ -5326,6 +5339,8 @@ class FileSelectorLayout(QWidget):
             self._file_list.setGridSize(new_grid)
         # 上下 viewport 边距置 0，使滚动裁剪区完整覆盖容器上下边缘（避免滚动时
         # 卡片在距边缘 6/10px 处被提前裁断）；左右边距保留以避让容器圆角与滚动条。
+        # 首尾呼吸留白改为滚动内容内部的上下内边距，并与卡片间距保持一致。
+        self._file_list.set_content_vertical_padding(spacing, spacing)
         new_margins = QMargins(left_margin, 0, right_margin, 0)
         margins_changed = self._file_list.viewportMargins() != new_margins
         if margins_changed:
@@ -5388,6 +5403,8 @@ class FileSelectorLayout(QWidget):
 
         # 上下 viewport 边距置 0，使滚动裁剪区完整覆盖容器上下边缘；
         # 左右边距保留以避让容器圆角与右侧浮动滚动条。
+        # 首尾呼吸留白改为滚动内容内部的上下内边距，并与卡片间距保持一致。
+        self._file_list.set_content_vertical_padding(gap, gap)
         new_margins = QMargins(left_margin, 0, right_margin, 0)
         if self._file_list.viewportMargins() != new_margins:
             self._file_list.setViewportMargins(new_margins)

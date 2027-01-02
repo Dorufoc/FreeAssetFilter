@@ -62,7 +62,7 @@ _PALETTE_SHADE_COUNT: int = 7
 
 #: 应用两套底板的相对亮度（深色 gray.g1 / 浅色 gray_light.g1）。
 _DARK_SURFACE_LUMINANCE: float = 0.0086  # #1A1A1A
-_LIGHT_SURFACE_LUMINANCE: float = 0.9131  # #F5F5F5
+_LIGHT_SURFACE_LUMINANCE: float = 0.8308  # #EBEBEB
 
 #: 强调色对两种底板的最小可辨识对比度（仅排除「看不见」的颜色，
 #: 不追求正文级 4.5:1，以免误杀用户选择的深色/浅色强调色）。

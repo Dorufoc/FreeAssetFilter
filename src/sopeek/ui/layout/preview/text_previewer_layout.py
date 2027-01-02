@@ -93,6 +93,7 @@ from layout.preview.preview_toolbar import PreviewToolbarFrame
 from sopeek.ui.components.styled_scroll_area import (
     StyledScrollBar,
     StyledScrollArea,
+    VerticalPaddingListViewMixin,
     _WheelSmoothScrollFilter,
 )
 from sopeek.ui.components.styled_context_menu import StyledContextMenu
@@ -652,6 +653,7 @@ class _SourceView(_StyledPreviewScrollArea):
         self._text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._text_edit.setViewportMargins(16, 0, 16, 0)
+        self._text_edit.document().setDocumentMargin(12)
         # 禁止富文本，防止 Markdown 源码被解析为 HTML。
         self._text_edit.setAcceptRichText(False)
         self._content_widget = self._text_edit
@@ -842,6 +844,7 @@ class _MarkdownView(_StyledPreviewScrollArea):
         self._text_browser.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._text_browser.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._text_browser.setViewportMargins(16, 0, 16, 0)
+        self._text_browser.document().setDocumentMargin(12)
         self._content_widget = self._text_browser
         super().__init__(parent)
 
@@ -2217,7 +2220,12 @@ class TextPreviewerLayout(QWidget):
 
         # 结果列表（QListView + model + delegate 懒加载，使用 styled 滚动条 + 丝滑滚动）
         self._search_model = _SearchResultModel(self)
-        self._search_list = QListView()
+
+        class _PaddedSearchListView(VerticalPaddingListViewMixin, QListView):
+            pass
+
+        self._search_list = _PaddedSearchListView()
+        self._search_list.set_content_vertical_padding(6, 6)
         self._search_list.setModel(self._search_model)
         self._search_list.setItemDelegate(_SearchResultDelegate(self._search_list, self))
         self._search_list.setSelectionMode(QAbstractItemView.SingleSelection)

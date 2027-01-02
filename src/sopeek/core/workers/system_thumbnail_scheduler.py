@@ -109,9 +109,38 @@ class _LayeredThumbTask(QRunnable):
             self._token
         )
 
+    def _safe_emit_done(self, need_next: bool) -> None:
+        """安全发射 task_done：宿主销毁后静默忽略 RuntimeError。"""
+        try:
+            self._signals.task_done.emit(
+                self._token, self._file_path, self._stage, need_next
+            )
+        except RuntimeError:
+            pass
+
+    def _safe_emit_image(
+        self,
+        image: QImage,
+        quality: int,
+        is_low: bool,
+    ) -> None:
+        """安全发射 image_ready：宿主销毁后静默忽略 RuntimeError。"""
+        try:
+            self._signals.image_ready.emit(
+                self._token,
+                self._file_path,
+                image,
+                quality,
+                self._icon_size,
+                self._dpr,
+                is_low,
+            )
+        except RuntimeError:
+            pass
+
     def run(self) -> None:
         if self._is_cancelled():
-            self._signals.task_done.emit(self._token, self._file_path, self._stage, False)
+            self._safe_emit_done(False)
             return
 
         need_next = False
@@ -125,9 +154,7 @@ class _LayeredThumbTask(QRunnable):
         except Exception as exc:  # noqa: BLE001 - 后台容错，不向外泄漏异常
             debug(f"[SystemThumb] 任务异常 ({self._stage}): {self._file_path}, {exc}")
         finally:
-            self._signals.task_done.emit(
-                self._token, self._file_path, self._stage, need_next
-            )
+            self._safe_emit_done(need_next)
 
     def _emit_result(
         self,
@@ -147,15 +174,7 @@ class _LayeredThumbTask(QRunnable):
             if is_low
             else FileIconManager.THUMB_QUALITY_HIGH
         )
-        self._signals.image_ready.emit(
-            self._token,
-            self._file_path,
-            image,
-            quality,
-            self._icon_size,
-            self._dpr,
-            is_low,
-        )
+        self._safe_emit_image(image, quality, is_low)
         return is_low
 
     def _run_cache_only(self) -> bool:
@@ -215,15 +234,7 @@ class _LayeredThumbTask(QRunnable):
         image = QImage(thumb_path)
         if image.isNull():
             return
-        self._signals.image_ready.emit(
-            self._token,
-            self._file_path,
-            image,
-            FileIconManager.THUMB_QUALITY_HIGH,
-            self._icon_size,
-            self._dpr,
-            False,
-        )
+        self._safe_emit_image(image, FileIconManager.THUMB_QUALITY_HIGH, False)
 
 
 class SystemThumbnailScheduler(QObject):
@@ -241,6 +252,7 @@ class SystemThumbnailScheduler(QObject):
         self._lock = threading.Lock()
         self._token: int = 0
         self._cancel_event = threading.Event()
+        self._cancel_holder: List[threading.Event] = [self._cancel_event]
         self._enabled: bool = True
         self._icon_size: int = 48
         self._dpr: float = 1.0
@@ -270,6 +282,8 @@ class SystemThumbnailScheduler(QObject):
         self._signals = _BridgeSignals(self)
         self._signals.image_ready.connect(self._on_image_ready)
         self._signals.task_done.connect(self._on_task_done)
+        cancel_holder = self._cancel_holder
+        self.destroyed.connect(lambda *_args, h=cancel_holder: h[0].set())
 
     # ── 公共控制接口 ────────────────────────────────────────────────────────
 
@@ -283,6 +297,13 @@ class SystemThumbnailScheduler(QObject):
         self._enabled = flag
         if not flag:
             self.cancel()
+
+    @staticmethod
+    def _norm_key(file_path: str) -> str:
+        """统一调度器内部路径去重键（兼容混合斜杠与 Windows 大小写）。"""
+        if not file_path:
+            return ""
+        return os.path.normcase(os.path.normpath(file_path))
 
     def start_preheat(
         self,
@@ -308,18 +329,61 @@ class SystemThumbnailScheduler(QObject):
         bucket_size = win_tc.select_thumbnail_bucket(int(round(icon_size * dpr * 1.15)))
 
         ordered = self._order_visible_first(file_paths, visible_paths)
-        icon_manager = FileIconManager()
         with self._lock:
             token = self._token
             self._icon_size = icon_size
             self._dpr = dpr
             self._bucket_size = bucket_size
 
+        return self._enqueue_ordered_paths(ordered, token, icon_size, dpr)
+
+    def enqueue_paths(
+        self,
+        file_paths: Sequence[str],
+        *,
+        icon_size: int = 48,
+        dpr: float = 1.0,
+    ) -> int:
+        """增量入队待预热路径（不取消已在途任务，供储存池逐项/批量加入使用）。
+
+        Returns:
+            int: 实际新增入队的媒体文件数量。
+        """
+        if not self._enabled or not file_paths:
+            return 0
+        if not win_tc.is_supported_platform():
+            return 0
+
+        icon_size = max(16, int(icon_size))
+        dpr = max(1.0, float(dpr or 1.0))
+        bucket_size = win_tc.select_thumbnail_bucket(int(round(icon_size * dpr * 1.15)))
+        with self._lock:
+            token = self._token
+            if not self._meta:
+                self._icon_size = icon_size
+                self._dpr = dpr
+                self._bucket_size = bucket_size
+            else:
+                eff_icon_size = self._icon_size
+                eff_dpr = self._dpr
+                icon_size = eff_icon_size
+                dpr = eff_dpr
+        return self._enqueue_ordered_paths(file_paths, token, icon_size, dpr)
+
+    def _enqueue_ordered_paths(
+        self,
+        ordered: Sequence[str],
+        token: int,
+        icon_size: int,
+        dpr: float,
+    ) -> int:
+        """过滤并将媒体路径入队到初始阶段（去重、跳过已有高清/磁盘缩略图）。"""
+        icon_manager = FileIconManager()
         enqueued = 0
         for file_path in ordered:
             if not file_path or not is_media_file(file_path):
                 continue
-            norm = os.path.normcase(file_path)
+            norm = self._norm_key(file_path)
             if icon_manager.has_high_quality_thumbnail(file_path, icon_size, dpr):
                 with self._lock:
                     self._completed.add(norm)
@@ -337,16 +401,45 @@ class SystemThumbnailScheduler(QObject):
             with self._lock:
                 if token != self._token:
                     return 0
+                if norm in self._completed:
+                    continue
+                if any(
+                    norm == self._norm_key(p)
+                    for st in (STAGE_CACHE_ONLY, STAGE_FAST, STAGE_EXTRACT)
+                    for p in (self._queued_sets[st] | self._inflight[st])
+                ):
+                    continue
                 self._meta[file_path] = (is_net, allow_system)
                 initial_stage = STAGE_CACHE_ONLY if allow_system else STAGE_EXTRACT
-                if file_path not in self._queued_sets[initial_stage]:
-                    self._queues[initial_stage].append(file_path)
-                    self._queued_sets[initial_stage].add(file_path)
-                    enqueued += 1
+                self._queues[initial_stage].append(file_path)
+                self._queued_sets[initial_stage].add(file_path)
+                enqueued += 1
 
         if enqueued > 0:
             self._dispatch()
         return enqueued
+
+    def invalidate_paths(self, file_paths: Optional[Sequence[str]] = None) -> None:
+        """失效指定路径的已完成/排队状态（``None`` 或空序列表示全部取消）。"""
+        if not file_paths:
+            self.cancel()
+            return
+        target_norms = {self._norm_key(p) for p in file_paths if p}
+        if not target_norms:
+            return
+        with self._lock:
+            self._completed.difference_update(target_norms)
+            for stage in (STAGE_CACHE_ONLY, STAGE_FAST, STAGE_EXTRACT):
+                queue = self._queues[stage]
+                qset = self._queued_sets[stage]
+                if queue:
+                    kept = [p for p in queue if self._norm_key(p) not in target_norms]
+                    queue.clear()
+                    queue.extend(kept)
+                    qset.intersection_update(kept)
+            for path in list(self._meta.keys()):
+                if self._norm_key(path) in target_norms:
+                    self._meta.pop(path, None)
 
     def update_visible_paths(self, visible_paths: Iterable[str]) -> None:
         """滚动后将当前可视区内的待处理路径提到各队列最前端。"""
@@ -382,6 +475,7 @@ class SystemThumbnailScheduler(QObject):
             self._token += 1
             self._cancel_event.set()
             self._cancel_event = threading.Event()
+            self._cancel_holder[0] = self._cancel_event
             for stage in (STAGE_CACHE_ONLY, STAGE_FAST, STAGE_EXTRACT):
                 self._queues[stage].clear()
                 self._queued_sets[stage].clear()
@@ -480,7 +574,7 @@ class SystemThumbnailScheduler(QObject):
                         break
                     queue.popleft()
                     qset.discard(candidate)
-                    norm = os.path.normcase(candidate)
+                    norm = self._norm_key(candidate)
                     if norm in self._completed or candidate in inflight:
                         continue
                     inflight.add(candidate)
@@ -532,7 +626,7 @@ class SystemThumbnailScheduler(QObject):
         )
         if not is_low:
             with self._lock:
-                self._completed.add(os.path.normcase(file_path))
+                self._completed.add(self._norm_key(file_path))
 
     def _on_task_done(
         self, token: int, file_path: str, stage: str, need_next: bool
@@ -541,7 +635,7 @@ class SystemThumbnailScheduler(QObject):
             return
         with self._lock:
             self._inflight[stage].discard(file_path)
-            norm = os.path.normcase(file_path)
+            norm = self._norm_key(file_path)
             if need_next and norm not in self._completed:
                 if stage == STAGE_CACHE_ONLY:
                     next_stage = STAGE_FAST

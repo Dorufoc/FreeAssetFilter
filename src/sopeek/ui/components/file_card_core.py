@@ -33,6 +33,96 @@ from PySide6.QtGui import (
 # 图标相对 media 区域的放大系数（>1 时图标超出 media 区域边界绘制）。
 MEDIA_ICON_SCALE: float = 1.10
 
+# 缩略图右下角文件类型角标参数（相对 media 区域尺寸与实际图片短边自适应约束）。
+THUMBNAIL_BADGE_RATIO: float = 0.40
+THUMBNAIL_BADGE_MIN_PX: float = 10.0
+THUMBNAIL_BADGE_MAX_PX: float = 28.0
+THUMBNAIL_BADGE_IMAGE_EDGE_RATIO: float = 0.62
+# 角标相对真实图片右下角的外探比例（含 v3 SVG 自身透明留白补偿：
+# 左右各约 13.1%、上下各约 4.8%），使可见图标主体向外错开约 18%~20%，
+# 呈现叠放层次感而不与图片右下角两条边紧贴。
+THUMBNAIL_BADGE_OFFSET_X_RATIO: float = 0.31
+THUMBNAIL_BADGE_OFFSET_Y_RATIO: float = 0.23
+
+
+def compute_thumbnail_badge_rect(
+    image_rect: QRectF,
+    *,
+    media_size: float,
+) -> QRectF:
+    """计算叠加在实际渲染缩略图右下角的文件类型角标矩形。
+
+    锚点严格取 ``image_rect``（保持宽高比缩放后的真实绘制范围）的右下角，
+    而非外层正方形 ``media_rect`` 槽位：例如 16:9 横屏视频的角标会贴在
+    视频画面偏上的右下角，9:16 竖屏缩略图则会贴在画面偏左的右下角。
+    角标在水平与垂直方向均略微外探，与图片右下两条边错开形成叠放层次。
+
+    Args:
+        image_rect: 缩略图实际绘制的逻辑矩形。
+        media_size: 外层卡片 media 槽位的逻辑边长。
+
+    Returns:
+        QRectF: 角标绘制矩形；若 ``image_rect`` 无效则返回空矩形。
+    """
+    img_w = float(image_rect.width())
+    img_h = float(image_rect.height())
+    if img_w <= 0.0 or img_h <= 0.0:
+        return QRectF()
+    base_size = max(
+        12.0,
+        min(THUMBNAIL_BADGE_MAX_PX, float(media_size) * THUMBNAIL_BADGE_RATIO),
+    )
+    min_edge = min(img_w, img_h)
+    badge_size = max(
+        THUMBNAIL_BADGE_MIN_PX,
+        min(base_size, min_edge * THUMBNAIL_BADGE_IMAGE_EDGE_RATIO),
+    )
+    badge_size = min(badge_size, min_edge)
+    offset_x = badge_size * THUMBNAIL_BADGE_OFFSET_X_RATIO
+    offset_y = badge_size * THUMBNAIL_BADGE_OFFSET_Y_RATIO
+    return QRectF(
+        image_rect.right() - badge_size + offset_x,
+        image_rect.bottom() - badge_size + offset_y,
+        badge_size,
+        badge_size,
+    )
+
+
+def paint_thumbnail_type_badge(
+    painter: QPainter,
+    image_rect: QRectF,
+    badge_pixmap: Any,
+    *,
+    media_size: float,
+) -> QRectF:
+    """在实际渲染的缩略图右下角叠加对应文件类型图标角标。
+
+    Args:
+        painter: 已激活的 ``QPainter``。
+        image_rect: 缩略图实际绘制的逻辑矩形。
+        badge_pixmap: 文件类型图标 ``QPixmap``（使用现有 v3 多彩样式）。
+        media_size: 外层卡片 media 槽位的逻辑边长。
+
+    Returns:
+        QRectF: 实际绘制的角标矩形；未绘制时返回空矩形。
+    """
+    if badge_pixmap is None or badge_pixmap.isNull():
+        return QRectF()
+    badge_rect = compute_thumbnail_badge_rect(image_rect, media_size=media_size)
+    if badge_rect.isEmpty():
+        return QRectF()
+    painter.save()
+    try:
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.drawPixmap(
+            badge_rect,
+            badge_pixmap,
+            QRectF(0.0, 0.0, float(badge_pixmap.width()), float(badge_pixmap.height())),
+        )
+    finally:
+        painter.restore()
+    return badge_rect
+
 # ── 预览态动效参数（单一事实来源；选择器委托与储存池卡片共用）──────────────
 # 双环焦点描边：外环是 2px 锥形流光主环；内环是紧贴其内侧的 1.5px 隔离环，
 # 浅色 alpha235 切开拓扑同色的选中底，暗色为 alpha45 的细微亮线。
@@ -521,20 +611,20 @@ def paint_two_line_title(
     if is_single:
         painter.drawText(
             QRectF(rect.x(), block_y, max_w, line_height),
-            horizontal_align | Qt.AlignVCenter,
+            horizontal_align | Qt.AlignVCenter | Qt.TextDontClip,
             first_line,
         )
         return
 
     painter.drawText(
         QRectF(rect.x(), block_y, max_w, line_height),
-        horizontal_align | Qt.AlignTop,
+        horizontal_align | Qt.AlignTop | Qt.TextDontClip,
         first_line,
     )
     if second_line:
         painter.drawText(
             QRectF(rect.x(), block_y + line_height + spacing, max_w, line_height),
-            horizontal_align | Qt.AlignTop,
+            horizontal_align | Qt.AlignTop | Qt.TextDontClip,
             second_line,
         )
 

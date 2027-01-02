@@ -103,6 +103,7 @@ class VideoFrameExportDialog(StyledDialog):
         source_image: QImage,
         metadata: VideoFrameMetadata,
         *,
+        subtitled_image: Optional[QImage] = None,
         pref_mode: str = "remember",
         initial_prefs: Optional[Dict[str, Any]] = None,
         on_prefs_changed: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -110,6 +111,12 @@ class VideoFrameExportDialog(StyledDialog):
         animate: bool = True,
     ) -> None:
         self._source_image: QImage = source_image.copy() if not source_image.isNull() else QImage()
+        self._subtitled_image: Optional[QImage] = (
+            subtitled_image.copy()
+            if (subtitled_image is not None and not subtitled_image.isNull())
+            else None
+        )
+        self._has_subtitle: bool = self._subtitled_image is not None
         self._metadata = metadata
         self._captured_at: datetime = datetime.now()
         self._pref_mode = pref_mode if pref_mode in ("remember", "reset") else "remember"
@@ -157,7 +164,36 @@ class VideoFrameExportDialog(StyledDialog):
         self._status_label.setVisible(False)
         body_layout.addWidget(self._status_label)
 
-        # 3) 附加视频信息栏开关行（严格位于底部操作按钮上方）
+        # 3) 压制字幕开关行（默认隐藏，仅当前视频已加载字幕时显示，且默认关闭）
+        self._subtitle_row = QWidget(body)
+        self._subtitle_row.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        register_widget_qss(self._subtitle_row, "background: transparent; border: none;")
+        subtitle_layout = QHBoxLayout(self._subtitle_row)
+        subtitle_layout.setContentsMargins(0, 2, 0, 2)
+        subtitle_layout.setSpacing(10)
+
+        subtitle_label = QLabel("压制字幕", self._subtitle_row)
+        subtitle_label.setToolTip("按原始字幕样式与特效将当前字幕压制到截图")
+        register_widget_qss(
+            subtitle_label,
+            f"color: {tm.qss_color(tm.text)}; font-size: 13px; font-weight: 500; background: transparent;",
+        )
+        subtitle_layout.addWidget(subtitle_label)
+        subtitle_layout.addStretch(1)
+
+        self._subtitle_toggle = StyledToggle(
+            checked=False,
+            size="sm",
+            parent=self._subtitle_row,
+        )
+        self._subtitle_toggle.toggled.connect(self._on_subtitle_toggle_changed)
+        subtitle_layout.addWidget(self._subtitle_toggle)
+        self._subtitle_row.setVisible(self._has_subtitle)
+        body_layout.addWidget(self._subtitle_row)
+
+        # 4) 附加视频信息栏开关行（严格位于底部操作按钮上方）
         toggle_row = QWidget(body)
         toggle_row.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
@@ -264,6 +300,10 @@ class VideoFrameExportDialog(StyledDialog):
 
     # ── 交互处理 ────────────────────────────────────────────────────
 
+    def _on_subtitle_toggle_changed(self, _checked: bool) -> None:
+        """切换是否将按原始样式渲染的字幕压制到截图中。"""
+        self._rebuild_preview()
+
     def _on_info_toggle_changed(self, checked: bool) -> None:
         self._options_panel.setVisible(bool(checked) and bool(self._fields))
         self._rebuild_preview()
@@ -273,6 +313,16 @@ class VideoFrameExportDialog(StyledDialog):
     def _on_field_toggled(self, _checked: bool) -> None:
         self._rebuild_preview()
 
+    def _active_base_image(self) -> QImage:
+        """返回当前选择的底图（开启压制字幕且存在字幕帧时取原生字幕渲染帧）。"""
+        if (
+            self._has_subtitle
+            and self._subtitle_toggle.checked
+            and self._subtitled_image is not None
+        ):
+            return self._subtitled_image
+        return self._source_image
+
     def _rebuild_preview(self) -> None:
         """按当前开关和勾选项重新合成全分辨率输出并刷新缩略预览。"""
         options = FrameInfoOptions(
@@ -281,10 +331,11 @@ class VideoFrameExportDialog(StyledDialog):
         )
         accent = QColor(tm.accent) if tm.accent.isValid() else None
         composed = compose_frame_with_info_bar(
-            self._source_image,
+            self._active_base_image(),
             self._metadata,
             options,
             accent_color=accent,
+            palette_source=self._source_image,
         )
         self._current_image = composed
         self._preview_widget.set_image(composed)

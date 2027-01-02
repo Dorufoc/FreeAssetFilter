@@ -44,6 +44,8 @@ def window(qapp: Any) -> Iterator[Any]:
     from sopeek.ui.main_window import MainWindow
 
     win = MainWindow()
+    # 测试场景关闭时直接退出，避免触发「最小化到托盘 / 直接退出」模态询问阻塞（含离屏）。
+    win.set_close_action("quit")
     win.resize(1200, 800)
     win.show()
     # 等启动期「暂存池备份恢复」跑完（STARTUP_OVERLAY_FADE_MS + 400ms）。

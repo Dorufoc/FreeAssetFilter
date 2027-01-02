@@ -44,7 +44,7 @@ except Exception:  # noqa: BLE001 - 独立环境回退 QTimer
     _frame_scheduler = None
 
 
-__all__ = ["StyledScrollBar", "StyledScrollArea"]
+__all__ = ["StyledScrollBar", "StyledScrollArea", "VerticalPaddingListViewMixin"]
 
 
 # ---------------------------------------------------------------------------
@@ -1935,3 +1935,92 @@ class _WheelSmoothScrollFilter(QObject):
                 return scrollbar
 
         return None
+
+
+class VerticalPaddingListViewMixin:
+    """为 QListView 提供可滚动的内部上下内边距（不裁切 viewport）。
+
+    与 ``setViewportMargins`` 会缩小滚动裁剪区不同，本混入通过偏移
+    :meth:`verticalOffset` 并补偿垂直滚动范围，在滚动内容首尾各预留
+    ``top`` / ``bottom`` 像素空白：
+    - 滚动在顶端时，首行与容器顶边保持 ``top`` 像素呼吸边距；
+    - 向下滚动时，内容平滑穿过容器上下边缘（零死区裁切）；
+    - 滚动到底端时，末行与容器底边保持 ``bottom`` 像素边距；
+    - 全部内容可容纳在视口内时，不产生多余滚动条。
+    """
+
+    _content_pad_top: int = 0
+    _content_pad_bottom: int = 0
+    _updating_pad_geoms: bool = False
+
+    def set_content_vertical_padding(self, top: int, bottom: int) -> None:
+        """设置可滚动的内部上下内边距（px）。
+
+        Args:
+            top: 首行上方留白（px）。
+            bottom: 末行下方留白（px）。
+        """
+        new_top = max(0, int(top))
+        new_bottom = max(0, int(bottom))
+        if (
+            new_top == self._content_pad_top
+            and new_bottom == self._content_pad_bottom
+        ):
+            return
+        self._content_pad_top = new_top
+        self._content_pad_bottom = new_bottom
+        self.updateGeometries()
+        viewport = self.viewport()
+        if viewport is not None:
+            viewport.update()
+
+    def content_vertical_padding(self) -> tuple[int, int]:
+        """返回 ``(top, bottom)`` 内部可滚动上下内边距。"""
+        return (self._content_pad_top, self._content_pad_bottom)
+
+    def verticalOffset(self) -> int:  # noqa: N802
+        return super().verticalOffset() - self._content_pad_top
+
+    def updateGeometries(self) -> None:  # noqa: N802
+        if self._updating_pad_geoms:
+            return
+        pt = self._content_pad_top
+        pb = self._content_pad_bottom
+        if pt == 0 and pb == 0:
+            super().updateGeometries()
+            return
+        self._updating_pad_geoms = True
+        try:
+            vbar = self.verticalScrollBar()
+            saved_val = vbar.value()
+            super().updateGeometries()
+            viewport = self.viewport()
+            vp_h = viewport.height() if viewport is not None else 0
+            if vp_h <= 0:
+                return
+            model = self.model()
+            row_count = model.rowCount() if model is not None else 0
+            if row_count <= 0:
+                if vbar.minimum() != 0 or vbar.maximum() != 0:
+                    vbar.setRange(0, 0)
+                return
+            super_max = vbar.maximum()
+            last_rect = self.visualRect(model.index(row_count - 1, 0))
+            if last_rect.isValid():
+                raw_bottom = (
+                    last_rect.bottom() + 1 + super().verticalOffset() - pt
+                )
+                new_max = max(0, raw_bottom + pt + pb - vp_h)
+            elif super_max > 0:
+                # Batched 惰性布局下末行尚未测量：基于 Qt 原生滚动上限补偿
+                new_max = super_max + pt + pb
+            else:
+                new_max = 0
+            if vbar.minimum() != 0 or vbar.maximum() != new_max:
+                vbar.setRange(0, new_max)
+            vbar.setPageStep(vp_h)
+            target_val = min(saved_val, new_max)
+            if vbar.value() != target_val:
+                vbar.setValue(target_val)
+        finally:
+            self._updating_pad_geoms = False

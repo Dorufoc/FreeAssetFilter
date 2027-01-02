@@ -37,6 +37,7 @@ from components.file_card_core import (
     get_card_font_metrics,
     layout_card_title,
     make_preview_gradient,
+    paint_thumbnail_type_badge,
     paint_two_line_title,
 )
 
@@ -445,6 +446,8 @@ class StyledInfoCard(QWidget):
         self._disabled = disabled
         self._media_icon = media_icon
         self._media_pixmap = None  # optional QPixmap override for media area
+        self._media_badge_pixmap = None  # optional file-type corner badge for thumbnails
+        self._show_thumbnail_type_badge: bool = True
         self._overlay_enabled = overlay_enabled
         # 平铺（网格瓦片）样式：标题居中双行、隐藏副标题、无悬浮操作层
         self._tile_style = bool(tile_style)
@@ -1278,12 +1281,30 @@ class StyledInfoCard(QWidget):
     def set_media_icon(self, icon: str):
         self._media_icon = icon
         self._media_pixmap = None
+        self._media_badge_pixmap = None
         self.update()
 
     def set_media_pixmap(self, pixmap):
         """Set a QPixmap to draw in the media area (overrides text icon)."""
         self._media_pixmap = pixmap
         self.update()
+
+    def set_media_badge_pixmap(self, pixmap) -> None:
+        """设置叠加在实际渲染缩略图右下角的文件类型角标图标。"""
+        self._media_badge_pixmap = pixmap
+        self.update()
+
+    def set_show_thumbnail_type_badge(self, enabled: bool) -> None:
+        """设置是否显示缩略图右下角文件类型角标。"""
+        flag = bool(enabled)
+        if self._show_thumbnail_type_badge == flag:
+            return
+        self._show_thumbnail_type_badge = flag
+        self.update()
+
+    def is_show_thumbnail_type_badge(self) -> bool:
+        """返回当前是否显示缩略图右下角文件类型角标。"""
+        return bool(self._show_thumbnail_type_badge)
 
     def set_file_path(self, path: str):
         """Set identifier string emitted with the clicked signal."""
@@ -1947,6 +1968,18 @@ class StyledInfoCard(QWidget):
                     offset_x = int(media_rect.center().x() - lw / 2.0)
                     offset_y = int(media_rect.center().y() - lh / 2.0)
                     painter.drawPixmap(offset_x, offset_y, pix)
+                    badge = self._media_badge_pixmap
+                    if (
+                        self._show_thumbnail_type_badge
+                        and badge is not None
+                        and not badge.isNull()
+                    ):
+                        paint_thumbnail_type_badge(
+                            painter,
+                            QRectF(float(offset_x), float(offset_y), lw, lh),
+                            badge,
+                            media_size=media_size,
+                        )
             elif self._media_icon:
                 # 字号按放大后的图标尺寸比例计算，视觉占比与填满的图标一致
                 icon_font = _get_font(
@@ -2043,7 +2076,9 @@ class StyledInfoCard(QWidget):
             painter.setPen(disabled_pen if self._disabled else colors["title"])
             elided = _get_elided_text(self._title, int(max_w), size, weight)
             painter.drawText(
-                QRectF(x, y, max_w, fm.height()), Qt.AlignLeft | Qt.AlignTop, elided
+                QRectF(x, y, max_w, fm.height()),
+                Qt.AlignLeft | Qt.AlignTop | Qt.TextDontClip,
+                elided,
             )
             y += fm.height() + line_gap
 
@@ -2056,7 +2091,9 @@ class StyledInfoCard(QWidget):
             painter.setPen(disabled_pen if self._disabled else colors["subtitle"])
             elided = _get_elided_text(self._subtitle, int(max_w), size, weight)
             painter.drawText(
-                QRectF(x, y, max_w, fm.height()), Qt.AlignLeft | Qt.AlignTop, elided
+                QRectF(x, y, max_w, fm.height()),
+                Qt.AlignLeft | Qt.AlignTop | Qt.TextDontClip,
+                elided,
             )
             y += fm.height() + line_gap
 

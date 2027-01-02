@@ -63,6 +63,8 @@ from components.file_list_model import (
     IsDriveRole,
     DriveUsageRole,
     SizeCalculatingRole,
+    HasThumbnailRole,
+    TypeIconPixmapRole,
 )
 from sopeek.ui.components.styled_progress_circle import StyledProgressCircle
 from components.file_card_core import (
@@ -91,6 +93,7 @@ from components.file_card_core import (
     layout_card_title,
     make_preview_gradient,
     make_preview_sheen,
+    paint_thumbnail_type_badge,
     paint_two_line_title,
 )
 
@@ -672,6 +675,7 @@ class FileCardDelegate(QStyledItemDelegate):
             _refresh_preview_palette()
         self._layout_mode: str = "card"
         self._card_scale: float = 1.0
+        self._show_thumbnail_type_badge: bool = True
         self._pool_file_set: set[str] = set()  # 已存在于文件池中的文件路径集合
         self._pool_version: int = 0            # 池版本号：set_pool_files 时自增
         # 池成员行级判断缓存：row → (行路径, 池版本, 是否在池)；有界 LRU。
@@ -1738,6 +1742,30 @@ class FileCardDelegate(QStyledItemDelegate):
         self._card_scale = scale
         self._precache_preview_paths()
 
+    def set_show_thumbnail_type_badge(self, enabled: bool) -> None:
+        """设置是否在已加载预览图的缩略图右下角显示文件类型角标。
+
+        Args:
+            enabled: True 显示角标，False 隐藏角标。
+        """
+        flag = bool(enabled)
+        if self._show_thumbnail_type_badge == flag:
+            return
+        self._show_thumbnail_type_badge = flag
+        self._row_pixmaps.clear()
+        view = self._view
+        if view is not None:
+            try:
+                viewport = view.viewport()
+                if viewport is not None:
+                    viewport.update()
+            except (RuntimeError, AttributeError):
+                pass
+
+    def is_show_thumbnail_type_badge(self) -> bool:
+        """返回当前是否显示缩略图右下角文件类型角标。"""
+        return bool(self._show_thumbnail_type_badge)
+
     # ── 图标绘制 ──────────────────────────────────────────────────────────
 
     @staticmethod
@@ -1745,7 +1773,8 @@ class FileCardDelegate(QStyledItemDelegate):
         painter: QPainter,
         icon_pixmap: object,
         media_rect: QRectF,
-    ) -> None:
+        badge_pixmap: Optional[QPixmap] = None,
+    ) -> QRectF:
         """在 media 区域中居中绘制图标，完整填充满整个区域（无背景）。
 
         设计原则：
@@ -1753,11 +1782,17 @@ class FileCardDelegate(QStyledItemDelegate):
         - 完整填充满 media 区域（尺寸 = media 区域 × _MEDIA_ICON_SCALE），无额外内边距
         - 始终等比缩放适配：小于区域时放大填满，大于区域时缩小适配
         - DPR 感知：QPixmap.width() 返回物理像素，需除以 DPR 得到逻辑尺寸
+        - 当传入 ``badge_pixmap``（已加载真实缩略图）时，角标严格叠加在
+          实际渲染图片矩形 ``image_rect`` 的右下角，而非外层正方形槽位。
 
         Args:
             painter: 已激活的 QPainter。
             icon_pixmap: 要绘制的 QPixmap。
             media_rect: media 区域的 QRectF（逻辑坐标）。
+            badge_pixmap: 可选的文件类型角标 QPixmap。
+
+        Returns:
+            QRectF: 实际绘制图标/缩略图的逻辑矩形。
         """
         # 按绘制目标屏幕 DPR（而非 1.0 的磁盘缩略图 DPR）计算物理像素尺寸，
         # 避免 125%/150%/200% 高分屏把 128/256px 缩略图先缩小到 48px 再拉伸发糊。
@@ -1796,10 +1831,34 @@ class FileCardDelegate(QStyledItemDelegate):
             logical_w = icon_pixmap.width() / dpr
             logical_h = icon_pixmap.height() / dpr
 
-        # 在 media 区域中居中（使用逻辑尺寸，以区域中心为基准）
-        offset_x = int(media_rect.center().x() - logical_w / 2.0)
-        offset_y = int(media_rect.center().y() - logical_h / 2.0)
-        painter.drawPixmap(offset_x, offset_y, icon_pixmap)
+        # 在 media 区域中居中（使用逻辑尺寸，以区域中心为基准），
+        # 并统一吸附到屏幕设备像素网格，避免缓存/直绘/非整数 DPR 下出现 1px 位移或拉伸。
+        device_x = media_rect.center().x() - logical_w / 2.0
+        device_y = media_rect.center().y() - logical_h / 2.0
+        transform = painter.transform()
+        snap_dpr = device_dpr if device_dpr > 0.0 else 1.0
+        offset_x = int(device_x)
+        offset_y = int(device_y)
+        if abs(snap_dpr - 1.0) > 0.01:
+            tx = float(transform.dx())
+            ty = float(transform.dy())
+            draw_x = math.floor((tx + offset_x) * snap_dpr + 0.5 + 1e-6) / snap_dpr - tx
+            draw_y = math.floor((ty + offset_y) * snap_dpr + 0.5 + 1e-6) / snap_dpr - ty
+            painter.drawPixmap(QPointF(draw_x, draw_y), icon_pixmap)
+        else:
+            draw_x = float(offset_x)
+            draw_y = float(offset_y)
+            painter.drawPixmap(offset_x, offset_y, icon_pixmap)
+
+        image_rect = QRectF(draw_x, draw_y, logical_w, logical_h)
+        if badge_pixmap is not None and not badge_pixmap.isNull():
+            paint_thumbnail_type_badge(
+                painter,
+                image_rect,
+                badge_pixmap,
+                media_size=media_rect.width(),
+            )
+        return image_rect
 
     # ── 文件信息读取 ───────────────────────────────────────────────────────
 
@@ -1810,6 +1869,12 @@ class FileCardDelegate(QStyledItemDelegate):
             return {}
         raw_size = model.data(index, FileSizeRole)
         size_val = None if raw_size is None else int(raw_size)
+        # 必须先读取 IconPixmapRole（使磁盘缩略图写入缓存），再读取 HasThumbnailRole。
+        icon_pixmap = model.data(index, IconPixmapRole)
+        has_thumbnail = bool(model.data(index, HasThumbnailRole))
+        type_icon_pixmap = (
+            model.data(index, TypeIconPixmapRole) if has_thumbnail else None
+        )
         return {
             "name": model.data(index, FileNameRole) or "",
             "path": model.data(index, FilePathRole) or "",
@@ -1820,7 +1885,9 @@ class FileCardDelegate(QStyledItemDelegate):
             "suffix": (model.data(index, SuffixRole) or "").lower(),
             "is_selected": bool(model.data(index, IsSelectedRole)),
             "is_previewing": bool(model.data(index, IsPreviewingRole)),
-            "icon_pixmap": model.data(index, IconPixmapRole),
+            "icon_pixmap": icon_pixmap,
+            "has_thumbnail": has_thumbnail,
+            "type_icon_pixmap": type_icon_pixmap,
             "is_drive": bool(model.data(index, IsDriveRole)),
             "usage_ratio": model.data(index, DriveUsageRole),
         }
@@ -2249,19 +2316,31 @@ class FileCardDelegate(QStyledItemDelegate):
 
         device = painter.device()
         dpr = float(device.devicePixelRatioF() or 1.0) if device is not None else 1.0
-        origin_x_dev = math.floor(card_rect.x() * dpr + 1e-6)
-        origin_y_dev = math.floor(card_rect.y() * dpr + 1e-6)
+        raw_x_dev = card_rect.x() * dpr
+        raw_y_dev = card_rect.y() * dpr
+        origin_x_dev = math.floor(raw_x_dev + 1e-6)
+        origin_y_dev = math.floor(raw_y_dev + 1e-6)
         origin_x = origin_x_dev / dpr
         origin_y = origin_y_dev / dpr
-        offset_x = round(card_rect.x() - origin_x, 4)
-        offset_y = round(card_rect.y() - origin_y, 4)
-        paint_offset_x = card_rect.x() - origin_x
-        paint_offset_y = card_rect.y() - origin_y
+        # 直接在设备像素域相减，避免 card_rect.y() - (origin_y_dev / dpr)
+        # 在 1.25/1.5/1.75 DPR 下因浮点消去误差把 0.5px 算成 0.49999999999999px。
+        paint_offset_x = (raw_x_dev - origin_x_dev) / dpr
+        paint_offset_y = (raw_y_dev - origin_y_dev) / dpr
+        offset_x = round(paint_offset_x, 4)
+        offset_y = round(paint_offset_y, 4)
         icon_pixmap = file_info.get("icon_pixmap")
         icon_key = (
             int(icon_pixmap.cacheKey())
             if isinstance(icon_pixmap, QPixmap) and not icon_pixmap.isNull()
             else id(icon_pixmap)
+        )
+        has_thumbnail = bool(file_info.get("has_thumbnail", False))
+        show_badge = self._show_thumbnail_type_badge and has_thumbnail
+        badge_pixmap = file_info.get("type_icon_pixmap") if show_badge else None
+        badge_key = (
+            int(badge_pixmap.cacheKey())
+            if isinstance(badge_pixmap, QPixmap) and not badge_pixmap.isNull()
+            else 0
         )
         key = (
             index.row(),
@@ -2285,6 +2364,9 @@ class FileCardDelegate(QStyledItemDelegate):
             id(_get_colors()),
             self._layout_mode,
             bool(file_info.get("size_calculating", False)),
+            # 新字段必须追加在末尾，保持 _ROW_KEY_HOVER_PROGRESS_INDEX == 17 不变。
+            show_badge,
+            badge_key,
         )
         pixmap = self._row_pixmaps.get(key)
         if pixmap is None:
@@ -2377,6 +2459,7 @@ class FileCardDelegate(QStyledItemDelegate):
         media_rect: QRectF,
         file_info: Dict[str, Any],
         drive_vertical_offset: float = 0.0,
+        show_thumbnail_type_badge: bool = True,
     ) -> None:
         """Draw a drive ring or fall back to the normal file icon."""
         if file_info.get("is_drive") and file_info.get("usage_ratio") is not None:
@@ -2392,7 +2475,17 @@ class FileCardDelegate(QStyledItemDelegate):
             return
         icon_pixmap = file_info.get("icon_pixmap")
         if icon_pixmap and not icon_pixmap.isNull():
-            FileCardDelegate._draw_icon_pixmap(painter, icon_pixmap, media_rect)
+            badge_pixmap = (
+                file_info.get("type_icon_pixmap")
+                if show_thumbnail_type_badge and file_info.get("has_thumbnail", False)
+                else None
+            )
+            FileCardDelegate._draw_icon_pixmap(
+                painter,
+                icon_pixmap,
+                media_rect,
+                badge_pixmap=badge_pixmap,
+            )
             return
         suffix = file_info.get("suffix", "")
         is_dir = file_info.get("is_dir", False)
@@ -2470,6 +2563,7 @@ class FileCardDelegate(QStyledItemDelegate):
             QRectF(media_x, media_y, media_size, media_size),
             file_info,
             drive_vertical_offset=2.0,
+            show_thumbnail_type_badge=self._show_thumbnail_type_badge,
         )
 
         # 文字区域
@@ -2548,6 +2642,7 @@ class FileCardDelegate(QStyledItemDelegate):
             painter,
             QRectF(media_x, media_y, media_size, media_size),
             file_info,
+            show_thumbnail_type_badge=self._show_thumbnail_type_badge,
         )
 
         # 文字区域（右）：垂直方向覆盖卡片全高，由 _draw_text 内部
@@ -2599,7 +2694,7 @@ class FileCardDelegate(QStyledItemDelegate):
             painter.setPen(colors["title"])
             painter.drawText(
                 QRectF(rect.x(), block_y, max_w, title_h),
-                Qt.AlignLeft | Qt.AlignVCenter,
+                Qt.AlignLeft | Qt.AlignVCenter | Qt.TextDontClip,
                 title_fm.elidedText(name, Qt.ElideRight, max_w),
             )
             return
@@ -2619,7 +2714,7 @@ class FileCardDelegate(QStyledItemDelegate):
         painter.setPen(colors["title"])
         painter.drawText(
             QRectF(rect.x(), block_y, max_w, title_h),
-            Qt.AlignLeft | Qt.AlignTop,
+            Qt.AlignLeft | Qt.AlignTop | Qt.TextDontClip,
             title_fm.elidedText(name, Qt.ElideRight, max_w),
         )
 
@@ -2627,7 +2722,7 @@ class FileCardDelegate(QStyledItemDelegate):
         painter.setPen(colors["subtitle"])
         painter.drawText(
             QRectF(rect.x(), block_y + title_h + line_gap, max_w, sub_h),
-            Qt.AlignLeft | Qt.AlignTop,
+            Qt.AlignLeft | Qt.AlignTop | Qt.TextDontClip,
             sub_fm.elidedText(meta_text, Qt.ElideRight, max_w),
         )
 

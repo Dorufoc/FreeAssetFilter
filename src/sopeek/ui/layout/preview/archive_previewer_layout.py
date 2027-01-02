@@ -91,6 +91,7 @@ from sopeek.services.file_icon_manager import FileIconManager
 from sopeek.ui.components.styled_scroll_area import (
     StyledScrollArea,
     StyledScrollBar,
+    VerticalPaddingListViewMixin,
 )
 from sopeek.utils.app_logger import debug, error, info, warning
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
@@ -490,7 +491,7 @@ class _ArchiveEntryDelegate(QStyledItemDelegate):
 # 条目列表视图
 # ──────────────────────────────────────────────────────────────────────────────
 
-class _ArchiveListView(QListView):
+class _ArchiveListView(VerticalPaddingListViewMixin, QListView):
     """压缩包条目列表视图。
 
     行为对齐旧版 ArchiveBrowser：
@@ -515,6 +516,7 @@ class _ArchiveListView(QListView):
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         StyledScrollArea.apply_to(self)
+        self.set_content_vertical_padding(6, 6)
         self.setMouseTracking(True)
         self.viewport().setAttribute(Qt.WA_Hover, True)
         register_widget_qss(self,(

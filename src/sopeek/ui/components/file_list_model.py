@@ -43,6 +43,8 @@ GridOffsetRole: int = Qt.ItemDataRole.UserRole + 12
 IsDriveRole: int = Qt.ItemDataRole.UserRole + 13
 DriveUsageRole: int = Qt.ItemDataRole.UserRole + 14
 SizeCalculatingRole: int = Qt.ItemDataRole.UserRole + 15
+HasThumbnailRole: int = Qt.ItemDataRole.UserRole + 16
+TypeIconPixmapRole: int = Qt.ItemDataRole.UserRole + 17
 
 
 DEFAULT_ICON_SIZE: int = 48
@@ -494,6 +496,10 @@ class FileListModel(QAbstractListModel):
             return file_info.get("usage_ratio")
         if role == SizeCalculatingRole:
             return bool(file_info.get("size_calculating", False))
+        if role == HasThumbnailRole:
+            return self._has_thumbnail(file_info)
+        if role == TypeIconPixmapRole:
+            return self._get_type_icon_pixmap(file_info)
 
         return None
 
@@ -597,6 +603,20 @@ class FileListModel(QAbstractListModel):
         dpr = self._get_device_pixel_ratio()
         return FileIconManager().get_icon_pixmap(file_info, icon_size, dpr)
 
+    def _has_thumbnail(self, file_info: Dict[str, Any]) -> bool:
+        """判断指定条目当前是否已加载真实预览缩略图。"""
+        if not file_info.get("path", ""):
+            return False
+        dpr = self._get_device_pixel_ratio()
+        return FileIconManager().is_thumbnail_loaded(file_info, self._icon_size, dpr)
+
+    def _get_type_icon_pixmap(self, file_info: Dict[str, Any]) -> QPixmap:
+        """获取用于缩略图右下角角标的纯文件类型 SVG 图标。"""
+        if not file_info.get("path", ""):
+            return QPixmap()
+        dpr = self._get_device_pixel_ratio()
+        return FileIconManager().get_type_icon_pixmap(file_info, self._icon_size, dpr)
+
     def _get_device_pixel_ratio(self) -> float:
         """获取设备像素比（优先跟随所属窗口所在屏幕，避免多屏混 DPI 模糊）。
 
@@ -647,4 +667,6 @@ class FileListModel(QAbstractListModel):
         if row < 0:
             return
         idx = self.index(row, 0)
-        self.dataChanged.emit(idx, idx, [IconPixmapRole])
+        self.dataChanged.emit(
+            idx, idx, [IconPixmapRole, HasThumbnailRole, TypeIconPixmapRole]
+        )

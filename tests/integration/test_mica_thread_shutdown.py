@@ -97,6 +97,8 @@ def test_quick_close_leaves_no_running_bake_thread(qapp: Any) -> None:
     from sopeek.ui.main_window import MainWindow
 
     win = MainWindow()
+    # 测试场景关闭时直接退出，避免跳过分支与正常收尾路径触发关闭询问模态框阻塞（含离屏）。
+    win.set_close_action("quit")
     win.resize(1200, 800)
     win.show()
     QTest.qWait(100)

@@ -81,11 +81,13 @@ class StyledLineEdit(QLineEdit):
     def _apply_stylesheet(self):
         config = self.SIZE_CONFIG[self._size]
         obj_name = self.objectName()
-        # 输入框填充：浅色用偏白的不透明底（surface 30% 在白底上等于没有填充），
+        # 输入框填充：浅色用通透纯白底（与淡灰底板 + 半透明面板保持通透感），
         # 深色沿用历史口径（surface 30%）。
-        surf = tm.surface
-        fill_pct = 30 if tm.is_dark_theme() else 72
-        bg_fill = f"rgba({surf.red()},{surf.green()},{surf.blue()},{fill_pct / 100})"
+        if tm.is_dark_theme():
+            surf = tm.surface
+            bg_fill = f"rgba({surf.red()},{surf.green()},{surf.blue()},0.3)"
+        else:
+            bg_fill = tm.qss_color(tm.alpha_of(tm.white, 55))
 
         if self._error:
             border_color = tm.danger.name()
@@ -96,7 +98,7 @@ class StyledLineEdit(QLineEdit):
 
         # Disabled state colors (with alpha via rgba)
         disabled_color = tm.qss_color(tm.text_disabled)
-        disabled_border = tm.qss_color(tm.alpha_of(tm.text, 20) if not tm.is_dark_theme() else tm.alpha_of(tm.mid, 20))
+        disabled_border = tm.qss_color(tm.alpha_of(tm.text, 8) if not tm.is_dark_theme() else tm.alpha_of(tm.mid, 20))
 
         register_widget_qss(self,(f"""
             #{obj_name} {{

@@ -225,3 +225,155 @@ def test_thumbnail_manager_batch_prefers_system_cache_for_video(tmp_path) -> Non
     mock_sys.assert_called_once()
     mock_subproc.assert_not_called()
 
+
+def test_file_icon_manager_cross_tier_reuse_and_normpath(qapp) -> None:
+    """选择器 96px 缩略图可被储存池 48px / 浮窗 40px 跨档位复用；低清不阻塞高清升级。"""
+    mgr = FileIconManager()
+    mgr.clear_cache()
+
+    path_upper = r"D:/FakeDir/sub/Shared.JPG"
+    path_lower = r"d:\fakedir\sub\.\shared.jpg"
+    high_96 = _make_pixmap(144, 144, "#22aa44")
+    small_48 = _make_pixmap(48, 48, "#2244aa")
+
+    assert mgr.store_thumbnail_pixmap_any_tier(
+        path_upper, high_96, 96, 1.5, mgr.THUMB_QUALITY_HIGH
+    ) is True
+
+    file_info = {"path": path_lower, "suffix": "jpg", "is_dir": False}
+    with patch(
+        "sopeek.services.file_icon_manager.get_existing_thumbnail_path",
+        return_value=None,
+    ):
+        pool_pix = mgr.get_icon_pixmap(file_info, 48, 1.5)
+        float_pix = mgr.get_icon_pixmap(file_info, 40, 1.5)
+        assert not pool_pix.isNull()
+        assert pool_pix.width() == 144
+        assert float_pix.width() == 144
+        assert mgr.get_thumbnail_quality(path_lower, 48, 1.5) == mgr.THUMB_QUALITY_HIGH
+        assert mgr.get_thumbnail_quality(path_lower, 40, 1.5) == mgr.THUMB_QUALITY_HIGH
+
+        # 小图不应把大尺寸槽位误标为高清（保留放大升级空间）
+        mgr.clear_cache(path_lower)
+        assert mgr.store_thumbnail_pixmap(
+            path_upper, small_48, 48, 1.0, mgr.THUMB_QUALITY_HIGH
+        ) is True
+        preview_96 = mgr.get_icon_pixmap(file_info, 96, 1.5)
+        assert preview_96.width() == 48
+        assert mgr.get_thumbnail_quality(path_lower, 96, 1.5) == mgr.THUMB_QUALITY_LOW
+
+
+def test_scheduler_enqueue_paths_incremental_and_invalidate(qapp) -> None:
+    """enqueue_paths 不取消在途任务，invalidate_paths 精确清除待处理/已完成项。"""
+    scheduler = SystemThumbnailScheduler()
+    launched: list[str] = []
+
+    def _fake_start(task, *, pool_name="interactive", priority=0):
+        launched.append(task._file_path)
+
+    with (
+        patch(
+            "sopeek.core.workers.system_thumbnail_scheduler.win_tc.is_supported_platform",
+            return_value=True,
+        ),
+        patch(
+            "sopeek.core.workers.system_thumbnail_scheduler.get_existing_thumbnail_path",
+            return_value=None,
+        ),
+        patch(
+            "sopeek.core.workers.system_thumbnail_scheduler.thread_pools.start",
+            side_effect=_fake_start,
+        ),
+    ):
+        assert scheduler.enqueue_paths([r"C:\pool\a.jpg"]) == 1
+        token_before = scheduler._token
+        assert scheduler.enqueue_paths([r"C:\pool\b.png"]) == 1
+        assert scheduler._token == token_before
+        # 不同斜杠/大小写的重复路径不应重复入队
+        assert scheduler.enqueue_paths([r"c:/pool/./A.JPG"]) == 0
+        assert len(launched) == 2
+
+        scheduler.invalidate_paths([r"C:\pool\a.jpg"])
+        scheduler._completed.add(scheduler._norm_key(r"C:\pool\c.jpg"))
+        scheduler.invalidate_paths([r"c:/pool/C.JPG"])
+        assert scheduler._norm_key(r"C:\pool\c.jpg") not in scheduler._completed
+
+        scheduler.invalidate_paths(None)
+        assert scheduler._token == token_before + 1
+
+
+def test_file_pool_layout_preheat_and_mixed_case_refresh(qapp, tmp_path) -> None:
+    """储存池 add_file 触发分层预热，refresh_thumbnails 兼容大小写/斜杠并转发浮窗信号。"""
+    from sopeek.ui.layout.file_pool_layout import FilePoolLayout
+
+    img = tmp_path / "Sample.PNG"
+    img.write_bytes(b"fake-png")
+    img_path = str(img)
+
+    pool = FilePoolLayout()
+    pool._suspend_backup_save = True
+    refreshed: list[list] = []
+    pool.thumbnails_refreshed.connect(refreshed.append)
+    enqueued_calls: list[list[str]] = []
+
+    with (
+        patch.object(
+            pool._system_thumb_scheduler,
+            "enqueue_paths",
+            side_effect=lambda paths, **kw: enqueued_calls.append(list(paths)) or len(paths),
+        ),
+        patch.object(pool, "_save_backup_if_needed"),
+    ):
+        pool.add_file({"path": img_path, "name": img.name, "is_dir": False})
+        assert enqueued_calls == [[os.path.normpath(img_path)]]
+
+        # 关闭开关后不再触发自动预热
+        pool.set_system_thumbnail_cache_enabled(False)
+        img2 = tmp_path / "Second.JPG"
+        img2.write_bytes(b"fake-jpg")
+        pool.add_file({"path": str(img2), "name": img2.name, "is_dir": False})
+        assert len(enqueued_calls) == 1
+
+    card = pool._card_widgets[os.path.normpath(img_path)]
+    mixed_path = img_path.replace("\\", "/").lower()
+    new_pm = _make_pixmap(96, 96, "#3399ff")
+    with patch.object(pool, "_get_file_icon_pixmap", return_value=new_pm) as mock_get:
+        pool.refresh_thumbnails([mixed_path])
+        assert mock_get.call_count == 1
+        assert card._media_pixmap is new_pm
+        assert refreshed == [[mixed_path]]
+
+        mock_get.reset_mock()
+        pool._on_thumbnail_loaded(mixed_path)
+        assert mock_get.call_count == 1
+
+    pool.deleteLater()
+
+
+def test_floating_pool_window_refresh_thumbnails(qapp) -> None:
+    """FloatingPoolWindow.refresh_thumbnails 按路径或全量刷新条目行图标。"""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from sopeek.ui.floating_pool_window import FloatingPoolWindow
+
+    row_a = SimpleNamespace(path=r"D:\Media\One.JPG", refresh_icon=MagicMock())
+    row_b = SimpleNamespace(path=r"D:\Media\Two.MP4", refresh_icon=MagicMock())
+
+    win = FloatingPoolWindow()
+    try:
+        win._rows = [row_a, row_b]
+        win.refresh_thumbnails([r"d:/media/./one.jpg"])
+        row_a.refresh_icon.assert_called_once()
+        row_b.refresh_icon.assert_not_called()
+
+        row_a.refresh_icon.reset_mock()
+        win.refresh_thumbnails([])
+        row_a.refresh_icon.assert_called_once()
+        row_b.refresh_icon.assert_called_once()
+    finally:
+        win._rows = []
+        win.close()
+        win.deleteLater()
+
+

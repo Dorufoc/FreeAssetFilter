@@ -102,6 +102,9 @@ def run_app_smoke(seconds: float = 2.0) -> int:
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
     window = MainWindow()
+    # 冒烟检查结束时直接退出，避免 app.quit() 后 close()（closingDown 仍为 False）
+    # 或非离屏关闭时触发「最小化到托盘 / 直接退出」模态询问阻塞。
+    window.set_close_action("quit")
     window.show()
 
     timer = QTimer()

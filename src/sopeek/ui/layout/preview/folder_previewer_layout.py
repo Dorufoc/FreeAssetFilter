@@ -82,6 +82,7 @@ from sopeek.services.file_icon_manager import FileIconManager
 from sopeek.ui.components.styled_scroll_area import (
     StyledScrollArea,
     StyledScrollBar,
+    VerticalPaddingListViewMixin,
 )
 from sopeek.utils.app_logger import debug, info, warning
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
@@ -544,7 +545,7 @@ class _FolderEntryDelegate(QStyledItemDelegate):
 # 条目列表视图
 # ──────────────────────────────────────────────────────────────────────────────
 
-class _FolderListView(QListView):
+class _FolderListView(VerticalPaddingListViewMixin, QListView):
     """文件夹条目列表视图。
 
     - 单击条目选中，点击空白处取消全部选中
@@ -564,6 +565,7 @@ class _FolderListView(QListView):
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         StyledScrollArea.apply_to(self)
+        self.set_content_vertical_padding(6, 6)
         self.setMouseTracking(True)
         self.viewport().setAttribute(Qt.WA_Hover, True)
         register_widget_qss(self,(

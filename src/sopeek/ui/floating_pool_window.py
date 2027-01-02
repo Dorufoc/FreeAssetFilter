@@ -750,6 +750,9 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self._settle_timer.setSingleShot(True)
         self._settle_timer.timeout.connect(self._settle_and_snap)
 
+        # 缩略图右下角文件类型角标显示开关（与文件选择器/主储存池共享外观设置）
+        self._show_thumbnail_type_badge: bool = True
+
         # 监听分层缩略图就绪信号，与主池/选择器共享 FileIconManager 更新。
         try:
             from sopeek.services.file_icon_manager import FileIconManager
@@ -1801,6 +1804,31 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
                 if os.path.normcase(os.path.normpath(row.path)) == norm_target:
                     row.refresh_icon()
                     break
+            except RuntimeError:
+                continue
+
+    def refresh_thumbnails(self, paths: list) -> None:
+        """缩略图生成 / 清除后按路径刷新浮窗条目图标（空列表表示全量刷新）。"""
+        from shiboken6 import isValid as _isValid
+
+        if not _isValid(self) or not self._rows:
+            return
+        if not paths:
+            for row in self._rows:
+                try:
+                    row.refresh_icon()
+                except RuntimeError:
+                    continue
+            return
+        target_keys = {
+            os.path.normcase(os.path.normpath(p)) for p in paths if p
+        }
+        if not target_keys:
+            return
+        for row in self._rows:
+            try:
+                if os.path.normcase(os.path.normpath(row.path)) in target_keys:
+                    row.refresh_icon()
             except RuntimeError:
                 continue
 
@@ -3186,6 +3214,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
                 self._rows_layout.insertWidget(insert_pos, row)
             else:
                 row = _PoolItemRow(item, self._rows_container)
+                row.set_show_thumbnail_type_badge(self._show_thumbnail_type_badge)
                 self._rows_layout.insertWidget(insert_pos, row)
                 if animate:
                     self._play_row_enter_animation(row)
@@ -3521,6 +3550,20 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
 
     # ── 贴边吸附 / 惯性位移动画 ───────────────────────────────────
 
+    def set_show_thumbnail_type_badge(self, enabled: bool) -> None:
+        """运行时开关浮窗条目的缩略图右下角类型角标（由主窗口统一下发）。"""
+        flag = bool(enabled)
+        self._show_thumbnail_type_badge = flag
+        for row in list(self._rows):
+            try:
+                row.set_show_thumbnail_type_badge(flag)
+            except (RuntimeError, AttributeError):
+                continue
+
+    def is_show_thumbnail_type_badge(self) -> bool:
+        """返回浮窗当前是否显示缩略图右下角类型角标。"""
+        return bool(self._show_thumbnail_type_badge)
+
     def set_snap_enabled(self, enabled: bool) -> None:
         """开关贴边吸附（关闭后仍会把窗口完整夹回屏内）。
 
@@ -3730,12 +3773,30 @@ class _PoolItemRow(StyledInfoCard):
         return None
 
     def refresh_icon(self) -> None:
-        """按当前主题重取并回填图标到 ``StyledInfoCard`` 的媒体区。"""
+        """按当前主题重取并回填图标（及缩略图右下角类型角标）到媒体区。"""
         pixmap = self._load_icon()
+        badge_pixmap = None
         if pixmap is not None and not pixmap.isNull():
             self.set_media_pixmap(pixmap)
+            try:
+                if self.path:
+                    from sopeek.services.file_icon_manager import FileIconManager
+
+                    dpr = float(self.devicePixelRatioF())
+                    if dpr <= 0:
+                        dpr = 1.0
+                    fim = FileIconManager()
+                    if fim.is_thumbnail_loaded(self.file_info, 40, dpr):
+                        candidate = fim.get_type_icon_pixmap(
+                            self.file_info, 40, dpr
+                        )
+                        if candidate is not None and not candidate.isNull():
+                            badge_pixmap = candidate
+            except Exception as exc:  # noqa: BLE001
+                debug(f"浮窗缩略图类型角标获取失败（忽略）：{exc}")
         else:
             self.set_media_pixmap(None)
+        self.set_media_badge_pixmap(badge_pixmap)
         self.update()
 
     # ── 拖出手势 ────────────────────────────────────────────────

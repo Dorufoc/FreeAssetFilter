@@ -887,6 +887,10 @@ class AppearanceSettingsPage(QWidget):
         self._audio_fps_updating: bool = False
         self._audio_fps_row: SettingsRow | None = None
         self._audio_fps_combo: StyledComboBox | None = None
+        # 缩略图右下角类型角标开关（初值在 _build_ui 中从暂存缓存覆盖）
+        self._show_thumbnail_type_badge: bool = True
+        self._thumbnail_badge_row: SettingsRow | None = None
+        self._thumbnail_badge_toggle: StyledToggle | None = None
         self._blur_slider: StyledSlider | None = None
         self._transparency_slider: StyledSlider | None = None
         self._blur_name_label: QLabel | None = None
@@ -1171,6 +1175,26 @@ class AppearanceSettingsPage(QWidget):
         self._audio_fps_row.set_control(self._audio_fps_combo)
         bg_group.addWidget(self._audio_fps_row)
 
+        # 缩略图右下角类型角标开关（默认开启，属外观即时预览项）
+        _raw_thumb_badge = self._staging_cache.get(
+            "appearance.show_thumbnail_type_badge", True
+        )
+        self._show_thumbnail_type_badge = (
+            _raw_thumb_badge if isinstance(_raw_thumb_badge, bool) else True
+        )
+        self._thumbnail_badge_row = SettingsRow(
+            title="缩略图类型角标",
+            description="在已加载预览图的图片与视频右下角显示文件类型图标",
+        )
+        self._thumbnail_badge_toggle = StyledToggle(
+            checked=self._show_thumbnail_type_badge, size="default"
+        )
+        self._thumbnail_badge_toggle.toggled.connect(
+            self._on_thumbnail_badge_toggled
+        )
+        self._thumbnail_badge_row.set_control(self._thumbnail_badge_toggle)
+        bg_group.addWidget(self._thumbnail_badge_row)
+
         layout.addLayout(bg_group)
 
         # 初始按模式设置图片行与弥散氛围行的可见性（不触发应用逻辑）
@@ -1307,6 +1331,19 @@ class AppearanceSettingsPage(QWidget):
             "audio_fps": self._audio_fps,
         })
         self._update_bg_ui_state()
+        self.appearance_changed.emit()
+
+    def _on_thumbnail_badge_toggled(self, checked: bool) -> None:
+        """缩略图类型角标开关切换处理：仅写入暂存缓存并通知宿主预览。
+
+        Args:
+            checked: 开关新状态；True 表示显示缩略图右下角类型角标。
+        """
+        self._show_thumbnail_type_badge = bool(checked)
+        self._staging_cache.set(
+            "appearance.show_thumbnail_type_badge",
+            self._show_thumbnail_type_badge,
+        )
         self.appearance_changed.emit()
 
     def _on_audio_effect_changed(self, index: int) -> None:
@@ -1934,6 +1971,7 @@ class AppearanceSettingsPage(QWidget):
             self._perf_row,
             self._hw_row,
             self._ambient_row,
+            self._thumbnail_badge_row,
         ):
             _refresh_settings_item_text(item)
         # 图像参数区：字段名与读数按 token 重注册
@@ -1946,6 +1984,14 @@ class AppearanceSettingsPage(QWidget):
             self._ambient_toggle.toggled.disconnect(self._on_ambient_toggled)
             self._ambient_toggle.checked = self._bg_ambient
             self._ambient_toggle.toggled.connect(self._on_ambient_toggled)
+        if self._thumbnail_badge_toggle is not None:
+            self._thumbnail_badge_toggle.toggled.disconnect(
+                self._on_thumbnail_badge_toggled
+            )
+            self._thumbnail_badge_toggle.checked = self._show_thumbnail_type_badge
+            self._thumbnail_badge_toggle.toggled.connect(
+                self._on_thumbnail_badge_toggled
+            )
         # 同步自定义强调色按钮与浮动颜色面板主题
         if self._custom_btn is not None:
             self._custom_btn.update()
@@ -2026,6 +2072,25 @@ class AppearanceSettingsPage(QWidget):
         self._sync_audio_effect_segment()
         self._sync_audio_fps_combo()
         self._update_bg_ui_state()
+
+        # 缩略图类型角标开关：从暂存恢复展示（守卫内切换，不触发处理器）。
+        _raw_thumb_badge = self._staging_cache.get(
+            "appearance.show_thumbnail_type_badge", True
+        )
+        self._show_thumbnail_type_badge = (
+            _raw_thumb_badge if isinstance(_raw_thumb_badge, bool) else True
+        )
+        if self._thumbnail_badge_toggle is not None:
+            try:
+                self._thumbnail_badge_toggle.toggled.disconnect(
+                    self._on_thumbnail_badge_toggled
+                )
+            except Exception as exc:
+                debug(f"缩略图角标开关信号断开失败（按未连接处理）：{exc}")
+            self._thumbnail_badge_toggle.checked = self._show_thumbnail_type_badge
+            self._thumbnail_badge_toggle.toggled.connect(
+                self._on_thumbnail_badge_toggled
+            )
 
         # 性能档位：从暂存恢复展示（取消/关闭未提交时恢复原始值）。
         self._perf_profile = self._resolve_staged_perf_profile()
@@ -2120,6 +2185,10 @@ class AppearanceSettingsPage(QWidget):
                         "ambient": self._bg_ambient,
                         "audio_effect": self._audio_effect,
                     },
+                ),
+                "show_thumbnail_type_badge": self._staging_cache.get(
+                    "appearance.show_thumbnail_type_badge",
+                    self._show_thumbnail_type_badge,
                 ),
             },
             "performance": {
@@ -5376,6 +5445,7 @@ class SettingsLayout(QWidget):
         "appearance.colors",
         "appearance.accent_color",
         "appearance.background",
+        "appearance.show_thumbnail_type_badge",
     })
 
     @classmethod
@@ -5423,14 +5493,28 @@ class SettingsLayout(QWidget):
                 colors = {}
             try:
                 staged = self._staging_cache.snapshot_staged()
-                bg = (staged.get("appearance", {}) or {}).get("background", {})
+                staged_appearance = staged.get("appearance", {}) or {}
+                bg = staged_appearance.get("background", {})
                 background = copy.deepcopy(bg) if isinstance(bg, dict) else {}
+                raw_badge = staged_appearance.get("show_thumbnail_type_badge", True)
+                show_badge = raw_badge if isinstance(raw_badge, bool) else True
             except Exception:
                 background = {}
-            return {"theme_mode": mode, "colors": colors, "background": background}
+                show_badge = True
+            return {
+                "theme_mode": mode,
+                "colors": colors,
+                "background": background,
+                "show_thumbnail_type_badge": show_badge,
+            }
         except Exception as exc:  # noqa: BLE001 - 基线抓取失败不阻塞窗口打开
             debug(f"外观基线抓取失败：{exc}")
-            return {"theme_mode": "dark", "colors": {}, "background": {}}
+            return {
+                "theme_mode": "dark",
+                "colors": {},
+                "background": {},
+                "show_thumbnail_type_badge": True,
+            }
 
     def _resolve_appearance_values(self, appearance: dict) -> "tuple[str, str, dict]":
         """从外观字典解析出规范的 ``(theme_mode, accent, background)``。
@@ -5623,6 +5707,19 @@ class SettingsLayout(QWidget):
         except Exception as exc:  # noqa: BLE001 - 预览下发失败仅告警
             debug(f"外观预览下发主题失败：{exc}")
         self._apply_staged_background_to_main_window(bg)
+        raw_badge = appearance.get("show_thumbnail_type_badge", True)
+        show_badge = raw_badge if isinstance(raw_badge, bool) else True
+        try:
+            mw = self._appearance_page.find_main_window()
+            badge_setter = (
+                getattr(mw, "set_show_thumbnail_type_badge", None)
+                if mw is not None
+                else None
+            )
+            if callable(badge_setter):
+                badge_setter(show_badge)
+        except Exception as exc:  # noqa: BLE001 - 预览下发失败仅告警
+            debug(f"外观预览下发缩略图角标开关失败：{exc}")
 
     def _revert_appearance_to_baseline(self) -> None:
         """取消时把 ``tm`` 外观回滚到打开设置窗口时的基线（带过渡）。"""
@@ -5649,6 +5746,19 @@ class SettingsLayout(QWidget):
         self._last_applied_bg_rev = -1
         self._last_applied_bg_state = None
         self._apply_staged_background_to_main_window(base.get("background", {}) or {})
+        raw_base_badge = base.get("show_thumbnail_type_badge", True)
+        base_badge = raw_base_badge if isinstance(raw_base_badge, bool) else True
+        try:
+            mw = self._appearance_page.find_main_window()
+            badge_setter = (
+                getattr(mw, "set_show_thumbnail_type_badge", None)
+                if mw is not None
+                else None
+            )
+            if callable(badge_setter):
+                badge_setter(base_badge)
+        except Exception as exc:  # noqa: BLE001 - 回滚失败仅告警
+            debug(f"外观回滚恢复缩略图角标开关失败：{exc}")
         # 运行时已回到基线：后续关窗/取消无需再次回滚。
         self._appearance_preview_applied = False
 
@@ -5688,6 +5798,8 @@ class SettingsLayout(QWidget):
             colors_dict["accent"]["primary"] = saved_accent
         except Exception:  # noqa: BLE001 - 配色结构异常时保持原值
             pass
+        raw_badge = appearance.get("show_thumbnail_type_badge", True)
+        show_thumbnail_badge = raw_badge if isinstance(raw_badge, bool) else True
         v2 = SettingsManagerV2()
         v2.load()
         v2.set("appearance.theme_mode", theme_mode)
@@ -5703,6 +5815,7 @@ class SettingsLayout(QWidget):
             "audio_effect": audio_effect,
             "audio_fps": audio_fps,
         })
+        v2.set("appearance.show_thumbnail_type_badge", show_thumbnail_badge)
         v2.save()
 
     def _update_dirty_hint(self) -> None:
@@ -5766,6 +5879,10 @@ class SettingsLayout(QWidget):
         audio_fps = str(staged_bg.get("audio_fps", "auto") or "auto").strip().lower()
         if audio_fps not in ("auto", "120", "60", "45", "30", "15", "static"):
             audio_fps = "auto"
+        raw_show_badge = appearance.get("show_thumbnail_type_badge", True)
+        show_thumbnail_badge = (
+            raw_show_badge if isinstance(raw_show_badge, bool) else True
+        )
 
         # 通用页：主界面布局（classic 经典三栏 / workspace 新布局）。
         staged_general = staged.get("general", {}) if isinstance(staged, dict) else {}
@@ -5900,6 +6017,7 @@ class SettingsLayout(QWidget):
         prev_office_preview_mode: object = _unset_value
         prev_video_frame_pref_mode: object = _unset_value
         prev_system_thumb_cache: object = _unset_value
+        prev_show_thumbnail_badge: object = _unset_value
 
         # 设置窗口过渡：与实时预览同款整窗交叉淡入淡出（单实例去重）；
         # 遮罩创建失败仅告警，不阻塞提交本身。
@@ -5939,6 +6057,12 @@ class SettingsLayout(QWidget):
             tm.set_color("accent.primary", accent)
 
             self._apply_staged_background_to_main_window(staged_bg)
+            if main_window is not None:
+                badge_setter = getattr(
+                    main_window, "set_show_thumbnail_type_badge", None
+                )
+                if callable(badge_setter):
+                    badge_setter(show_thumbnail_badge)
 
             # 通用页：主界面布局下发（失败仅警告，不阻断整体提交）
             self._apply_staged_layout_mode_to_main_window(layout_mode)
@@ -5996,6 +6120,11 @@ class SettingsLayout(QWidget):
             )
             if not isinstance(prev_system_thumb_cache, bool):
                 prev_system_thumb_cache = True
+            prev_show_thumbnail_badge = v2.get(
+                "appearance.show_thumbnail_type_badge", True
+            )
+            if not isinstance(prev_show_thumbnail_badge, bool):
+                prev_show_thumbnail_badge = True
             v2.set("appearance.theme_mode", theme_mode)
             v2.set("appearance.theme", theme)
             v2.set("appearance.accent_color", saved_accent)
@@ -6009,6 +6138,7 @@ class SettingsLayout(QWidget):
                 "audio_effect": audio_effect,
                 "audio_fps": audio_fps,
             })
+            v2.set("appearance.show_thumbnail_type_badge", show_thumbnail_badge)
             v2.set("general.layout_mode", layout_mode)
             v2.set("general.enable_ai_entry", ai_entry)
             v2.set("general.include_remote_drives", include_remote)
@@ -6126,6 +6256,29 @@ class SettingsLayout(QWidget):
                         sys_thumb_setter(prev_system_thumb_cache)
                 except Exception as rollback_exc:
                     debug(f"回滚系统缩略图缓存设置失败：{rollback_exc}")
+            if (
+                v2 is not None
+                and prev_show_thumbnail_badge is not _unset_value
+            ):
+                try:
+                    v2.set(
+                        "appearance.show_thumbnail_type_badge",
+                        prev_show_thumbnail_badge,
+                    )
+                    rollback_mw = self._appearance_page.find_main_window()
+                    badge_setter = (
+                        getattr(
+                            rollback_mw,
+                            "set_show_thumbnail_type_badge",
+                            None,
+                        )
+                        if rollback_mw is not None
+                        else None
+                    )
+                    if callable(badge_setter):
+                        badge_setter(prev_show_thumbnail_badge)
+                except Exception as rollback_exc:
+                    debug(f"回滚缩略图类型角标设置失败：{rollback_exc}")
             self._notify_save_failure(exc)
             return False
 

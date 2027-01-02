@@ -23,8 +23,11 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 
 import sopeek.ui.components.file_card_delegate as delegate_module
+from sopeek.ui.components.file_card_core import paint_two_line_title
 from sopeek.ui.components.file_card_delegate import (
+    CARD_CONFIG,
     FileCardDelegate,
+    LIST_CONFIG,
     _HOVER_CACHE_STEPS,
     _ROW_KEY_HOVER_PROGRESS_INDEX,
 )
@@ -337,3 +340,191 @@ def test_quantization_step_is_used_for_cache_keys(
     assert len(delegate._row_pixmaps) == 1
     _render_cached(delegate, info, 0.5 + 1.0 / _HOVER_CACHE_STEPS)
     assert len(delegate._row_pixmaps) == 2
+
+
+@pytest.mark.parametrize("dpr", [1.0, 1.25, 1.5, 1.75, 2.0])
+@pytest.mark.parametrize("card_y", [108.0, 109.0, 110.0, 111.0])
+@pytest.mark.parametrize("scale", [0.8, 1.0, 1.2])
+@pytest.mark.parametrize("mode", ["card", "list", "list_detail"])
+def test_cached_and_direct_icon_geometry_match_across_scroll_and_dpi(
+    qapp: Any,
+    palette: Dict[str, Any],
+    dpr: float,
+    card_y: float,
+    scale: float,
+    mode: str,
+) -> None:
+    """滚动偏移、缩放档位与非整数 DPR 组合下，缓存帧与直绘帧图标位置一致。"""
+    icon = QPixmap(128, 96)
+    icon.fill(QColor(16, 24, 32))
+    info = _make_file_info(icon)
+    delegate = FileCardDelegate()
+    delegate._layout_mode = mode
+    delegate._card_scale = scale
+    if mode == "card":
+        w, h = delegate._calc_card_size(CARD_CONFIG, scale)
+    elif mode == "list_detail":
+        w, h = delegate._calc_list_detail_size(LIST_CONFIG, scale)
+    else:
+        w, h = delegate._calc_list_size(LIST_CONFIG, scale)
+    rect = QRectF(5.0, card_y, float(w), float(h))
+
+    def _render(cached: bool, hovered: bool, progress: float) -> QImage:
+        surf = QImage(
+            int(math.ceil((w + 20) * dpr)),
+            int(math.ceil((card_y + h + 20) * dpr)),
+            QImage.Format_RGB32,
+        )
+        surf.setDevicePixelRatio(dpr)
+        surf.fill(QColor(255, 255, 255))
+        painter = QPainter(surf)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setRenderHint(QPainter.TextAntialiasing)
+            if cached:
+                ok = delegate._paint_row_cached(
+                    painter,
+                    rect,
+                    _FakeIndex(0),
+                    info,
+                    hovered,
+                    False,
+                    False,
+                    False,
+                    None,
+                    progress,
+                )
+                assert ok is True
+            elif mode == "card":
+                delegate._paint_card(
+                    painter,
+                    rect,
+                    info,
+                    hovered,
+                    False,
+                    True,
+                    hover_overlay_progress=progress,
+                    preview_opacity=0.0,
+                )
+            else:
+                delegate._paint_list(
+                    painter,
+                    rect,
+                    info,
+                    hovered,
+                    False,
+                    True,
+                    hover_overlay_progress=progress,
+                    preview_opacity=0.0,
+                    show_details=(mode == "list_detail"),
+                )
+        finally:
+            painter.end()
+        return surf
+
+    region_y0 = max(0, int(card_y * dpr))
+    region_y1 = int(math.ceil((card_y + h) * dpr))
+    region = (0, region_y0, int(math.ceil((w + 20) * dpr)), region_y1)
+    # 排除底部文字区域（只测 icon 的深色方块），利用 icon 独特蓝灰底色阈值
+    def _icon_only_bbox(img: QImage) -> Optional[Tuple[int, int, int, int]]:
+        left = top = 10**9
+        right = bottom = -1
+        for y in range(region[1], min(img.height(), region[3])):
+            for x in range(region[0], min(img.width(), region[2])):
+                color = img.pixelColor(x, y)
+                if color.red() < 25 and color.blue() > color.red() + 10:
+                    if x < left:
+                        left = x
+                    if x > right:
+                        right = x
+                    if y < top:
+                        top = y
+                    if y > bottom:
+                        bottom = y
+        return (left, top, right, bottom) if right >= 0 else None
+
+    idle = _icon_only_bbox(_render(True, False, 0.0))
+    hover_mid = _icon_only_bbox(_render(True, True, 0.5))
+    hover_end = _icon_only_bbox(_render(True, True, 1.0))
+    direct_preview = _icon_only_bbox(_render(False, True, 1.0))
+    assert idle is not None
+    assert idle == hover_mid == hover_end == direct_preview
+
+
+@pytest.mark.parametrize("dpr", [1.0, 1.25, 1.5, 2.0])
+@pytest.mark.parametrize("offset_y", [0.0, 0.2, 1.0 / 3.0, 0.5, 2.0 / 3.0])
+@pytest.mark.parametrize("title_height", [18.0, 40.0])
+def test_underscore_glyph_never_clipped_across_dpr_and_scroll_offsets(
+    qapp: Any,
+    dpr: float,
+    offset_y: float,
+    title_height: float,
+) -> None:
+    """单行/双行标题中的下划线字符在各 DPR 与亚像素滚动偏移下都必须可见。"""
+    text = "_____" if title_height == 18.0 else "_____ _____"
+    phys_w = max(1, int(math.ceil(46 * dpr)))
+    phys_h = max(1, int(math.ceil((title_height + 20 + offset_y) * dpr)))
+    image = QImage(phys_w, phys_h, QImage.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(dpr)
+    image.fill(Qt.transparent)
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.TextAntialiasing)
+        painter.translate(0.0, offset_y)
+        painter.setPen(QColor(0, 0, 0))
+        paint_two_line_title(
+            painter,
+            QRectF(0.0, 0.0, 46.0, title_height),
+            text,
+            10,
+            400,
+            Qt.AlignHCenter,
+        )
+    finally:
+        painter.end()
+
+    has_ink = any(
+        image.pixelColor(x, y).alpha() > 0
+        for y in range(image.height())
+        for x in range(image.width())
+    )
+    assert has_ink is True
+
+
+@pytest.mark.parametrize("dpr", [1.0, 1.25, 1.5, 2.0])
+@pytest.mark.parametrize("offset_y", [0.0, 0.2, 1.0 / 3.0, 0.5, 2.0 / 3.0])
+def test_list_detail_underscore_never_clipped(
+    qapp: Any,
+    palette: Dict[str, Any],
+    dpr: float,
+    offset_y: float,
+) -> None:
+    """详细条形模式下标题与副标题中的下划线字符在各 DPR 下均不得被裁切。"""
+    phys_w = max(1, int(math.ceil(160 * dpr)))
+    phys_h = max(1, int(math.ceil((60 + offset_y) * dpr)))
+    image = QImage(phys_w, phys_h, QImage.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(dpr)
+    image.fill(Qt.transparent)
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.TextAntialiasing)
+        painter.translate(0.0, offset_y)
+        FileCardDelegate._draw_list_detail_text(
+            painter,
+            QRectF(0.0, 0.0, 160.0, 50.0),
+            LIST_CONFIG,
+            {"name": "_____", "modified": "_____", "size": None, "suffix": "", "is_drive": True},
+        )
+    finally:
+        painter.end()
+
+    ink_rows = [
+        y
+        for y in range(image.height())
+        if any(image.pixelColor(x, y).alpha() > 0 for x in range(image.width()))
+    ]
+    # 标题行与副标题行各至少有一条不透明下划线像素带
+    assert len(ink_rows) >= 2
+    assert max(ink_rows) - min(ink_rows) >= int(10 * dpr)
