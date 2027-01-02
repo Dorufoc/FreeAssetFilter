@@ -20,6 +20,7 @@ from PySide6.QtGui import (
 )
 
 from theme import tm
+from components.icon_utils import render_svg_icon
 from components.styled_button import StyledButton
 
 from sopeek.core.managers.frame_scheduler import frame_scheduler
@@ -473,6 +474,16 @@ class StyledInfoCard(QWidget):
         self._is_previewing = False
         # 重命名编辑态：整体强调色边框 + 淡强调色背景（文件储存池 New 布局使用）
         self._is_rename_mode = False
+        # 待删除二次确认态（储存池右键防误触，opt-in 默认关闭）
+        self._is_pending_delete = False
+        self._pending_delete_progress = 0.0
+        self._pending_delete_ratio = 1.0
+        self._pending_delete_seconds = 0
+        self._pending_delete_anim = QPropertyAnimation(
+            self, b"pending_delete_progress"
+        )
+        self._pending_delete_anim.setDuration(160)
+        self._pending_delete_anim.setEasingCurve(QEasingCurve.OutCubic)
         self._anim_bg_color = QColor(tm.surface)
         self._anim_border_color = QColor(tm.control_border)
         self._border_width = 1
@@ -608,6 +619,16 @@ class StyledInfoCard(QWidget):
     @card_shrink.setter
     def card_shrink(self, value: float):
         self._card_shrink = max(0.0, float(value))
+        self.update()
+
+    @Property(float)
+    def pending_delete_progress(self) -> float:
+        """待删除态视觉过渡进度（0.0=正常，1.0=完全进入待删除态）。"""
+        return self._pending_delete_progress
+
+    @pending_delete_progress.setter
+    def pending_delete_progress(self, value: float) -> None:
+        self._pending_delete_progress = max(0.0, min(1.0, float(value)))
         self.update()
 
     @Property(int)
@@ -799,6 +820,7 @@ class StyledInfoCard(QWidget):
             1.0
             if self._is_previewing
             and not self._is_rename_mode
+            and not self._is_pending_delete
             and self.isVisible()
             and self._preview_window_ready()
             else 0.0
@@ -935,6 +957,84 @@ class StyledInfoCard(QWidget):
     def is_rename_mode(self) -> bool:
         """返回当前是否处于重命名编辑态。"""
         return self._is_rename_mode
+
+    def set_pending_delete(
+        self,
+        enabled: bool,
+        *,
+        ratio: float = 1.0,
+        remaining_seconds: int = 0,
+    ) -> None:
+        """设置待删除二次确认视觉态（右键防误触，仅影响绘制与 hover 操作层）。
+
+        Args:
+            enabled: True 进入待删除态，False 退出并平滑恢复原状。
+            ratio: 初始倒计时剩余比例（0.0 ~ 1.0）。
+            remaining_seconds: 初始剩余整数秒数（用于提示文本）。
+        """
+        enabled = bool(enabled)
+        self._pending_delete_ratio = max(0.0, min(1.0, float(ratio)))
+        self._pending_delete_seconds = max(0, int(remaining_seconds))
+        if self._is_pending_delete == enabled:
+            self.update()
+            return
+        self._is_pending_delete = enabled
+        if enabled:
+            self._animate_overlay(0.0)
+        if hasattr(self, "_preview_fade"):
+            self._sync_preview_lifecycle()
+        self._update_overlay_visibility()
+        self._animate_pending_delete(1.0 if enabled else 0.0)
+
+    def update_pending_delete_countdown(
+        self, ratio: float, remaining_seconds: int
+    ) -> None:
+        """高频更新待删除态倒计时比例与剩余秒数（满刷局部脏区重绘）。
+
+        Args:
+            ratio: 剩余时间比例（0.0 ~ 1.0）。
+            remaining_seconds: 向上取整后的剩余秒数。
+        """
+        new_ratio = max(0.0, min(1.0, float(ratio)))
+        new_secs = max(0, int(remaining_seconds))
+        secs_changed = new_secs != self._pending_delete_seconds
+        ratio_changed = abs(new_ratio - self._pending_delete_ratio) >= 0.0002
+        if not secs_changed and not ratio_changed:
+            return
+        self._pending_delete_ratio = new_ratio
+        self._pending_delete_seconds = new_secs
+        if not (self._is_pending_delete or self._pending_delete_progress > 0.002):
+            return
+        if (
+            secs_changed
+            or self._pending_delete_anim.state() == QAbstractAnimation.Running
+        ):
+            self.update()
+        else:
+            # 仅进度条变化：只重绘底部 6px 脏区，满刷下保持极低开销
+            bar_top = max(0, self.height() - 6)
+            self.update(0, bar_top, self.width(), self.height() - bar_top)
+
+    def is_pending_delete(self) -> bool:
+        """返回当前是否处于待删除二次确认态。"""
+        return self._is_pending_delete
+
+    def _animate_pending_delete(self, target: float) -> None:
+        """驱动待删除态视觉过渡动画（160ms OutCubic）。"""
+        self._pending_delete_anim.stop()
+        if not is_animation_enabled("card_hover", default=True):
+            self._pending_delete_progress = float(target)
+            self.update()
+            return
+        delta = abs(float(target) - self._pending_delete_progress)
+        if delta <= 0.002:
+            self._pending_delete_progress = float(target)
+            self.update()
+            return
+        self._pending_delete_anim.setDuration(max(40, int(round(160 * delta))))
+        self._pending_delete_anim.setStartValue(self._pending_delete_progress)
+        self._pending_delete_anim.setEndValue(float(target))
+        self._pending_delete_anim.start()
 
     def set_keyboard_focused(self, focused: bool) -> None:
         """设置「键盘光标」态（与 hover / 选中 / 预览 / 重命名正交）。
@@ -1483,9 +1583,14 @@ class StyledInfoCard(QWidget):
         """判断右侧操作按钮层当前是否应可见。
 
         - 离开动画（向 0 淡出）期间立即隐藏按钮，避免快速扫过列表时多张卡片同时残留按钮；
-        - 鼠标悬停在卡片上（非禁用、非框选选中）或外部直接把 ``overlay_opacity`` 设为 > 0.01 时显示。
+        - 鼠标悬停在卡片上（非禁用、非框选选中、非待删除）或外部直接把 ``overlay_opacity`` 设为 > 0.01 时显示。
         """
-        if not self._overlay_widget or self._disabled or self._is_selected:
+        if (
+            not self._overlay_widget
+            or self._disabled
+            or self._is_selected
+            or self._is_pending_delete
+        ):
             return False
         if (
             self._hover_anim.state() == QAbstractAnimation.Running
@@ -1587,7 +1692,7 @@ class StyledInfoCard(QWidget):
         # 框选选中态仍不显示（避免多选时误触删除/重命名）。
         self._hovered = True
         if not self._disabled:
-            if not self._is_selected:
+            if not self._is_selected and not self._is_pending_delete:
                 self._animate_overlay(1.0)
         super().enterEvent(event)
 
@@ -1784,11 +1889,13 @@ class StyledInfoCard(QWidget):
             painter.setPen(Qt.NoPen)
 
             # hover 反馈（与收藏夹弹窗 FavoritesListWidget / 文件选择器 FileCardDelegate 一致）：
-            # 整卡平滑叠加 tm.hover_veil 圆角覆盖层；框选选中态保留独立虚线/填充，不叠加。
+            # 整卡平滑叠加 tm.hover_veil 圆角覆盖层；框选选中/待删除态不叠加。
+            pending_t = max(0.0, min(1.0, float(self._pending_delete_progress)))
             if (
                 (self._hovered or self._overlay_opacity > 0.003)
                 and not self._disabled
                 and not self._is_selected
+                and pending_t <= 0.002
             ):
                 hover_progress = max(0.0, min(1.0, float(self._overlay_opacity)))
                 hover_alpha = int(round(colors["hover_overlay"].alpha() * hover_progress))
@@ -1798,6 +1905,10 @@ class StyledInfoCard(QWidget):
                     painter.setPen(Qt.NoPen)
                     painter.setBrush(hover_color)
                     painter.drawRoundedRect(draw_rect, radius, radius)
+
+            # 待删除态：原内容区随过渡完全淡出，杜绝与提示文本/图标重叠混杂。
+            content_opacity = opacity * max(0.0, 1.0 - pending_t)
+            painter.setOpacity(content_opacity)
 
             # ── Media Area ──
             media_size = config["media_size"]
@@ -1878,6 +1989,9 @@ class StyledInfoCard(QWidget):
             text_rect = QRectF(text_x, text_y, text_w, text_h)
             self._draw_text(painter, text_rect, config, colors)
 
+            # 恢复基础不透明度，绘制预览流光与待删除二次确认层
+            painter.setOpacity(opacity)
+
             # 共享预览层：先表面扫光（静默期跳过）再 80~85% 长尾锥形描边；
             # 全部为 QPainter 矢量/渐变，无模糊/阴影特效，不参与几何或布局。
             if preview_visual:
@@ -1887,6 +2001,12 @@ class StyledInfoCard(QWidget):
                     radius,
                     preview_t,
                     gradient_factory=self._make_preview_gradient,
+                )
+
+            # 待删除二次确认叠加层（危险红底/边框、trash 图标、提示文字、底部倒计时条）
+            if pending_t > 0.002:
+                self._paint_pending_delete_overlay(
+                    painter, w, h, radius, config, pending_t
                 )
 
             # Grayscale filter for disabled
@@ -1978,3 +2098,255 @@ class StyledInfoCard(QWidget):
         paint_two_line_title(
             painter, rect, self._title, size, weight, Qt.AlignHCenter
         )
+
+    def _paint_pending_delete_overlay(
+        self,
+        painter: QPainter,
+        w: int,
+        h: int,
+        radius: float,
+        config: dict,
+        progress: float,
+    ) -> None:
+        """绘制待删除二次确认态叠加层（danger 底色/边框、垃圾桶徽章、提示文案、倒计时条）。
+
+        Args:
+            painter: 当前激活的 QPainter。
+            w: 卡片逻辑宽度（px）。
+            h: 卡片逻辑高度（px）。
+            radius: 卡片圆角半径（px）。
+            config: 当前布局配置字典。
+            progress: 待删除态视觉过渡进度（0.0 ~ 1.0）。
+        """
+        t = max(0.0, min(1.0, float(progress)))
+        dark = tm.is_dark_theme()
+        danger = QColor(tm.danger)
+        border_w = 1.5
+        card_rect = QRectF(0.0, 0.0, float(w), float(h)).adjusted(
+            border_w / 2.0,
+            border_w / 2.0,
+            -border_w / 2.0,
+            -border_w / 2.0,
+        )
+
+        # 1. 高对比危险红实底与边框（随 t 平滑覆盖卡片，彻底隔离原内容视觉干扰）
+        if dark:
+            surface_rgb = _blend_card_colors(QColor(tm.surface), danger, 0.22)
+            surface_rgb.setAlpha(int(round(244 * t)))
+            fg_color = _blend_card_colors(danger, QColor(255, 255, 255), 0.22)
+            badge_bg = tm.alpha_of(danger, 30)
+            border_color = tm.alpha_of(danger, 92)
+            sub_color = tm.alpha_of(tm.text, 78)
+            track_color = tm.alpha_of(danger, 28)
+        else:
+            surface_rgb = _blend_card_colors(QColor(255, 255, 255), danger, 0.12)
+            surface_rgb.setAlpha(int(round(248 * t)))
+            fg_color = _blend_card_colors(danger, QColor(0, 0, 0), 0.18)
+            badge_bg = tm.alpha_of(danger, 20)
+            border_color = tm.alpha_of(danger, 85)
+            sub_color = tm.alpha_of(tm.text, 75)
+            track_color = tm.alpha_of(danger, 22)
+        border_color.setAlpha(int(round(border_color.alpha() * t)))
+
+        painter.save()
+        try:
+            painter.setPen(QPen(border_color, border_w))
+            painter.setBrush(surface_rgb)
+            painter.drawRoundedRect(card_rect, radius, radius)
+
+            # 2. 图标徽章 + 提示文字（随 progress 淡入）
+            painter.setOpacity(painter.opacity() * t)
+            secs = max(0, int(self._pending_delete_seconds))
+            padding = int(config.get("padding", 10))
+            gap = int(config.get("gap", 8))
+
+            if self._layout_mode == "horizontal":
+                # 经典列表模式：左侧浅红圆底 trash.svg，右侧高对比主提示 + 清晰文件名
+                media_size = int(config.get("media_size", 40))
+                badge_size = max(24.0, min(32.0, float(media_size) * 0.78))
+                badge_x = padding + self._x_offset + (media_size - badge_size) / 2.0
+                badge_y = (h - badge_size) / 2.0 + self._y_offset
+                badge_rect = QRectF(badge_x, badge_y, badge_size, badge_size)
+
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(badge_bg)
+                painter.drawEllipse(badge_rect)
+
+                icon_inset = badge_size * 0.24
+                render_svg_icon(
+                    painter,
+                    "trash",
+                    badge_rect.adjusted(icon_inset, icon_inset, -icon_inset, -icon_inset),
+                    fg_color,
+                )
+
+                text_x = padding + media_size + gap + self._x_offset
+                text_w = max(12.0, float(w) - text_x - padding)
+                prompt = f"再次右键删除 · {secs}s" if secs > 0 else "再次右键删除"
+                prompt_font = _get_font("Microsoft YaHei UI", 10, QFont.Weight.Bold)
+                prompt_fm = _get_font_metrics(
+                    "Microsoft YaHei UI", 10, QFont.Weight.Bold
+                )
+                sub_font = _get_font("Microsoft YaHei UI", 9, QFont.Weight.Normal)
+                sub_fm = _get_font_metrics(
+                    "Microsoft YaHei UI", 9, QFont.Weight.Normal
+                )
+                line_gap = 2
+                block_h = prompt_fm.height() + sub_fm.height() + line_gap
+                top_y = (h - block_h) / 2.0 + self._y_offset
+
+                painter.setFont(prompt_font)
+                painter.setPen(fg_color)
+                prompt_elided = _get_elided_text(
+                    prompt, int(text_w), 10, QFont.Weight.Bold
+                )
+                painter.drawText(
+                    QRectF(text_x, top_y, text_w, prompt_fm.height()),
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    prompt_elided,
+                )
+
+                painter.setFont(sub_font)
+                painter.setPen(sub_color)
+                sub_elided = _get_elided_text(
+                    self._title, int(text_w), 9, QFont.Weight.Normal
+                )
+                painter.drawText(
+                    QRectF(
+                        text_x,
+                        top_y + prompt_fm.height() + line_gap,
+                        text_w,
+                        sub_fm.height(),
+                    ),
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    sub_elided,
+                )
+            else:
+                # New 网格模式：上部居中浅红圆底 trash.svg，下部居中提示 + 秒数
+                # 最小缩放（0.7）下卡宽约 70px，单行放不下完整提示，自动切为紧凑双行
+                media_size = int(config.get("media_size", 44))
+                badge_size = max(20.0, min(38.0, float(media_size) * 0.76))
+                badge_x = (w - badge_size) / 2.0 + self._x_offset
+                badge_y = (
+                    padding + max(0.0, (media_size - badge_size) / 2.0) + self._y_offset
+                )
+                badge_rect = QRectF(badge_x, badge_y, badge_size, badge_size)
+
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(badge_bg)
+                painter.drawEllipse(badge_rect)
+
+                icon_inset = badge_size * 0.24
+                render_svg_icon(
+                    painter,
+                    "trash",
+                    badge_rect.adjusted(icon_inset, icon_inset, -icon_inset, -icon_inset),
+                    fg_color,
+                )
+
+                text_x = max(3.0, float(padding - 2)) + self._x_offset
+                text_w = max(12.0, float(w) - text_x * 2.0)
+                text_top = (
+                    badge_y + badge_size + max(2.0, float(gap) - 1.0)
+                )
+                avail_h = max(0.0, float(h) - 4.0 - text_top)
+
+                single_prompt = "再次右键删除"
+                single_size = 10 if w >= 120 else 9
+                fm_single = _get_font_metrics(
+                    "Microsoft YaHei UI", single_size, QFont.Weight.Bold
+                )
+                if fm_single.horizontalAdvance(single_prompt) + 6 <= text_w:
+                    # 宽卡（放大或大容器）：单行主提示 + 独立秒数行
+                    painter.setFont(
+                        _get_font("Microsoft YaHei UI", single_size, QFont.Weight.Bold)
+                    )
+                    painter.setPen(fg_color)
+                    painter.drawText(
+                        QRectF(text_x, text_top, text_w, fm_single.height()),
+                        Qt.AlignHCenter | Qt.AlignTop,
+                        single_prompt,
+                    )
+                    if secs > 0:
+                        sec_y = text_top + fm_single.height() + 1.0
+                        fm_sec = _get_font_metrics(
+                            "Microsoft YaHei UI", 8, QFont.Weight.Normal
+                        )
+                        if sec_y + fm_sec.height() <= h - 4:
+                            painter.setFont(
+                                _get_font("Microsoft YaHei UI", 8, QFont.Weight.Normal)
+                            )
+                            painter.setPen(sub_color)
+                            painter.drawText(
+                                QRectF(text_x, sec_y, text_w, fm_sec.height()),
+                                Qt.AlignHCenter | Qt.AlignTop,
+                                f"{secs}s",
+                            )
+                else:
+                    # 紧凑卡（默认 0.7 最小缩放）：双行居中完整展示，杜绝省略截断
+                    line_size = 8
+                    fm_line1 = _get_font_metrics(
+                        "Microsoft YaHei UI", line_size, QFont.Weight.Bold
+                    )
+                    fm_line2 = _get_font_metrics(
+                        "Microsoft YaHei UI", line_size, QFont.Weight.Normal
+                    )
+                    line1 = (
+                        "再次右键"
+                        if fm_line1.horizontalAdvance("再次右键") <= text_w
+                        else "再右键"
+                    )
+                    line2_with_sec = f"删除 · {secs}s" if secs > 0 else "删除"
+                    line2 = (
+                        line2_with_sec
+                        if fm_line2.horizontalAdvance(line2_with_sec) <= text_w
+                        else "删除"
+                    )
+                    line_gap = 1.0
+                    block_h = fm_line1.height() + fm_line2.height() + line_gap
+                    y1 = text_top + max(0.0, (avail_h - block_h) / 2.0)
+                    y2 = y1 + fm_line1.height() + line_gap
+
+                    painter.setFont(
+                        _get_font("Microsoft YaHei UI", line_size, QFont.Weight.Bold)
+                    )
+                    painter.setPen(fg_color)
+                    painter.drawText(
+                        QRectF(text_x, y1, text_w, fm_line1.height()),
+                        Qt.AlignHCenter | Qt.AlignTop,
+                        line1,
+                    )
+                    painter.setFont(
+                        _get_font("Microsoft YaHei UI", line_size, QFont.Weight.Normal)
+                    )
+                    painter.setPen(fg_color)
+                    painter.drawText(
+                        QRectF(text_x, y2, text_w, fm_line2.height()),
+                        Qt.AlignHCenter | Qt.AlignTop,
+                        line2,
+                    )
+
+            # 3. 底部 2.5px 高对比危险红倒计时进度条（沿卡片圆角裁切）
+            bar_h = 2.5
+            clip = QPainterPath()
+            clip.addRoundedRect(
+                QRectF(0.0, 0.0, float(w), float(h)).adjusted(0.8, 0.8, -0.8, -0.8),
+                max(0.0, radius - 0.8),
+                max(0.0, radius - 0.8),
+            )
+            painter.save()
+            painter.setClipPath(clip)
+            painter.setPen(Qt.NoPen)
+            track_rect = QRectF(0.0, float(h) - bar_h, float(w), bar_h)
+            painter.setBrush(track_color)
+            painter.drawRect(track_rect)
+
+            ratio = max(0.0, min(1.0, float(self._pending_delete_ratio)))
+            if ratio > 0.0:
+                painter.setBrush(fg_color)
+                painter.drawRect(
+                    QRectF(0.0, float(h) - bar_h, float(w) * ratio, bar_h)
+                )
+            painter.restore()
+        finally:
+            painter.restore()

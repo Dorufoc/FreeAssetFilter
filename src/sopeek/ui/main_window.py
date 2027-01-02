@@ -4067,11 +4067,14 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
                 self._file_pool.add_file(file_info)
 
     def _on_remove_files_from_pool_requested(self, file_infos: list) -> None:
-        """文件选择器框选批量移出储存池：逐个移除（不在池/已在移除动画中的路径幂等跳过）。"""
-        for file_info in file_infos or []:
-            path = str(file_info.get("path") or "") if file_info else ""
-            if path:
-                self._file_pool.remove_file(path)
+        """文件选择器框选批量移出储存池：合并为一条可撤销横幅。"""
+        paths = [
+            str(fi.get("path") or "")
+            for fi in (file_infos or [])
+            if fi and fi.get("path")
+        ]
+        if paths:
+            self._file_pool.remove_files(paths)
 
     def _on_pool_contents_changed(self) -> None:
         """文件池内容变更时，同步路径集合到文件选择器 delegate（边框标记）。"""
@@ -4293,10 +4296,10 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             warning(f"信息面板恢复失败: {exc}")
 
     def _on_pool_item_right_clicked(self, file_info: dict) -> None:
-        """右键点击文件池卡片：移除文件池并取消文件选择器内的选中"""
+        """右键点击文件池卡片：两段式防误触（首次进入待删除态，再次右键正式移除）。"""
         file_path = file_info.get("path", "")
-        self._file_pool.remove_file(file_path)
-        self._sync_selection_to_selector(file_path, False)
+        if self._file_pool.request_right_click_remove(file_path):
+            self._sync_selection_to_selector(file_path, False)
 
     def _sync_selection_to_selector(self, file_path: str, selected: bool) -> None:
         """同步选中状态到文件选择器"""
@@ -6120,6 +6123,8 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             f"主窗口原生亚克力不可用（{reason}），已主动降级回退到简约样式: "
             f"{mica_winapi.acrylic_environment_diagnostics(hwnd)}"
         )
+        # 上报设备级亚克力故障，使全局文件中转池浮窗同步即时回退为半透明样式
+        mica_winapi.report_acrylic_fault(reason)
         if hwnd:
             mica_winapi.set_native_acrylic(hwnd, False, dark=tm.is_dark_theme())
         self._native_acrylic_active = False
@@ -6274,7 +6279,8 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             self._apply_native_acrylic_mode(True)
 
     def _on_dwm_composition_changed(self) -> None:
-        """系统 DWM 合成状态变化时重新校验并应用主窗口原生亚克力。"""
+        """系统 DWM 合成状态变化时清除旧故障标记并重新校验主窗口原生亚克力。"""
+        mica_winapi.clear_acrylic_fault()
         if getattr(self, "_background_mode", "mica") == "acrylic":
             self._apply_native_acrylic_mode(True)
 
@@ -8333,6 +8339,7 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
             f"设置窗口原生亚克力不可用（{reason}），已主动降级回退到简约样式: "
             f"{mica_winapi.acrylic_environment_diagnostics(hwnd)}"
         )
+        mica_winapi.report_acrylic_fault(reason)
         if hwnd:
             mica_winapi.set_native_acrylic(hwnd, False, dark=tm.is_dark_theme())
         self._native_acrylic_active = False
@@ -8438,7 +8445,8 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
             self._apply_settings_acrylic(True)
 
     def _on_dwm_composition_changed(self) -> None:
-        """系统 DWM 合成状态变化时重新校验并应用设置窗口原生亚克力。"""
+        """系统 DWM 合成状态变化时清除旧故障标记并重新校验设置窗口原生亚克力。"""
+        mica_winapi.clear_acrylic_fault()
         if getattr(self, "_settings_background_mode", "") == "acrylic":
             self._apply_settings_acrylic(True)
 

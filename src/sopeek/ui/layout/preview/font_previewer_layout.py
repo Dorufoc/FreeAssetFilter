@@ -152,7 +152,10 @@ class _PreviewScrollArea(_StyledPreviewScrollArea):
         self._text_edit.setLineWrapMode(QTextEdit.WidgetWidth)
         self._text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._text_edit.setViewportMargins(16, 12, 16, 12)
+        # 上下 viewport 边距置 0，使滚动区完整覆盖上下边缘；
+        # 原上下 12px 留白迁入文档边距，滚动时文字可平滑经过上下边缘。
+        self._text_edit.setViewportMargins(16, 0, 16, 0)
+        self._text_edit.document().setDocumentMargin(12)
         self._text_edit.setAcceptRichText(False)
         self._content_widget = self._text_edit
         self._wheel_step_scale = 1.0

@@ -373,9 +373,9 @@ class _FloatingScrollArea(QScrollArea):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
-        # 浮动条相对所在区域内容矩形（边框内侧）的上/下内缩：与文件选择器/
-        # 文件池浮动滚动条几何约定一致（10*dpi）；右缘水平贴边（间隙 0）
-        self._edge_padding = int(10 * 1.0)
+        # 浮动条相对所在区域内容矩形（边框内侧）的上/下内缩：避让 8px 圆角且与
+        # 文件选择器/文件池/信息面板浮动滚动条统一为 6px；右缘水平贴边（间隙 0）
+        self._edge_padding = int(6 * 1.0)
         # 锚定区域（外观卡片 #SettingsCard）；未锚定时回退为滚动区自身
         self._region: QWidget | None = None
 
@@ -915,7 +915,8 @@ class AppearanceSettingsPage(QWidget):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        # 上下 20px 留白置于滚动内容内部，使外层滚动区完整贴合卡片上下边缘
+        layout.setContentsMargins(0, 20, 0, 20)
         # 分组之间用 SETTINGS_GROUP_GAP；分组内部行距用 SETTINGS_ROW_GAP。
         layout.setSpacing(SETTINGS_GROUP_GAP)
 
@@ -2135,7 +2136,7 @@ class AppearanceSettingsPage(QWidget):
 class GeneralSettingsPage(QWidget):
     """通用设置页面 — 主界面布局切换（暂存缓存优先）。
 
-    布局切换项：经典 / New（预览优先）。暂存隔离铁律：切换只写入
+    布局切换项：预览优先 / 筛选优先（默认「预览优先」）。暂存隔离铁律：切换只写入
     ``SettingsStagingCache``（``general.layout_mode``），未提交前不触碰主窗口
     与磁盘；点击「确定」才经 ``SettingsLayout._submit_settings`` 下发
     ``MainWindow.set_layout_mode`` 并落盘。控件展示以缓存为准。
@@ -2144,9 +2145,9 @@ class GeneralSettingsPage(QWidget):
     """
 
     # 布局模式与分段索引的双向映射（顺序与 _build_ui 添加顺序一致）。
-    LAYOUT_MODES: tuple[str, ...] = ("classic", "workspace")
-    LAYOUT_LABELS: tuple[str, ...] = ("经典", "New")
-    LAYOUT_INDEX: dict[str, int] = {"classic": 0, "workspace": 1}
+    LAYOUT_MODES: tuple[str, ...] = ("workspace", "classic")
+    LAYOUT_LABELS: tuple[str, ...] = ("预览优先", "筛选优先")
+    LAYOUT_INDEX: dict[str, int] = {"workspace": 0, "classic": 1}
 
     # 关闭主窗口行为与分段索引的双向映射（顺序与 _build_ui 添加顺序一致）。
     CLOSE_ACTIONS: tuple[str, ...] = ("ask", "tray", "quit")
@@ -2169,8 +2170,8 @@ class GeneralSettingsPage(QWidget):
 
     #: 各布局的一句话介绍
     _LAYOUT_DESCRIPTIONS: dict[str, str] = {
-        "classic": "三栏并列，信息面板位于预览区下方。",
         "workspace": "预览优先，文件储存与文件信息位于预览区下方。",
+        "classic": "三栏并列，信息面板位于预览区下方。",
     }
 
     def __init__(self, parent=None, staging_cache: SettingsStagingCache | None = None):
@@ -2247,11 +2248,12 @@ class GeneralSettingsPage(QWidget):
     def _build_ui(self) -> None:
         """构建页面：界面布局行（分段控件 + 动态介绍文字）。"""
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        # 上下 20px 留白置于滚动内容内部，使外层滚动区完整贴合卡片上下边缘
+        layout.setContentsMargins(0, 20, 0, 20)
         # 行距与其他设置页统一（SETTINGS_ROW_GAP），不再单独使用 12px。
         layout.setSpacing(SETTINGS_ROW_GAP)
 
-        # ── 界面布局：经典 / New（预览优先）──
+        # ── 界面布局：预览优先 / 筛选优先（默认「预览优先」，排在最前）──
         # 与「深色模式」「窗口背景」分段同款 StyledSegmented（pill/sm）。
         self._layout_row = SettingsRow(
             title="界面布局",
@@ -2634,7 +2636,7 @@ class GeneralSettingsPage(QWidget):
 
     def _sync_layout_segment(self) -> None:
         """按当前布局模式同步分段选中项（守卫内切换，不触发处理器）。"""
-        target = self.LAYOUT_INDEX.get(self._layout_mode, 1)
+        target = self.LAYOUT_INDEX.get(self._layout_mode, 0)
         self._layout_updating = True
         try:
             self._layout_segmented.set_current_index(target, animate=False)
@@ -3088,7 +3090,8 @@ class AboutSettingsPage(QWidget):
         )
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 8)
+        # 上下 20px 留白置于滚动内容内部，使外层滚动区完整贴合卡片上下边缘
+        layout.setContentsMargins(0, 20, 0, 20)
         layout.setSpacing(0)
 
         # 内容块在页脚上方居中；页脚始终位于卡片底部，保证页面构图稳定。
@@ -3390,7 +3393,8 @@ class UpdateSettingsPage(QWidget):
         )
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        # 上下 20px 留白置于滚动内容内部，使外层滚动区完整贴合卡片上下边缘
+        layout.setContentsMargins(0, 20, 0, 20)
         layout.setSpacing(SETTINGS_GROUP_GAP)
 
         # ── 分组 1：版本信息 ──
@@ -4125,7 +4129,8 @@ class ShortcutSettingsPage(QWidget):
 
         root = QVBoxLayout(self)
         self._root_layout = root
-        root.setContentsMargins(0, 0, 0, 0)
+        # 上下 20px 留白置于滚动内容内部，使外层滚动区完整贴合卡片上下边缘
+        root.setContentsMargins(0, 20, 0, 20)
         root.setSpacing(SETTINGS_GROUP_GAP)
 
         self._error_label = QLabel("")
@@ -4540,7 +4545,7 @@ class SettingsLayout(QWidget):
         card.setObjectName("SettingsCard")
         card.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(20, 20, 20, 20)
+        card_layout.setContentsMargins(20, 0, 20, 0)
         card_layout.setSpacing(0)
 
         host = QWidget(card)
@@ -4855,7 +4860,9 @@ class SettingsLayout(QWidget):
         card = QFrame()
         card.setObjectName("SettingsCard")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(20, 20, 20, 20)
+        # 上下留白移入各设置页根布局（滚动区内部），保证滚动区完整覆盖卡片上下边缘；
+        # 左右保留 20px 以适配圆角并维持内容水平呼吸感。
+        card_layout.setContentsMargins(20, 0, 20, 0)
         card_layout.setSpacing(12)
 
         if inner_widget is not None:

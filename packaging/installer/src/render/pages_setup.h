@@ -63,6 +63,14 @@ enum class FolderPicker {
 // 成功时 out 收到所选绝对目录。owner 可为 null。
 FolderPicker PickInstallFolder(HWND owner, const std::wstring& initialDir, std::wstring& out);
 
+// 自动为自定义安装目录包上一层项目名文件夹（"Sopeek"），避免文件散落到盘符根目录等位置：
+// - 空串或纯空白返回空串；
+// - 统一分隔符为 '\' 并去除末尾多余分隔符（保留盘符根如 "D:\"）；
+// - 若为盘符根（"D:\" / "D:"）或 UNC 共享根（"\\server\share"），直接追加 "\Sopeek"；
+// - 若末级目录名已为 "Sopeek"（忽略大小写），原样返回，避免产生 "Sopeek\Sopeek"；
+// - 其余情况追加 "\Sopeek"。
+std::wstring EnsureInstallSubdir(const std::wstring& selectedDir);
+
 // 写入探针：能否在 dir 下建/删临时文件？dir 尚不存在时改探测「最近的已存在祖先目录」，
 // 并以该祖先的可写性作为判定——不创建 dir（仅查看配置页不得产生磁盘副作用）。
 // 失败返回 false 并写 errorOut（中文内联文案）。成功时清理探针文件。

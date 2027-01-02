@@ -167,9 +167,14 @@ from sopeek.ui.mica.acrylic_backdrop import (
 )
 from sopeek.ui.mica.winapi import (
     acrylic_environment_diagnostics,
+    clear_acrylic_fault,
+    is_acrylic_available_for_device,
     is_battery_saver_enabled,
     is_dwm_composition_enabled,
     is_system_transparency_enabled,
+    register_acrylic_fault_listener,
+    report_acrylic_fault,
+    unregister_acrylic_fault_listener,
     window_rect,
 )
 from sopeek.ui.theme.app_stylesheet import register_widget_qss
@@ -394,8 +399,10 @@ def _save_persisted_position(payload: dict) -> None:
 _WM_WINDOWPOSCHANGING = 0x0046
 _WM_WINDOWPOSCHANGED = 0x0047
 _WM_MOVING = 0x0216
+_WM_POWERBROADCAST = 0x0218
 _WM_ENTERSIZEMOVE = 0x0231
 _WM_EXITSIZEMOVE = 0x0232
+_WM_DWMCOMPOSITIONCHANGED = 0x031E
 _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
 _SWP_NOZORDER = 0x0004
@@ -716,6 +723,11 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self._acrylic_active = False
         self._acrylic_backend = "none"  # "composition" | "wca_backdrop" | "none"
         self._acrylic_backdrop: Optional[object] = None
+        self._acrylic_fault_callback = self._on_device_acrylic_fault
+        register_acrylic_fault_listener(self._acrylic_fault_callback)
+        self.destroyed.connect(
+            lambda *_: unregister_acrylic_fault_listener(self._acrylic_fault_callback)
+        )
 
         # 动画句柄（每次启动前先停旧的，避免叠加）。
         self._morph_anim: Optional[QPropertyAnimation] = None
@@ -1295,6 +1307,33 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self._acrylic_backend = "none"
         self._acrylic_active = False
 
+    def _fallback_to_translucent(
+        self,
+        reason: str,
+        *,
+        hwnd: Optional[int] = None,
+        report_fault: bool = False,
+    ) -> None:
+        """检测到设备亚克力异常时，立即销毁伴生层并回退到半透明样式。"""
+        warning(
+            f"[floating_pool] 检测到设备亚克力异常（{reason}），"
+            f"全局浮窗已及时回退为半透明样式: {acrylic_environment_diagnostics(hwnd or 0)}"
+        )
+        self._disable_native_acrylic(hwnd)
+        if report_fault:
+            report_acrylic_fault(reason)
+        try:
+            self.update()
+        except RuntimeError:
+            pass
+
+    def _on_device_acrylic_fault(self, reason: str) -> None:
+        """收到进程内其它窗口上报的设备亚克力故障时，即时回退浮窗为半透明样式。"""
+        if self._acrylic_active or self._acrylic_backdrop is not None:
+            self._fallback_to_translucent(
+                f"联动设备故障：{reason}", report_fault=False
+            )
+
     def _apply_native_acrylic(self, *, force: bool = False) -> bool:
         """开启 / 刷新 Windows 10 & Windows 11 原生圆角亚克力。
 
@@ -1305,8 +1344,9 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
           ``WS_EX_LAYERED`` 的轻量伴生底层窗口 + ``SetWindowCompositionAttribute``
           + ``SetWindowRgn``），彻底绕开 Win10 ``UpdateLayeredWindow`` 与 WCA
           亚克力的底层互斥，并保留前景浮窗的抗锯齿描边与外投影；
-        * 若系统未开启透明效果、DWM 合成未启用或两种原生后端均不可用，则主动
-          降级为简约高不透明卡片底。
+        * **异常及时回退半透明样式**：一旦检测到设备亚克力故障熔断、DWM 合成
+          未启用、系统关闭「透明效果」、节能模式停用模糊、或伴生窗口初始化失败，
+          立即销毁伴生层并回退为半透明样式，绝不呈现失效的硬写死亚克力。
         """
         hwnd = self._native_hwnd(self)
         app = QApplication.instance()
@@ -1319,26 +1359,30 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             self._disable_native_acrylic(hwnd)
             return False
 
+        # 统一检测设备级亚克力可用性（含其它窗口上报的故障熔断、DWM、透明开关、节能模式）
+        available, reason = is_acrylic_available_for_device()
+        if not available:
+            self._fallback_to_translucent(reason, hwnd=hwnd, report_fault=False)
+            return False
+
+        # 兼容测试中单独 patch 本模块导入的探测函数
         if not is_dwm_composition_enabled():
-            warning(
-                "[floating_pool] DWM 合成未启用，浮窗亚克力已主动降级为简约卡片样式"
-            )
-            self._disable_native_acrylic(hwnd)
+            self._fallback_to_translucent("DWM 合成未启用", hwnd=hwnd, report_fault=False)
             return False
-
         if not is_system_transparency_enabled():
-            warning(
-                "[floating_pool] Windows 系统「透明效果」已关闭（EnableTransparency=0），"
-                "浮窗亚克力已主动降级为简约卡片样式；请在 Windows 设置 → 个性化 → 颜色中开启透明效果"
+            self._fallback_to_translucent(
+                "Windows 系统「透明效果」已关闭（EnableTransparency=0）",
+                hwnd=hwnd,
+                report_fault=False,
             )
-            self._disable_native_acrylic(hwnd)
             return False
-
         if is_battery_saver_enabled():
-            warning(
-                "[floating_pool] 检测到 Windows 处于节能模式（Battery Saver），"
-                "系统 DWM 可能会临时关闭亚克力模糊效果"
+            self._fallback_to_translucent(
+                "Windows 处于节能模式（Battery Saver），DWM 会停用亚克力模糊",
+                hwnd=hwnd,
+                report_fault=False,
             )
+            return False
 
         # 已处于 Win10 WCA 伴生后端且非强制重建：直接刷新主题染色与区域即可
         if (
@@ -1351,12 +1395,14 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
                 self._floating_wca_tint_rgba(),
                 dark=tm.is_dark_theme(),
             )
-            self._acrylic_active = bool(ok_wca)
-            if self._acrylic_active:
+            if ok_wca:
+                self._acrylic_active = True
                 self._sync_window_region(force=True)
-            else:
-                self._disable_native_acrylic(hwnd)
-            return self._acrylic_active
+                return True
+            self._fallback_to_translucent(
+                "Win10 伴生亚克力刷新染色失败", hwnd=hwnd, report_fault=True
+            )
+            return False
 
         # 1) 优先尝试 Win11 GPU 矢量圆角伴生引擎（Win10 上 attach() 会直接返回 False）
         if not isinstance(self._acrylic_backdrop, RoundedAcrylicBackdrop):
@@ -1389,11 +1435,11 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             return True
 
         wca_backdrop.destroy()
-        warning(
-            f"[floating_pool] 浮窗原生亚克力启用失败，已主动降级为简约卡片样式: "
-            f"{acrylic_environment_diagnostics(hwnd)}"
+        self._fallback_to_translucent(
+            "浮窗原生亚克力后端（Win11 Composition / Win10 WCA 伴生窗）均启用失败",
+            hwnd=hwnd,
+            report_fault=True,
         )
-        self._disable_native_acrylic(hwnd)
         return False
 
     def _visual_card_rect_and_radius(self) -> tuple[QRectF, float]:
@@ -1438,20 +1484,25 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         if force:
             self._acrylic_backdrop._last_pos_key = None
             self._acrylic_backdrop._last_geom_key = None
-        self._acrylic_backdrop.sync(
-            hwnd,
-            sx,
-            sy,
-            sw,
-            sh,
-            cx,
-            cy,
-            cw,
-            ch,
-            cr,
-            opacity=self._fade,
-            visible=self.isVisible(),
-        )
+        try:
+            self._acrylic_backdrop.sync(
+                hwnd,
+                sx,
+                sy,
+                sw,
+                sh,
+                cx,
+                cy,
+                cw,
+                ch,
+                cr,
+                opacity=self._fade,
+                visible=self.isVisible(),
+            )
+        except Exception as exc:  # noqa: BLE001 - 伴生层运行时异常立即熔断回退半透明
+            self._fallback_to_translucent(
+                f"伴生亚克力窗口同步异常: {exc}", hwnd=hwnd, report_fault=True
+            )
 
     def nativeEvent(self, event_type, message):
         """拦截 Win32 移动/位置变更与拖动起止消息。
@@ -1481,23 +1532,36 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
                             self,
                             lambda: self._settle_and_snap(from_exit_move=True),
                         )
+                    elif m in (_WM_DWMCOMPOSITIONCHANGED, _WM_POWERBROADCAST):
+                        # DWM 合成状态或电源/节能模式变化时，清除旧故障标记并重检亚克力可用性
+                        if m == _WM_DWMCOMPOSITIONCHANGED:
+                            clear_acrylic_fault()
+                        QTimer.singleShot(
+                            0, self, lambda: self._apply_native_acrylic(force=True)
+                        )
                     elif self._acrylic_active and self._acrylic_backdrop is not None:
                         backdrop = self._acrylic_backdrop
-                        if m == _WM_WINDOWPOSCHANGING and msg.lParam:
-                            wp = _WINDOWPOS.from_address(msg.lParam)
-                            if not (wp.flags & _SWP_NOMOVE) and (wp.flags & _SWP_NOSIZE):
-                                backdrop.sync_pos(int(msg.hWnd or 0), wp.x, wp.y)
-                        elif m == _WM_MOVING and msg.lParam:
-                            rect = wintypes.RECT.from_address(msg.lParam)
-                            backdrop.sync_pos(int(msg.hWnd or 0), rect.left, rect.top)
-                        elif m == _WM_WINDOWPOSCHANGED and msg.lParam:
-                            if not self._suppress_region_sync:
+                        try:
+                            if m == _WM_WINDOWPOSCHANGING and msg.lParam:
                                 wp = _WINDOWPOS.from_address(msg.lParam)
-                                hwnd = int(msg.hWnd or 0)
-                                if not (wp.flags & _SWP_NOSIZE) or not (wp.flags & _SWP_NOZORDER):
-                                    self._sync_window_region(force=True)
-                                elif not (wp.flags & _SWP_NOMOVE):
-                                    backdrop.sync_pos(hwnd, wp.x, wp.y)
+                                if not (wp.flags & _SWP_NOMOVE) and (wp.flags & _SWP_NOSIZE):
+                                    backdrop.sync_pos(int(msg.hWnd or 0), wp.x, wp.y)
+                            elif m == _WM_MOVING and msg.lParam:
+                                rect = wintypes.RECT.from_address(msg.lParam)
+                                backdrop.sync_pos(int(msg.hWnd or 0), rect.left, rect.top)
+                            elif m == _WM_WINDOWPOSCHANGED and msg.lParam:
+                                if not self._suppress_region_sync:
+                                    wp = _WINDOWPOS.from_address(msg.lParam)
+                                    hwnd = int(msg.hWnd or 0)
+                                    if not (wp.flags & _SWP_NOSIZE) or not (wp.flags & _SWP_NOZORDER):
+                                        self._sync_window_region(force=True)
+                                    elif not (wp.flags & _SWP_NOMOVE):
+                                        backdrop.sync_pos(hwnd, wp.x, wp.y)
+                        except Exception as exc:  # noqa: BLE001 - 拖动同步异常立即回退半透明
+                            self._fallback_to_translucent(
+                                f"伴生亚克力拖动同步异常: {exc}",
+                                report_fault=True,
+                            )
             except (OSError, ValueError, TypeError):
                 pass
         return super().nativeEvent(event_type, message)
@@ -1578,6 +1642,7 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
         self._collapse_pending = False
         self._under_fullscreen = False
         self._fullscreen_host_ref = None
+        unregister_acrylic_fault_listener(self._acrylic_fault_callback)
         self._disable_native_acrylic()
         super().closeEvent(event)
 
@@ -2046,8 +2111,16 @@ class FloatingPoolWindow(ElevatedDropFallbackMixin, QWidget):
             painter.setBrush(QBrush(gradient))
             painter.drawRoundedRect(card, radius, radius)
         else:
-            # 降级路径（非 Windows / offscreen / 系统关闭透明效果 / 亚克力失败）：简约卡片底
-            painter.setBrush(QColor(tm.surface))
+            # 降级路径（非 Windows / offscreen / 系统关闭透明效果 / 节能模式 /
+            # 设备亚克力异常回退）：柔和半透明样式，通透有层次且保证高可读性。
+            gradient = QLinearGradient(card.topLeft(), card.bottomLeft())
+            if dark:
+                gradient.setColorAt(0.0, tm.alpha_of(tm.surface, 84))
+                gradient.setColorAt(1.0, tm.alpha_of(tm.surface, 76))
+            else:
+                gradient.setColorAt(0.0, tm.alpha_of(tm.white, 86))
+                gradient.setColorAt(1.0, tm.alpha_of(tm.white, 78))
+            painter.setBrush(QBrush(gradient))
             painter.drawRoundedRect(card, radius, radius)
 
         # 圆形入口悬停态柔和内提亮（WinUI 3 Subtle Hover Fill）

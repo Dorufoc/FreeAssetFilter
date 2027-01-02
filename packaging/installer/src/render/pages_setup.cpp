@@ -57,6 +57,13 @@ const wchar_t* kAgreeOss = L"开源协议";
 const wchar_t* kAgreeMiddle = L" 和 ";
 const wchar_t* kAgreeEula = L"用户协议";
 
+// 自动包裹自定义安装目录时使用的项目文件夹名。
+constexpr wchar_t kInstallFolderName[] = L"Sopeek";
+
+bool IsAsciiDriveLetter(wchar_t ch) {
+    return (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
+}
+
 // 目标尚未创建时使用实际最近的目录（也适用于挂载卷与 UNC）。
 std::filesystem::path ExistingDirectory(std::filesystem::path path) {
     while (!path.empty()) {
@@ -125,6 +132,9 @@ bool VolumeFreeBytes(const std::wstring& dir, unsigned long long& out) {
 
 FolderPicker PickInstallFolder(HWND owner, const std::wstring& initialDir, std::wstring& out) {
     out.clear();
+    const auto existingInitial = ExistingDirectory(initialDir);
+    const std::wstring dialogInitial =
+        existingInitial.empty() ? initialDir : existingInitial.wstring();
 
     // ---- 主路径：IFileOpenDialog + FOS_PICKFOLDERS ----
     {
@@ -138,9 +148,9 @@ FolderPicker PickInstallFolder(HWND owner, const std::wstring& initialDir, std::
                 dialog->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
             }
             dialog->SetTitle(L"选择 Sopeek 安装目录");
-            if (!initialDir.empty()) {
+            if (!dialogInitial.empty()) {
                 ComPtr<IShellItem> folder;
-                if (SUCCEEDED(SHCreateItemFromParsingName(initialDir.c_str(), nullptr,
+                if (SUCCEEDED(SHCreateItemFromParsingName(dialogInitial.c_str(), nullptr,
                                                           __uuidof(IShellItem), folder.PutVoid())) &&
                     folder) {
                     dialog->SetFolder(folder.Get());
@@ -171,7 +181,7 @@ FolderPicker PickInstallFolder(HWND owner, const std::wstring& initialDir, std::
     bi.lpszTitle = L"选择 Sopeek 安装目录";
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     bi.lpfn = BrowseCallbackProc;
-    bi.lParam = initialDir.empty() ? 0 : reinterpret_cast<LPARAM>(initialDir.c_str());
+    bi.lParam = dialogInitial.empty() ? 0 : reinterpret_cast<LPARAM>(dialogInitial.c_str());
     LPITEMIDLIST id = SHBrowseForFolderW(&bi);
     if (!id) return FolderPicker::Cancelled;
     wchar_t path[MAX_PATH] = {};
@@ -182,6 +192,64 @@ FolderPicker PickInstallFolder(HWND owner, const std::wstring& initialDir, std::
         return FolderPicker::ShellBrowse;
     }
     return FolderPicker::Cancelled;
+}
+
+std::wstring EnsureInstallSubdir(const std::wstring& selectedDir) {
+    if (selectedDir.empty()) return {};
+    const std::size_t first = selectedDir.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) return {};
+    const std::size_t last = selectedDir.find_last_not_of(L" \t\r\n");
+    std::wstring normalized = selectedDir.substr(first, last - first + 1);
+    std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+
+    // 去掉末尾多余的反斜杠，但保留盘符根 "D:\"。
+    while (normalized.size() > 1 && normalized.back() == L'\\') {
+        if (normalized.size() == 3 && IsAsciiDriveLetter(normalized[0]) && normalized[1] == L':') {
+            break;
+        }
+        normalized.pop_back();
+    }
+    // 裸盘符 "D:" 归一化为 "D:\"，避免拼接成相对路径 "D:Sopeek"。
+    if (normalized.size() == 2 && IsAsciiDriveLetter(normalized[0]) && normalized[1] == L':') {
+        normalized.push_back(L'\\');
+    }
+
+    // 盘符根直接追加项目目录名。
+    if (normalized.size() == 3 && IsAsciiDriveLetter(normalized[0]) &&
+        normalized[1] == L':' && normalized[2] == L'\\') {
+        return normalized + kInstallFolderName;
+    }
+
+    // UNC 共享根（"\\server\share"）即使共享名恰好叫 Sopeek，也不直接散落到共享根下。
+    const bool isUnc = normalized.size() > 2 && normalized[0] == L'\\' && normalized[1] == L'\\';
+    if (isUnc) {
+        const std::size_t afterPrefix = normalized.find_first_not_of(L'\\', 2);
+        if (afterPrefix != std::wstring::npos) {
+            const std::size_t serverEnd = normalized.find(L'\\', afterPrefix);
+            if (serverEnd == std::wstring::npos) {
+                return normalized + L"\\" + kInstallFolderName;
+            }
+            const std::size_t shareStart = normalized.find_first_not_of(L'\\', serverEnd);
+            if (shareStart == std::wstring::npos) {
+                return normalized + L"\\" + kInstallFolderName;
+            }
+            const std::size_t shareEnd = normalized.find(L'\\', shareStart);
+            if (shareEnd == std::wstring::npos) {
+                return normalized + L"\\" + kInstallFolderName;
+            }
+        }
+    }
+
+    // 末级目录名已为 Sopeek（忽略大小写）时不再重复包裹。
+    const std::size_t sep = normalized.find_last_of(L'\\');
+    const std::wstring leaf = (sep == std::wstring::npos) ? normalized : normalized.substr(sep + 1);
+    if (CompareStringOrdinal(leaf.c_str(), -1, kInstallFolderName, -1, TRUE) == CSTR_EQUAL) {
+        return normalized;
+    }
+    if (normalized.back() == L'\\') {
+        return normalized + kInstallFolderName;
+    }
+    return normalized + L"\\" + kInstallFolderName;
 }
 
 bool ProbeWritable(const std::wstring& dir, std::wstring& errorOut) {
@@ -397,6 +465,7 @@ FolderPicker ConfigurePage::Browse(HWND owner) {
     const FolderPicker result =
         PickInstallFolder(owner ? owner : owner_, state_.installDir, chosen);
     if (result == FolderPicker::Cancelled || chosen.empty()) return FolderPicker::Cancelled;
+    chosen = EnsureInstallSubdir(chosen);
     state_.installDir = chosen;  // §12：回填 AppState
     pathField_.SetPath(chosen);
     RefreshWritable();

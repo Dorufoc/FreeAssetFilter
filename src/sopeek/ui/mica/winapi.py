@@ -26,7 +26,7 @@ from __future__ import annotations
 import ctypes
 import sys
 from ctypes import wintypes
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from sopeek.utils.app_logger import debug
 
@@ -1554,6 +1554,68 @@ def is_battery_saver_enabled() -> bool:
     return False
 
 
+#: 进程级亚克力运行时故障原因（任一窗口检测到亚克力异常时记录，供全局浮窗等联动回退）。
+_acrylic_runtime_fault: Optional[str] = None
+_acrylic_fault_listeners: List[Callable[[str], None]] = []
+
+
+def report_acrylic_fault(reason: str) -> None:
+    """上报当前设备亚克力运行时故障，并通知已注册的全局浮窗等监听器即时回退。"""
+    global _acrylic_runtime_fault
+    text = str(reason or "亚克力渲染异常").strip() or "亚克力渲染异常"
+    _acrylic_runtime_fault = text
+    for listener in list(_acrylic_fault_listeners):
+        try:
+            listener(text)
+        except Exception as exc:  # noqa: BLE001 - 单个监听器异常不阻断其它回调
+            debug(f"[winapi] 亚克力故障监听器回调失败：{exc}")
+
+
+def clear_acrylic_fault() -> None:
+    """清除进程级亚克力故障标记（用于 DWM 状态恢复重新探测或单元测试复位）。"""
+    global _acrylic_runtime_fault
+    _acrylic_runtime_fault = None
+
+
+def get_acrylic_fault() -> Optional[str]:
+    """返回当前记录的设备亚克力运行时故障原因；无故障时返回 ``None``。"""
+    return _acrylic_runtime_fault
+
+
+def register_acrylic_fault_listener(callback: Callable[[str], None]) -> None:
+    """注册设备亚克力故障回调（幂等）。"""
+    if callback not in _acrylic_fault_listeners:
+        _acrylic_fault_listeners.append(callback)
+
+
+def unregister_acrylic_fault_listener(callback: Callable[[str], None]) -> None:
+    """注销设备亚克力故障回调（幂等）。"""
+    try:
+        _acrylic_fault_listeners.remove(callback)
+    except ValueError:
+        pass
+
+
+def is_acrylic_available_for_device() -> Tuple[bool, str]:
+    """综合检测当前设备是否具备正常显示原生亚克力的条件。
+
+    Returns:
+        ``(available, reason)``：可用时返回 ``(True, "")``；不可用时返回
+        ``(False, 原因描述)``（含故障熔断、DWM 未启用、系统透明关闭、节能模式）。
+    """
+    if not IS_WINDOWS:
+        return False, "非 Windows 平台"
+    if _acrylic_runtime_fault:
+        return False, f"设备亚克力已触发故障熔断（{_acrylic_runtime_fault}）"
+    if not is_dwm_composition_enabled():
+        return False, "DWM 合成未启用"
+    if not is_system_transparency_enabled():
+        return False, "Windows 系统「透明效果」已关闭（EnableTransparency=0）"
+    if is_battery_saver_enabled():
+        return False, "Windows 处于节能模式（Battery Saver），DWM 会停用亚克力模糊"
+    return True, ""
+
+
 def acrylic_environment_diagnostics(hwnd: int = 0) -> dict:
     """返回当前系统的亚克力环境诊断信息，便于排查跨机不生效原因。"""
     build = windows_build_number()
@@ -1565,6 +1627,7 @@ def acrylic_environment_diagnostics(hwnd: int = 0) -> dict:
         "supports_system_backdrop": build >= 22621,
         "supports_host_backdrop": build >= 22000,
         "supports_wca_acrylic": build >= 17134,
+        "runtime_fault": _acrylic_runtime_fault,
     }
     if hwnd:
         info["is_layered"] = is_window_layered(hwnd)

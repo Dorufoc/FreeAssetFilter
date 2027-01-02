@@ -2617,11 +2617,11 @@ class FileInfoPanel(QWidget):
         if viewport is None:
             return
         origin = viewport.mapTo(self, QPoint(0, 0))
-        inset = max(int(self._canvas.PAD_TOP * 1.0 / 2), 2)
+        inset = 6
         x = origin.x() + viewport.width() - self._float_bar.width()
         y = origin.y() + inset
         self._float_bar.setGeometry(
-            x, y, self._float_bar.width(), max(0, viewport.height() - inset)
+            x, y, self._float_bar.width(), max(0, viewport.height() - 2 * inset)
         )
         self._float_bar.raise_()
         if hasattr(self, "_toast"):

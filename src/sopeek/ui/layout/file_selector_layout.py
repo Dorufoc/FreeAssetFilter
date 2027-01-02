@@ -5324,11 +5324,9 @@ class FileSelectorLayout(QWidget):
         grid_changed = self._file_list.gridSize() != new_grid
         if grid_changed:
             self._file_list.setGridSize(new_grid)
-        # 顶部间距以文件储存池为基准：池 _card_layout 顶部边距为固定 6px（非 DPI 缩放）。
-        # 这里将顶部 viewport 边距对齐为 6，使第一排卡片距上边缘的间距与储存池一致；
-        # 底部边距与滚动条几何仍沿用 edge_padding，保持滚动行为不变。
-        top_padding = 6
-        new_margins = QMargins(left_margin, top_padding, right_margin, edge_padding)
+        # 上下 viewport 边距置 0，使滚动裁剪区完整覆盖容器上下边缘（避免滚动时
+        # 卡片在距边缘 6/10px 处被提前裁断）；左右边距保留以避让容器圆角与滚动条。
+        new_margins = QMargins(left_margin, 0, right_margin, 0)
         margins_changed = self._file_list.viewportMargins() != new_margins
         if margins_changed:
             self._file_list.setViewportMargins(new_margins)
@@ -5341,12 +5339,13 @@ class FileSelectorLayout(QWidget):
         self._grid_cols = max_cols
         self._grid_card_size = QSize(card_width, card_height)
 
-        # 滚动条作为浮动覆盖层，定位在右侧边距内（贴右边缘）；
+        # 滚动条作为浮动覆盖层，定位在右侧边缘（上下仅内缩 6px 以避让 8px 圆角）；
         # 每次定位后 raise_() 保持悬浮覆盖层层级，避免与卡片列表同级堆叠。
+        scrollbar_pad = int(6 * dpi)
         scrollbar_w = self._file_scrollbar.width()
         scrollbar_x = file_list_width - scrollbar_w
-        scrollbar_y = edge_padding
-        scrollbar_h = max(0, self._file_list.height() - 2 * edge_padding)
+        scrollbar_y = scrollbar_pad
+        scrollbar_h = max(0, self._file_list.height() - 2 * scrollbar_pad)
         self._file_scrollbar.setGeometry(scrollbar_x, scrollbar_y, scrollbar_w, scrollbar_h)
         self._file_scrollbar.raise_()
 
@@ -5387,9 +5386,9 @@ class FileSelectorLayout(QWidget):
         left_margin = side_margin
         right_margin = max(side_margin, scrollbar_w + int(2 * dpi))
 
-        # 顶部间距以文件储存池为基准，固定 6px，与卡片模式保持一致。
-        top_padding = 6
-        new_margins = QMargins(left_margin, top_padding, right_margin, edge_padding)
+        # 上下 viewport 边距置 0，使滚动裁剪区完整覆盖容器上下边缘；
+        # 左右边距保留以避让容器圆角与右侧浮动滚动条。
+        new_margins = QMargins(left_margin, 0, right_margin, 0)
         if self._file_list.viewportMargins() != new_margins:
             self._file_list.setViewportMargins(new_margins)
         self._file_model.set_grid_offset_x(0)
@@ -5398,11 +5397,12 @@ class FileSelectorLayout(QWidget):
         self._grid_cols = 1
         self._grid_card_size = QSize(card_width, card_height)
 
-        # 滚动条定位在右侧边缘（与卡片模式一致，保留顶部边距）；
+        # 滚动条定位在右侧边缘（上下仅内缩 6px 以避让 8px 圆角）；
         # 每次定位后 raise_() 保持其悬浮覆盖层层级，不与卡片列表同级堆叠。
+        scrollbar_pad = int(6 * dpi)
         scrollbar_x = self._file_list.width() - scrollbar_w
-        scrollbar_y = edge_padding
-        scrollbar_h = max(0, self._file_list.height() - 2 * edge_padding)
+        scrollbar_y = scrollbar_pad
+        scrollbar_h = max(0, self._file_list.height() - 2 * scrollbar_pad)
         self._file_scrollbar.setGeometry(scrollbar_x, scrollbar_y, scrollbar_w, scrollbar_h)
         self._file_scrollbar.raise_()
 

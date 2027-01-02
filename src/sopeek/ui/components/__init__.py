@@ -94,6 +94,8 @@ _SYMBOL_TO_MODULE: dict[str, str] = {
     "StyledTable": "styled_table",
     "StyledTimeline": "styled_timeline",
     "StyledInfoCard": "styled_info_card",
+    "StyledToast": "styled_toast",
+    "ToastHost": "styled_toast",
     "StyledMusicInfoPanel": "styled_music_info_panel",
     "StyledFluidBackground": "styled_fluid_background",
     "StyledAuroraBackground": "styled_aurora_background",

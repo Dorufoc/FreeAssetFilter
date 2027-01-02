@@ -345,3 +345,87 @@ def test_acrylic_failure_falls_back_to_minimalist_on_main_and_settings(qapp):
             mw._force_quit = True
             mw.close()
             mw.deleteLater()
+            from sopeek.ui.mica import winapi as _winapi
+
+            _winapi.clear_acrylic_fault()
+
+
+def test_floating_pool_falls_back_to_translucent_on_device_fault_and_sync_error(qapp):
+    from sopeek.ui.floating_pool_window import FloatingPoolWindow
+    from sopeek.ui.mica import winapi
+
+    winapi.clear_acrylic_fault()
+    try:
+        # 1. 浮窗初始处于亚克力激活态，主窗口/设备一旦上报亚克力故障，浮窗须立即回退半透明
+        with (
+            patch("sopeek.ui.floating_pool_window.is_acrylic_available_for_device", return_value=(True, "")),
+            patch("sopeek.ui.floating_pool_window.is_dwm_composition_enabled", return_value=True),
+            patch("sopeek.ui.floating_pool_window.is_system_transparency_enabled", return_value=True),
+            patch("sopeek.ui.floating_pool_window.is_battery_saver_enabled", return_value=False),
+            patch("sopeek.ui.floating_pool_window.RoundedAcrylicBackdrop.attach", return_value=False),
+            patch("sopeek.ui.floating_pool_window.WcaAcrylicBackdrop.attach", return_value=True),
+            patch("sopeek.ui.floating_pool_window.WcaAcrylicBackdrop.sync", return_value=None),
+            patch("sopeek.ui.floating_pool_window.window_rect", return_value=(100, 100, 64, 64)),
+            patch.object(QApplication, "platformName", return_value="windows"),
+        ):
+            pool = FloatingPoolWindow()
+            try:
+                with patch.object(FloatingPoolWindow, "_native_hwnd", return_value=54321):
+                    assert pool._apply_native_acrylic(force=True) is True
+                    assert pool.is_acrylic_active is True
+                    assert pool._acrylic_backend == "wca_backdrop"
+
+                    # 模拟主窗口/设备上报亚克力异常
+                    winapi.report_acrylic_fault("测试设备亚克力失效")
+                    assert pool.is_acrylic_active is False
+                    assert pool._acrylic_backend == "none"
+                    assert pool._acrylic_backdrop is None
+            finally:
+                pool.close()
+                pool.deleteLater()
+
+        # 2. 故障熔断期间，新打开的浮窗也必须直接回退半透明，不再强启亚克力
+        with (
+            patch.object(winapi, "is_dwm_composition_enabled", return_value=True),
+            patch.object(winapi, "is_system_transparency_enabled", return_value=True),
+            patch.object(winapi, "is_battery_saver_enabled", return_value=False),
+            patch.object(QApplication, "platformName", return_value="windows"),
+        ):
+            pool2 = FloatingPoolWindow()
+            try:
+                with patch.object(FloatingPoolWindow, "_native_hwnd", return_value=54322):
+                    assert pool2._apply_native_acrylic(force=True) is False
+                    assert pool2.is_acrylic_active is False
+                    assert pool2._acrylic_backend == "none"
+            finally:
+                pool2.close()
+                pool2.deleteLater()
+
+        # 3. 清除故障后，若伴生窗口 sync 运行时抛出异常，浮窗须即时捕获并回退半透明且上报故障
+        winapi.clear_acrylic_fault()
+        with (
+            patch("sopeek.ui.floating_pool_window.is_acrylic_available_for_device", return_value=(True, "")),
+            patch("sopeek.ui.floating_pool_window.is_dwm_composition_enabled", return_value=True),
+            patch("sopeek.ui.floating_pool_window.is_system_transparency_enabled", return_value=True),
+            patch("sopeek.ui.floating_pool_window.is_battery_saver_enabled", return_value=False),
+            patch("sopeek.ui.floating_pool_window.RoundedAcrylicBackdrop.attach", return_value=False),
+            patch("sopeek.ui.floating_pool_window.WcaAcrylicBackdrop.attach", return_value=True),
+            patch(
+                "sopeek.ui.floating_pool_window.WcaAcrylicBackdrop.sync",
+                side_effect=OSError("模拟 DWM 同步失败"),
+            ),
+            patch("sopeek.ui.floating_pool_window.window_rect", return_value=(100, 100, 64, 64)),
+            patch.object(QApplication, "platformName", return_value="windows"),
+        ):
+            pool3 = FloatingPoolWindow()
+            try:
+                with patch.object(FloatingPoolWindow, "_native_hwnd", return_value=54323):
+                    pool3._apply_native_acrylic(force=True)
+                    assert pool3.is_acrylic_active is False
+                    assert pool3._acrylic_backend == "none"
+                    assert winapi.get_acrylic_fault() is not None
+            finally:
+                pool3.close()
+                pool3.deleteLater()
+    finally:
+        winapi.clear_acrylic_fault()
