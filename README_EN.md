@@ -38,12 +38,6 @@ Sopeek is a desktop-grade file browsing, filtering and preview tool for Windows.
 
 ---
 
-## Note
-
-The repository has not been renamed yet; for any path involving the repository name, **please change it manually** to the original repository name: `FreeAssetFilter`
-
----
-
 ## Quick Start
 
 ### Option 1: Prebuilt installer (recommended)

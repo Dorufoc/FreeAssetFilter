@@ -193,7 +193,7 @@ ABOUT_APP_NAME = "Sopeek"
 ABOUT_APP_TAGLINE = "一款强大的多功能文件预览与管理工具，让文件浏览如丝般高效顺滑"
 ABOUT_APP_LOGO_SIZE = 88
 #: 仓库根地址与默认分支：文档 / 许可外链都由它们派生，改仓库名或分支时只改这里。
-ABOUT_REPO_URL = "https://github.com/Dorufoc/FreeAssetFilter"
+ABOUT_REPO_URL = "https://github.com/Dorufoc/Sopeek"
 ABOUT_REPO_BRANCH = "main-v2"
 ABOUT_THIRD_PARTY_URL = (
     f"{ABOUT_REPO_URL}/blob/{ABOUT_REPO_BRANCH}"

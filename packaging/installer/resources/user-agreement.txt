@@ -52,4 +52,4 @@ Sopeek 用户协议
 7.1 本协议未尽事宜，适用 AGPL-3.0 及中华人民共和国法律。
 7.2 本协议可能随版本更新而修订；修订后的文本随新版本安装包一同分发，继续使用即视为
     接受修订后的条款。
-7.3 联系方式：通过项目仓库 https://github.com/Dorufoc/FreeAssetFilter 提交 Issue。
+7.3 联系方式：通过项目仓库 https://github.com/Dorufoc/Sopeek 提交 Issue。
