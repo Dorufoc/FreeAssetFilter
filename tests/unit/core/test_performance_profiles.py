@@ -25,6 +25,7 @@ from sopeek.core.workers.system_thumbnail_scheduler import (
 def test_default_settings_balanced_perf_and_hw_accel_on() -> None:
     assert DEFAULT_SETTINGS_V2["performance"]["profile"] == "balanced"
     assert DEFAULT_SETTINGS_V2["performance"]["hardware_acceleration"] is True
+    assert DEFAULT_SETTINGS_V2["performance"]["gpu_preference"] == "auto"
     assert platform_timing.get_profile_worker_factor("performance") == 1.0
     assert platform_timing.get_profile_worker_factor("balanced") == 0.75
     assert platform_timing.get_profile_worker_factor("powersave") == 0.5
@@ -35,16 +36,33 @@ def test_default_settings_balanced_perf_and_hw_accel_on() -> None:
 def test_merge_with_defaults_invalid_values_fallback_to_new_defaults() -> None:
     mgr = SettingsManagerV2()
     merged = mgr._merge_with_defaults(
-        {"performance": {"profile": "ultra", "hardware_acceleration": "yes"}}
+        {
+            "performance": {
+                "profile": "ultra",
+                "hardware_acceleration": "yes",
+                "gpu_preference": "",
+            }
+        }
     )
     assert merged["performance"]["profile"] == "balanced"
     assert merged["performance"]["hardware_acceleration"] is True
+    assert merged["performance"]["gpu_preference"] == "auto"
 
     kept = mgr._merge_with_defaults(
-        {"performance": {"profile": "powersave", "hardware_acceleration": False}}
+        {
+            "performance": {
+                "profile": "powersave",
+                "hardware_acceleration": False,
+                "gpu_preference": "adapter:1:10de:2f18:NVIDIA GeForce RTX 5070 Ti Laptop GPU",
+            }
+        }
     )
     assert kept["performance"]["profile"] == "powersave"
     assert kept["performance"]["hardware_acceleration"] is False
+    assert (
+        kept["performance"]["gpu_preference"]
+        == "adapter:1:10de:2f18:NVIDIA GeForce RTX 5070 Ti Laptop GPU"
+    )
 
 
 def test_process_power_policy_powersave_resets_control_mask() -> None:

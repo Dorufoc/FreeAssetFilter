@@ -749,6 +749,57 @@ def _wait_for_gpu_launcher_parent() -> None:
         debug(f"[硬件加速] 等待父进程退出失败：{exc}")
 
 
+def _gpu_preference_setting() -> str:
+    """读取 V2 设置中的「图形设备」偏好（``"auto"`` 或指定显卡标识）。"""
+    try:
+        from sopeek.core.managers.settings_manager_v2 import SettingsManagerV2
+
+        settings = SettingsManagerV2().load()
+        performance = settings.get("performance", {})
+        if not isinstance(performance, dict):
+            return "auto"
+        val = performance.get("gpu_preference", "auto")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        return "auto"
+    except Exception as exc:  # noqa: BLE001 - 设置不可读时回退自动
+        debug(f"[硬件加速] 读取图形设备偏好失败，回退自动：{exc}")
+        return "auto"
+
+
+def _configure_qt_gpu_adapter() -> None:
+    """开启硬件加速时为 Qt QRhi/D3D11 选定目标 GPU 的 DXGI 适配器索引。
+
+    必须在 ``QApplication`` 创建之前调用，否则 ``QRhiD3D11`` 已按默认索引 0
+    绑定适配器（双显卡笔记本上 GPU0 往往是核显，GPU1 才是独显）。
+    """
+    enabled = _hardware_acceleration_enabled()
+    if not enabled:
+        debug("[硬件加速] 设置已关闭，不覆盖 QT_D3D_ADAPTER_INDEX")
+        return
+    try:
+        from sopeek.core.native.platform_gpu import (
+            QT_D3D_ADAPTER_INDEX_ENV,
+            configure_qt_d3d_adapter,
+        )
+
+        preset = os.environ.get(QT_D3D_ADAPTER_INDEX_ENV, "").strip()
+        if preset:
+            info(f"[硬件加速] 沿用外部指定的 {QT_D3D_ADAPTER_INDEX_ENV}={preset}")
+            return
+        gpu_pref = _gpu_preference_setting()
+        result = configure_qt_d3d_adapter(enabled=True, gpu_preference=gpu_pref)
+        if result is not None:
+            ad = result.adapter
+            info(
+                f"[硬件加速] Qt RHI 已选定图形设备：GPU{ad.index} "
+                f"{ad.description}（VRAM={ad.dedicated_vram_mb}MB，"
+                f"偏好={gpu_pref}，来源={result.source}）"
+            )
+    except Exception as exc:  # noqa: BLE001 - 探测失败不影响正常启动
+        warning(f"[硬件加速] 自动选择图形适配器失败（沿用默认 GPU）：{exc}")
+
+
 # ──────────────────────────────────────────────────────────────
 # 主入口
 # ──────────────────────────────────────────────────────────────
@@ -803,6 +854,9 @@ def main(argv=None) -> int:
     # 使用硬件加速：经独显启动器重启自身（必须早于 QApplication 与单实例互斥体）。
     if _maybe_relaunch_with_gpu_launcher(argv):
         return 0
+
+    # 使用硬件加速：为 Qt QRhi/D3D11 选定高性能独显适配器索引（必须早于 QApplication）。
+    _configure_qt_gpu_adapter()
 
     # 任务栏图标与 DPI 感知
     sys.argv[0] = os.path.abspath(__file__)

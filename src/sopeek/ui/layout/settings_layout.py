@@ -919,6 +919,12 @@ class AppearanceSettingsPage(QWidget):
         self._hw_accel: bool = True
         self._hw_toggle: StyledToggle | None = None
         self._hw_row: SettingsRow | None = None
+        # 图形设备下拉菜单状态（从属于「使用硬件加速」，默认 "auto" 自动高性能优先）
+        self._gpu_preference: str = "auto"
+        self._gpu_options: list[object] = []
+        self._gpu_device_updating: bool = False
+        self._gpu_device_combo: StyledComboBox | None = None
+        self._gpu_device_row: SettingsRow | None = None
         self._build_ui()
         self._load_v2_settings()
 
@@ -1269,7 +1275,40 @@ class AppearanceSettingsPage(QWidget):
         self._hw_toggle.toggled.connect(self._on_hw_accel_toggled)
         self._hw_row.set_control(self._hw_toggle)
         perf_group.addWidget(self._hw_row)
+
+        # 图形设备选择（从属于「使用硬件加速」，仅暂存，点击确定后落盘，下次启动生效）
+        self._gpu_options = self._load_gpu_options()
+        staged_gpu_pref = self._staging_cache.get(
+            "performance.gpu_preference", "auto"
+        )
+        self._gpu_preference = (
+            staged_gpu_pref.strip()
+            if isinstance(staged_gpu_pref, str) and staged_gpu_pref.strip()
+            else "auto"
+        )
+        self._gpu_device_row = SettingsRow(
+            title="图形设备",
+            description="自动优先高性能独显，也可手动指定；下次启动生效",
+            sub_option=True,
+            parent=self,
+        )
+        self._gpu_device_combo = StyledComboBox(
+            items=[getattr(opt, "label", "自动（高性能优先）") for opt in self._gpu_options],
+            size="sm",
+            align_right=True,
+        )
+        self._gpu_device_combo.setMinimumWidth(156)
+        self._gpu_device_combo.setMaximumWidth(188)
+        self._sync_gpu_device_combo()
+        self._gpu_device_combo.current_index_changed.connect(
+            self._on_gpu_device_changed
+        )
+        self._gpu_device_row.set_control(self._gpu_device_combo)
+        perf_group.addWidget(self._gpu_device_row)
         layout.addLayout(perf_group)
+        # 必须在已挂载到父页面之后再调用 set_revealed，避免对无父控件调用
+        # setVisible(True) 瞬间弹出孤立顶层小窗。
+        self._gpu_device_row.set_revealed(self._hw_accel, animated=False)
 
         layout.addStretch(1)
 
@@ -1774,6 +1813,97 @@ class AppearanceSettingsPage(QWidget):
         self._staging_cache.set(
             "performance.hardware_acceleration", self._hw_accel
         )
+        if self._gpu_device_row is not None:
+            self._gpu_device_row.set_revealed(self._hw_accel, animated=True)
+        self.staged_changed.emit()
+
+    @staticmethod
+    def _load_gpu_options() -> list[object]:
+        """枚举可供用户选择的图形设备选项（首项恒为自动高性能优先）。"""
+        try:
+            from sopeek.core.native.platform_gpu import list_selectable_gpu_options
+
+            options = list_selectable_gpu_options()
+            if options:
+                return list(options)
+        except Exception as exc:  # noqa: BLE001 - 枚举异常时安全回退单选项
+            debug(f"枚举图形设备失败，回退自动选项：{exc}")
+        from sopeek.core.native.platform_gpu import GpuChoiceOption
+
+        return [GpuChoiceOption(value="auto", label="自动（高性能优先）", adapter=None)]
+
+    def _resolve_gpu_option_index(self, pref: str) -> int:
+        """把 ``performance.gpu_preference`` 映射到下拉菜单索引（未命中回退 0）。"""
+        normalized = str(pref or "").strip()
+        if not normalized or normalized.lower() == "auto":
+            return 0
+        for idx, opt in enumerate(self._gpu_options):
+            if getattr(opt, "value", "") == normalized:
+                return idx
+        try:
+            from sopeek.core.native.platform_gpu import parse_adapter_preference_value
+
+            parsed = parse_adapter_preference_value(normalized)
+        except Exception:  # noqa: BLE001
+            parsed = None
+        if parsed is not None:
+            pref_idx, pref_vendor, pref_device, pref_desc = parsed
+            pref_desc_lower = pref_desc.lower()
+            for idx, opt in enumerate(self._gpu_options):
+                adapter = getattr(opt, "adapter", None)
+                if adapter is None:
+                    continue
+                if (
+                    pref_vendor is not None
+                    and pref_device is not None
+                    and adapter.vendor_id == pref_vendor
+                    and adapter.device_id == pref_device
+                    and adapter.description.lower() == pref_desc_lower
+                ):
+                    return idx
+            if pref_desc_lower:
+                for idx, opt in enumerate(self._gpu_options):
+                    adapter = getattr(opt, "adapter", None)
+                    if adapter is not None and adapter.description.lower() == pref_desc_lower:
+                        return idx
+            elif pref_idx is not None:
+                for idx, opt in enumerate(self._gpu_options):
+                    adapter = getattr(opt, "adapter", None)
+                    if adapter is not None and adapter.index == pref_idx:
+                        return idx
+        return 0
+
+    def _sync_gpu_device_combo(self) -> None:
+        """按暂存的图形设备偏好同步下拉控件（守卫内切换，不触发处理器）。"""
+        if self._gpu_device_combo is None:
+            return
+        target = self._resolve_gpu_option_index(self._gpu_preference)
+        self._gpu_device_updating = True
+        try:
+            self._gpu_device_combo.setCurrentIndex(target)
+        finally:
+            self._gpu_device_updating = False
+        if 0 <= target < len(self._gpu_options):
+            self._gpu_device_combo.setToolTip(
+                getattr(self._gpu_options[target], "label", "")
+            )
+
+    def _on_gpu_device_changed(self, index: int) -> None:
+        """图形设备下拉菜单变更：仅写入暂存，点击确定后才落盘。
+
+        Args:
+            index: 下拉选项索引（0 为自动高性能优先，其余为具体显卡）。
+        """
+        if self._gpu_device_updating:
+            return
+        if not (0 <= index < len(self._gpu_options)):
+            return
+        opt = self._gpu_options[index]
+        value = str(getattr(opt, "value", "auto") or "auto")
+        self._gpu_preference = value
+        self._staging_cache.set("performance.gpu_preference", value)
+        if self._gpu_device_combo is not None:
+            self._gpu_device_combo.setToolTip(getattr(opt, "label", ""))
         self.staged_changed.emit()
 
     def _on_dark_toggle(self, checked: bool) -> None:
@@ -2148,6 +2278,19 @@ class AppearanceSettingsPage(QWidget):
             self._hw_toggle.checked = self._hw_accel
             self._hw_toggle.toggled.connect(self._on_hw_accel_toggled)
 
+        # 图形设备：从暂存恢复下拉菜单选中项与可见性。
+        staged_gpu_pref = self._staging_cache.get(
+            "performance.gpu_preference", "auto"
+        )
+        self._gpu_preference = (
+            staged_gpu_pref.strip()
+            if isinstance(staged_gpu_pref, str) and staged_gpu_pref.strip()
+            else "auto"
+        )
+        self._sync_gpu_device_combo()
+        if self._gpu_device_row is not None:
+            self._gpu_device_row.set_revealed(self._hw_accel, animated=False)
+
     def _sync_bg_segment(self) -> None:
         """按暂存背景模式同步下拉菜单选中项（守卫内切换，不触发处理器）。"""
         target = {"minimalist": 0, "mica": 1, "acrylic": 2, "image": 3}.get(
@@ -2248,6 +2391,9 @@ class AppearanceSettingsPage(QWidget):
                 ),
                 "hardware_acceleration": self._staging_cache.get(
                     "performance.hardware_acceleration", self._hw_accel
+                ),
+                "gpu_preference": self._staging_cache.get(
+                    "performance.gpu_preference", self._gpu_preference
                 ),
             },
         }
@@ -4504,6 +4650,11 @@ class SettingsLayout(QWidget):
         # 背景三项+参数最近一次已下发的完整状态：与目标一致时整段跳过
         # （主题切换/其它改动引发的重复下发不再触碰背景层）。
         self._last_applied_bg_state: tuple | None = None
+        # 窗口背景状态（mode/image/ambient/blur/transparency）与音频动态背景
+        # 状态（audio_effect/audio_fps/fluid_pause_on_blur）分开去重：切换
+        # 「失焦时暂停动态背景」等音频项时绝不重复调用主窗口 set_background_mode。
+        self._last_applied_window_bg_state: tuple | None = None
+        self._last_applied_audio_bg_state: tuple | None = None
         # 设置窗口预览过渡遮罩单实例（连续预览/回滚时先收尾上一张，避免叠加）。
         self._settings_preview_overlay = None
         # 外观预览去抖：首击立即下发，连点/拖动在窗口内合并为末尾一次补发。
@@ -5785,6 +5936,8 @@ class SettingsLayout(QWidget):
         self._last_applied_bg_image = ""
         self._last_applied_bg_rev = -1
         self._last_applied_bg_state = None
+        self._last_applied_window_bg_state = None
+        self._last_applied_audio_bg_state = None
         self._apply_staged_background_to_main_window(base.get("background", {}) or {})
         raw_base_badge = base.get("show_thumbnail_type_badge", True)
         base_badge = raw_base_badge if isinstance(raw_base_badge, bool) else True
@@ -6033,17 +6186,27 @@ class SettingsLayout(QWidget):
 
         # 性能档位：只接受三档合法值，缺失/非法回退 balanced（与 V2 合并口径一致）。
         # 使用硬件加速：布尔白名单键，非布尔值回退 True。
+        # 图形设备偏好：非空字符串（<=256 字符），缺失/非法回退 "auto"。
         staged_perf = staged.get("performance", {}) if isinstance(staged, dict) else {}
         if isinstance(staged_perf, dict):
             perf_profile = staged_perf.get("profile", "balanced")
             hw_accel = staged_perf.get("hardware_acceleration", True)
+            raw_gpu_pref = staged_perf.get("gpu_preference", "auto")
         else:
             perf_profile = "balanced"
             hw_accel = True
+            raw_gpu_pref = "auto"
         if perf_profile not in ("performance", "balanced", "powersave"):
             perf_profile = "balanced"
         if not isinstance(hw_accel, bool):
             hw_accel = True
+        gpu_preference = (
+            raw_gpu_pref.strip()
+            if isinstance(raw_gpu_pref, str)
+            and raw_gpu_pref.strip()
+            and len(raw_gpu_pref.strip()) <= 256
+            else "auto"
+        )
 
         saved_accent = accent if isinstance(accent, str) and accent else "#007AFF"
         if saved_accent.strip().lower() == "auto":
@@ -6203,6 +6366,7 @@ class SettingsLayout(QWidget):
             v2.set("update.source", update_source)
             v2.set("performance.profile", perf_profile)
             v2.set("performance.hardware_acceleration", hw_accel)
+            v2.set("performance.gpu_preference", gpu_preference)
             v2.save()
         except Exception as exc:
             try:
@@ -6411,67 +6575,115 @@ class SettingsLayout(QWidget):
             image_rev = int(self._appearance_page.background_image_revision())
         except Exception:  # noqa: BLE001 - 取修订号失败按无变化处理
             image_rev = 0
-        # 与上次已下发状态完全一致 → 整段跳过（主题切换、色板/其它改动
-        # 引发的重复预览不再触碰背景层）。
-        state = (
+        # 窗口背景状态与音频动态背景状态分开比对：调整「失焦时暂停动态背景」
+        # 或音频背景效果/帧率时，不应重复调用主窗口 set_background_mode，
+        # 避免在云母 + QRhiWidget 活跃合成期间反复触发无意义的背景层/DWM 操作。
+        window_bg_state = (
             mode,
             (image_name, image_rev) if mode == "image" else "",
             ambient,
             bg_blur,
             bg_transparency,
+        )
+        audio_bg_state = (
             audio_effect,
             audio_fps,
             fluid_pause_on_blur,
         )
+        state = window_bg_state + audio_bg_state
         if state == self._last_applied_bg_state:
             return
         try:
             mw = self._appearance_page.find_main_window()
             if mw is None:
                 return
-            if hasattr(mw, "set_audio_background_effect"):
-                mw.set_audio_background_effect(audio_effect)
-            if hasattr(mw, "set_audio_background_fps"):
-                mw.set_audio_background_fps(audio_fps)
-            if hasattr(mw, "set_fluid_pause_on_blur"):
-                mw.set_fluid_pause_on_blur(fluid_pause_on_blur)
-            if mode == "image" and image_name:
-                image_path = str(backgrounds_dir() / image_name)
-                # 图片只在切换/更换时下发一次；滑块拖动预览（同一图片）仅更新
-                # 参数，避免每帧重载图片造成卡顿与闪烁。同名覆盖的新图片靠
-                # 修订号变化识别，仍会重新下发并触发交叉淡入。
-                if (image_name, image_rev) != (
-                    self._last_applied_bg_image,
-                    self._last_applied_bg_rev,
-                ):
-                    if hasattr(mw, "set_custom_background_image"):
-                        mw.set_custom_background_image(image_path)
-                    self._last_applied_bg_image = image_name
-                    self._last_applied_bg_rev = image_rev
-                if hasattr(mw, "set_image_background_params"):
-                    # 透明度换算为不透明度后下发给图像层。
-                    mw.set_image_background_params(
-                        bg_blur, 1.0 - bg_transparency / 100.0
-                    )
-                if hasattr(mw, "set_background_mode"):
-                    mw.set_background_mode("image")
-            elif mode == "minimalist":
-                self._last_applied_bg_image = ""
-                self._last_applied_bg_rev = -1
-                if hasattr(mw, "set_ambient_enabled"):
-                    mw.set_ambient_enabled(ambient)
-                if hasattr(mw, "set_background_mode"):
-                    mw.set_background_mode("minimalist")
-            elif mode == "acrylic":
-                self._last_applied_bg_image = ""
-                self._last_applied_bg_rev = -1
-                if hasattr(mw, "set_background_mode"):
-                    mw.set_background_mode("acrylic")
-            else:
-                self._last_applied_bg_image = ""
-                self._last_applied_bg_rev = -1
-                if hasattr(mw, "set_background_mode"):
-                    mw.set_background_mode("mica")
+            if audio_bg_state != self._last_applied_audio_bg_state:
+                if hasattr(mw, "set_audio_background_effect"):
+                    mw.set_audio_background_effect(audio_effect)
+                if hasattr(mw, "set_audio_background_fps"):
+                    mw.set_audio_background_fps(audio_fps)
+                if hasattr(mw, "set_fluid_pause_on_blur"):
+                    mw.set_fluid_pause_on_blur(fluid_pause_on_blur)
+                self._last_applied_audio_bg_state = audio_bg_state
+
+            # 首次下发时若窗口背景本身与基线完全一致（例如用户仅切换了
+            # 失焦暂停开关），且主窗口已处于同一模式，则跳过窗口背景重设。
+            window_bg_unchanged = window_bg_state == self._last_applied_window_bg_state
+            if (
+                not window_bg_unchanged
+                and self._last_applied_window_bg_state is None
+                and isinstance(self._appearance_baseline, dict)
+            ):
+                base_bg = self._appearance_baseline.get("background", {}) or {}
+                base_mode = base_bg.get("mode", "mica")
+                if base_mode not in ("mica", "acrylic", "image", "minimalist"):
+                    base_mode = "mica"
+                base_image = str(base_bg.get("image", "") or "")
+                base_ambient = base_bg.get("ambient", True)
+                base_ambient = (
+                    base_ambient if isinstance(base_ambient, bool) else bool(base_ambient)
+                )
+                base_blur = _normalize_bg_blur(
+                    base_bg.get("blur", IMAGE_BG_BLUR_DEFAULT)
+                )
+                base_transparency = _normalize_bg_transparency(
+                    base_bg.get("transparency", IMAGE_BG_TRANSPARENCY_DEFAULT)
+                )
+                base_window_state = (
+                    base_mode,
+                    (base_image, 0) if base_mode == "image" else "",
+                    base_ambient,
+                    base_blur,
+                    base_transparency,
+                )
+                mw_mode = (
+                    mw.get_background_mode()
+                    if hasattr(mw, "get_background_mode")
+                    else None
+                )
+                if window_bg_state == base_window_state and mw_mode == mode:
+                    window_bg_unchanged = True
+                    self._last_applied_window_bg_state = window_bg_state
+
+            if not window_bg_unchanged:
+                if mode == "image" and image_name:
+                    image_path = str(backgrounds_dir() / image_name)
+                    # 图片只在切换/更换时下发一次；滑块拖动预览（同一图片）仅更新
+                    # 参数，避免每帧重载图片造成卡顿与闪烁。同名覆盖的新图片靠
+                    # 修订号变化识别，仍会重新下发并触发交叉淡入。
+                    if (image_name, image_rev) != (
+                        self._last_applied_bg_image,
+                        self._last_applied_bg_rev,
+                    ):
+                        if hasattr(mw, "set_custom_background_image"):
+                            mw.set_custom_background_image(image_path)
+                        self._last_applied_bg_image = image_name
+                        self._last_applied_bg_rev = image_rev
+                    if hasattr(mw, "set_image_background_params"):
+                        # 透明度换算为不透明度后下发给图像层。
+                        mw.set_image_background_params(
+                            bg_blur, 1.0 - bg_transparency / 100.0
+                        )
+                    if hasattr(mw, "set_background_mode"):
+                        mw.set_background_mode("image")
+                elif mode == "minimalist":
+                    self._last_applied_bg_image = ""
+                    self._last_applied_bg_rev = -1
+                    if hasattr(mw, "set_ambient_enabled"):
+                        mw.set_ambient_enabled(ambient)
+                    if hasattr(mw, "set_background_mode"):
+                        mw.set_background_mode("minimalist")
+                elif mode == "acrylic":
+                    self._last_applied_bg_image = ""
+                    self._last_applied_bg_rev = -1
+                    if hasattr(mw, "set_background_mode"):
+                        mw.set_background_mode("acrylic")
+                else:
+                    self._last_applied_bg_image = ""
+                    self._last_applied_bg_rev = -1
+                    if hasattr(mw, "set_background_mode"):
+                        mw.set_background_mode("mica")
+                self._last_applied_window_bg_state = window_bg_state
             self._last_applied_bg_state = state
         except Exception as exc:
             debug(f"下发背景模式到主窗口失败：{exc}")

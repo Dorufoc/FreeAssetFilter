@@ -222,7 +222,20 @@ class _AuroraGPUShaderWidget(QRhiWidget):
         _t0 = _time.perf_counter()
         if not pipeline.create():
             raise RuntimeError("极光渲染管线创建失败")
-        logger.debug("极光 QRhi 管线创建耗时: %.1fms", (_time.perf_counter() - _t0) * 1000.0)
+        try:
+            dev_info = rhi.driverInfo()
+            dev_name = bytes(dev_info.deviceName).decode("utf-8", "replace")
+            logger.info(
+                "极光 QRhi 管线就绪：backend=%s device=%s (%.1fms)",
+                rhi.backendName(),
+                dev_name,
+                (_time.perf_counter() - _t0) * 1000.0,
+            )
+        except Exception:  # noqa: BLE001 - 仅用于诊断日志
+            logger.debug(
+                "极光 QRhi 管线创建耗时: %.1fms",
+                (_time.perf_counter() - _t0) * 1000.0,
+            )
 
         self._vbuf = vbuf
         self._ubuf = ubuf

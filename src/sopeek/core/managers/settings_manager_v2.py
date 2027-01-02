@@ -579,6 +579,10 @@ DEFAULT_SETTINGS_V2: Dict[str, Any] = {
         # 开启后下次启动经 SPK-Launcher.exe 请求独立显卡；启动器缺失或
         # PE 导出校验失败时自动回退直启。
         "hardware_acceleration": True,
+        # 图形设备偏好（设置页「图形设备」下拉框，仅开启硬件加速时生效）：
+        # "auto"（默认，自动优先高性能独显）或指定显卡编码
+        # "adapter:<index>:<vendor_hex>:<device_hex>:<description>"。
+        "gpu_preference": "auto",
     },
     "general": {
         # 主界面布局（设置页「通用」分类）：
@@ -1072,6 +1076,11 @@ class SettingsManagerV2:
             staged_hw_accel = perf_loaded.get("hardware_acceleration", None)
             if isinstance(staged_hw_accel, bool):
                 merged["performance"]["hardware_acceleration"] = staged_hw_accel
+            staged_gpu_pref = perf_loaded.get("gpu_preference", None)
+            if isinstance(staged_gpu_pref, str):
+                cleaned_gpu_pref = staged_gpu_pref.strip()
+                if cleaned_gpu_pref and len(cleaned_gpu_pref) <= 256:
+                    merged["performance"]["gpu_preference"] = cleaned_gpu_pref
 
         # general 域合并：layout_mode 只接受 classic/workspace；
         # 旧文件缺键或非法值时保留默认 workspace（不抛异常）。

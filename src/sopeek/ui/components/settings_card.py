@@ -288,6 +288,14 @@ class SettingsRow(QWidget):
         register_widget_qss(self,(f"#SettingsRow_{self._instance_id} {{ background: transparent; }}"))
         self.setAttribute(Qt.WA_Hover, True)
         self.setAttribute(Qt.WA_StyledBackground, True)
+        # Qt 6.10+ 在 ExpandedClientAreaHint 无边框窗口内会为子控件默认开启
+        # WA_ContentsMarginsRespectsSafeArea；滚动区底部超出顶层窗口高度的行会
+        # 被算出巨大的虚假 right/bottom safe-area margin，导致行内子控件高度
+        # 坍缩为 0 而整行不可见。显式关闭以保证内边距完全由行布局控制。
+        if hasattr(Qt.WidgetAttribute, "WA_ContentsMarginsRespectsSafeArea"):
+            self.setAttribute(
+                Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, False
+            )
         # 高度 = 内容高度：行不被父布局拉伸（横向仍可铺满）
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
 
@@ -424,7 +432,10 @@ class SettingsRow(QWidget):
         self._stop_reveal_animation()
         if self._revealed:
             self.setMaximumHeight(_WIDGET_SIZE_MAX)
-            self.setVisible(True)
+            # 防御：尚未挂载到父控件时禁止调用 setVisible(True)，否则 Qt 会把它
+            # 当作独立顶层窗口弹出（表现为打开设置时一闪而过的极小窗口）。
+            if self.parentWidget() is not None:
+                self.setVisible(True)
             self._clear_opacity_effect()
         else:
             self.setVisible(False)

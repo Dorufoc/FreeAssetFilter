@@ -429,3 +429,104 @@ def test_floating_pool_falls_back_to_translucent_on_device_fault_and_sync_error(
                 pool3.deleteLater()
     finally:
         winapi.clear_acrylic_fault()
+
+
+def test_toggling_fluid_pause_on_blur_does_not_reapply_mica_or_dwm(qapp):
+    """云母模式下切换失焦暂停动态背景不应重设窗口背景模式或触发 DWM/WCA 调用。"""
+    from unittest.mock import MagicMock
+
+    layout = SettingsLayout()
+    try:
+        layout._build_page(0)
+        qapp.processEvents()
+        page = layout._appearance_page
+        assert page is not None
+
+        fake_mw = MagicMock()
+        fake_mw.get_background_mode.return_value = "mica"
+        page.find_main_window = lambda: fake_mw
+
+        # 基线为云母模式，首次仅切换 fluid_pause_on_blur 也不应调用 set_background_mode
+        layout._appearance_baseline = {
+            "background": {
+                "mode": "mica",
+                "image": "",
+                "ambient": True,
+                "blur": 20,
+                "transparency": 30,
+                "audio_effect": "aurora",
+                "audio_fps": "auto",
+                "fluid_pause_on_blur": False,
+            }
+        }
+        staged_bg = dict(layout._appearance_baseline["background"])
+        staged_bg["fluid_pause_on_blur"] = True
+        layout._apply_staged_background_to_main_window(staged_bg)
+        fake_mw.set_fluid_pause_on_blur.assert_called_once_with(True)
+        fake_mw.set_background_mode.assert_not_called()
+
+        # 连续高频切回 False，仍不触碰窗口背景模式
+        staged_bg["fluid_pause_on_blur"] = False
+        layout._apply_staged_background_to_main_window(staged_bg)
+        assert fake_mw.set_fluid_pause_on_blur.call_count == 2
+        fake_mw.set_background_mode.assert_not_called()
+
+        # 只有窗口背景模式真正变化时才下发 set_background_mode
+        staged_bg["mode"] = "minimalist"
+        layout._apply_staged_background_to_main_window(staged_bg)
+        fake_mw.set_background_mode.assert_called_once_with("minimalist")
+    finally:
+        layout.deleteLater()
+
+
+def test_main_window_mica_reapply_is_noop_for_native_acrylic(qapp):
+    """主窗口已处于云母模式时重复调用 set_background_mode('mica') 不得调用 set_native_acrylic。"""
+    calls: list[tuple[int, bool]] = []
+
+    def _record(hwnd, enabled, *, dark=True, tint_rgba=None):
+        calls.append((int(hwnd), bool(enabled)))
+        return True
+
+    with patch(
+        "sopeek.ui.main_window.mica_winapi.set_native_acrylic",
+        side_effect=_record,
+    ):
+        mw = MainWindow()
+        try:
+            mw.show()
+            qapp.processEvents()
+            calls.clear()
+
+            # 已是云母且未激活原生亚克力，反复调用必须是纯 no-op
+            for _ in range(5):
+                mw.set_background_mode("mica")
+            assert calls == []
+        finally:
+            mw._force_quit = True
+            mw.close()
+            mw.deleteLater()
+
+
+def test_win11_disable_native_acrylic_skips_wca_accent_disabled():
+    """Win11 关闭原生亚克力时复位 DWMWA_SYSTEMBACKDROP_TYPE 后不得再调用 WCA ACCENT_DISABLED。"""
+    from sopeek.ui.mica import winapi
+
+    wca_calls: list[tuple[int, bool]] = []
+    dwm_calls: list[tuple[int, int]] = []
+    with (
+        patch.object(winapi, "dwm_supports_system_backdrop", return_value=True),
+        patch.object(winapi, "dwm_use_dark_mode", return_value=True),
+        patch.object(
+            winapi,
+            "dwm_set_system_backdrop",
+            side_effect=lambda h, t: dwm_calls.append((h, t)) or True,
+        ),
+        patch.object(
+            winapi,
+            "set_window_acrylic",
+            side_effect=lambda h, en, **kw: wca_calls.append((h, en)) or True,
+        ),
+    ):
+        assert winapi.set_native_acrylic(12345, False, dark=True) is True
+        assert dwm_calls == [(12345, winapi.DWMSBT_DISABLED)]
+        assert wca_calls == []

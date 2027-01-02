@@ -6252,6 +6252,21 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             并主动降级到简约样式，则返回 False）；enabled=False 恒返回 False。
         """
         enabled = bool(enabled)
+        root = getattr(self, "_root", None)
+        was_native_active = bool(getattr(self, "_native_acrylic_active", False))
+        # 幂等短路：原生亚克力本就未开启、且主窗口/根容器已处于常规不透明状态
+        # 时直接返回，避免在云母 + QRhiWidget 活跃合成期间反复触发无意义的
+        # setPalette / setAutoFillBackground / DWM / WCA 调用导致画面异常。
+        if (
+            not enabled
+            and not was_native_active
+            and self.autoFillBackground()
+            and (root is None or root.autoFillBackground())
+            and not getattr(self, "_transparent_erase_background", False)
+            and getattr(self, "_acrylic_overlay_anim", None) is None
+            and getattr(self, "_acrylic_overlay_current", None) is None
+        ):
+            return False
         if hasattr(self, "set_transparent_erase_background"):
             self.set_transparent_erase_background(enabled)
         # 与 SettingsWindow._apply_settings_acrylic 对齐：亚克力开启时显式透明化
@@ -6267,7 +6282,6 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             top_pal.setColor(QPalette.Window, QColor(tm.surface))
             self.setPalette(top_pal)
         self.setAutoFillBackground(not enabled)
-        root = getattr(self, "_root", None)
         if root is not None:
             root.setAutoFillBackground(not enabled)
             if enabled:
@@ -6345,7 +6359,8 @@ class MainWindow(ElevatedDropFallbackMixin, _FramelessNativeEffectsMixin, Framel
             self.update()
             return True
         else:
-            mica_winapi.set_native_acrylic(hwnd, False, dark=tm.is_dark_theme())
+            if was_native_active:
+                mica_winapi.set_native_acrylic(hwnd, False, dark=tm.is_dark_theme())
             self._native_acrylic_active = False
             self.update()
             return False
@@ -8480,6 +8495,17 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
     ) -> bool:
         """在设置窗口开启 / 关闭原生 DWM 亚克力（失败时主动降级到简约样式）。"""
         enabled = bool(enabled)
+        was_native_active = bool(getattr(self, "_native_acrylic_active", False))
+        if (
+            not enabled
+            and not was_native_active
+            and self.autoFillBackground()
+            and (self._root is None or self._root.autoFillBackground())
+            and not getattr(self, "_transparent_erase_background", False)
+            and getattr(self, "_acrylic_overlay_anim", None) is None
+            and getattr(self, "_acrylic_overlay_current", None) is None
+        ):
+            return False
         if hasattr(self, "set_transparent_erase_background"):
             self.set_transparent_erase_background(enabled)
         if enabled:
@@ -8547,7 +8573,8 @@ class SettingsWindow(_FramelessNativeEffectsMixin, FramelessMainWindow):
             self.update()
             return True
         else:
-            mica_winapi.set_native_acrylic(hwnd, False, dark=tm.is_dark_theme())
+            if was_native_active:
+                mica_winapi.set_native_acrylic(hwnd, False, dark=tm.is_dark_theme())
             self._native_acrylic_active = False
             self.update()
             return False

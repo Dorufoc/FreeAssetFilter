@@ -1930,9 +1930,13 @@ def set_native_acrylic(
     if dark is not None:
         dwm_use_dark_mode(hwnd, bool(dark))
     if not enabled:
-        ok_sb = dwm_set_system_backdrop(hwnd, DWMSBT_DISABLED)
-        ok_wca = set_window_acrylic(hwnd, False)
-        return ok_sb or ok_wca
+        # Win11 (Build >= 22621) 开启亚克力仅走 DWMWA_SYSTEMBACKDROP_TYPE，
+        # 关闭时只需复位该属性；不再额外调用未文档化的 WCA ACCENT_DISABLED，
+        # 避免与 DirectComposition / QRhiWidget 合成竞争导致局部透明或纯白。
+        if dwm_supports_system_backdrop():
+            if dwm_set_system_backdrop(hwnd, DWMSBT_DISABLED):
+                return True
+        return set_window_acrylic(hwnd, False)
 
     if not is_dwm_composition_enabled():
         return False
