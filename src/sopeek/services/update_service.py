@@ -45,6 +45,7 @@ from sopeek.services import update_startup
 from sopeek.utils.app_logger import debug, warning
 from sopeek.utils.version_info import (
     DEFAULT_UPDATE_SOURCE,
+    GITHUB_SOURCE,
     REPO_CANDIDATES,
     UpdateSource,
     get_local_build_date,
@@ -912,10 +913,12 @@ class UpdateService(QObject):
         self._finish_check(request_id, self._info_from_result(result), None)
 
     def _check_with_repo_fallback(self, request_id: str) -> Any:
-        """按当前更新源的仓库候选顺序检查，仅在仓库 404 时切换候选。
+        """按当前更新源的仓库候选顺序检查，并在镜像源无发布时回退官方源。
 
         更新源（GitHub 官方 / GitCode 国内）由 ``update.source`` 设置决定，
-        API 基地址与仓库候选一并取自该源，避免跨源混用。
+        API 基地址与仓库候选一并取自该源，避免跨源混用。若非默认镜像源
+        返回 ``no_release``（例如镜像仓库尚未同步发布），则自动回退到
+        GitHub 官方源再检查一次。
 
         Args:
             request_id: 检查请求 id，透传给原生桥。
@@ -924,6 +927,19 @@ class UpdateService(QObject):
             Any: 原生 ``check`` 响应；全部候选失败时返回最后一个响应。
         """
         source = self._check_source
+        response = self._check_source_repos(request_id, source)
+        if isinstance(response, dict) and response.get("ok", False):
+            return response
+        error = self._error_from_response(response)
+        if source.key != GITHUB_SOURCE.key and error.code == "no_release":
+            warning(
+                f"更新源 {source.key} 未找到可用的发布版本，回退到 {GITHUB_SOURCE.key}"
+            )
+            return self._check_source_repos(request_id, GITHUB_SOURCE)
+        return response
+
+    def _check_source_repos(self, request_id: str, source: UpdateSource) -> Any:
+        """在单个更新源内按仓库候选顺序检查，仅在仓库 404 时切换候选。"""
         repos = source.repos or REPO_CANDIDATES
         base_params = {
             "current_version": get_local_version(),

@@ -354,6 +354,7 @@ class FavoritesListWidget(StyledScrollArea):
                 title=name,
                 subtitle=subtitle,
                 overlay_enabled=True,
+                show_border=False,
                 size_overrides=FAVORITE_CARD_OVERRIDES,
                 parent=self._container,
             )

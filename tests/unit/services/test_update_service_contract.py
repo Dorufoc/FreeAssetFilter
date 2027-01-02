@@ -383,3 +383,70 @@ class TestUpdateSource:
         service.check(True)
         assert _pump_until(lambda: len(recorder.check_finished) == 1)
         assert bridge.check_calls[0]["api_base"] == "https://api.github.com"
+
+    def test_gitcode_no_release_falls_back_to_github(
+        self,
+        service_factory: Callable[..., tuple[UpdateService, FakeBridge]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """gitcode 返回 no_release（镜像无发布）→ 回退 GitHub 官方源。"""
+        monkeypatch.setattr(
+            update_service_module, "read_update_source_key", lambda: "gitcode"
+        )
+        service, bridge = service_factory(
+            responses=[
+                _error_response("no_release", "未找到可用的发布版本"),
+                _available_response(),
+            ]
+        )
+        recorder = Recorder(service)
+        service.check(True)
+        assert _pump_until(lambda: len(recorder.check_finished) == 1)
+        _, manual, info, error = recorder.check_finished[0]
+        assert (manual, error) == (True, None)
+        assert isinstance(info, UpdateInfo)
+        assert info.update_available is True
+        assert [
+            (call["api_base"], call["repo"]) for call in bridge.check_calls
+        ] == [
+            ("https://gitcode.com/api/v5", "Dorufoc/FreeAssetFilter"),
+            ("https://api.github.com", REPO_CANDIDATES[0]),
+        ]
+
+    def test_gitcode_network_error_does_not_fall_back_to_github(
+        self,
+        service_factory: Callable[..., tuple[UpdateService, FakeBridge]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """gitcode 返回网络错误 → 不回退 GitHub，直接上报。"""
+        monkeypatch.setattr(
+            update_service_module, "read_update_source_key", lambda: "gitcode"
+        )
+        service, bridge = service_factory(
+            responses=[_error_response("network", "网络连接失败")]
+        )
+        recorder = Recorder(service)
+        service.check(True)
+        assert _pump_until(lambda: len(recorder.check_finished) == 1)
+        _, _, info, error = recorder.check_finished[0]
+        assert info is None
+        assert isinstance(error, UpdateError)
+        assert error.code == "network"
+        assert len(bridge.check_calls) == 1
+
+    def test_github_no_release_does_not_retry(
+        self,
+        service_factory: Callable[..., tuple[UpdateService, FakeBridge]],
+    ) -> None:
+        """github 本身返回 no_release → 不重复请求，直接上报。"""
+        service, bridge = service_factory(
+            responses=[_error_response("no_release", "未找到可用的发布版本")]
+        )
+        recorder = Recorder(service)
+        service.check(True)
+        assert _pump_until(lambda: len(recorder.check_finished) == 1)
+        _, _, info, error = recorder.check_finished[0]
+        assert info is None
+        assert isinstance(error, UpdateError)
+        assert error.code == "no_release"
+        assert len(bridge.check_calls) == 1

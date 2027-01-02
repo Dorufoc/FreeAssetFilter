@@ -90,6 +90,8 @@ def test_populate_reuses_styled_info_card_and_exists_flag(qapp, tmp_path: Path):
     card1 = view.list_widget.card_at(1)
     assert isinstance(card0, StyledInfoCard)
     assert isinstance(card1, StyledInfoCard)
+    assert card0._show_border is False
+    assert card1._show_border is False
     assert card0._title == "素材库"
     assert card0._subtitle == str(valid_dir)
     assert card1._title == "旧目录"

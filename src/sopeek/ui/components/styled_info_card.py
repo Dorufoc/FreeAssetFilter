@@ -435,6 +435,7 @@ class StyledInfoCard(QWidget):
         media_icon: str = "",
         overlay_enabled: bool = False,
         tile_style: bool = False,
+        show_border: bool = True,
         size_overrides: dict | None = None,
         parent=None,
     ):
@@ -451,6 +452,8 @@ class StyledInfoCard(QWidget):
         self._overlay_enabled = overlay_enabled
         # 平铺（网格瓦片）样式：标题居中双行、隐藏副标题、无悬浮操作层
         self._tile_style = bool(tile_style)
+        # 是否绘制常规状态下的卡片外边框（收藏夹等嵌入式列表可设为 False）
+        self._show_border = bool(show_border)
         self._file_path = ""  # identifier for clicked signal
         self._size_overrides = size_overrides or {}
         # 网格形态下的固定卡片宽度（None=按内容自适应最小宽度，列表形态默认）
@@ -1888,6 +1891,9 @@ class StyledInfoCard(QWidget):
                     border_pen = QPen(Qt.NoPen)
             elif self._is_selected:
                 border_pen = QPen(self._anim_border_color, border_width, Qt.DashLine)
+            elif not self._show_border:
+                border_pen = QPen(Qt.NoPen)
+                draw_rect = QRectF(0.0, 0.0, float(w), float(h))
             else:
                 edge_color = (
                     colors["border"]
